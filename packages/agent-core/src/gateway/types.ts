@@ -13,6 +13,7 @@ export type ChannelConnectionState =
   | 'error';
 
 export type DmPolicy = 'pairing' | 'allowlist' | 'open';
+export type GroupPolicy = 'allowlist' | 'open' | 'disabled';
 
 export interface InboundAttachment {
   readonly filename: string;
@@ -20,13 +21,100 @@ export interface InboundAttachment {
   readonly data: Buffer;
 }
 
+export interface InboundParticipantInfo {
+  readonly jid: string;
+  readonly senderId: string;
+  readonly name?: string;
+}
+
+export interface InboundPollSummary {
+  readonly question: string;
+  readonly totalVotes: number;
+  readonly options: ReadonlyArray<{
+    readonly name: string;
+    readonly votes: number;
+    readonly voters: readonly string[];
+  }>;
+}
+
+export interface InboundSharedGroupInfo {
+  readonly chatId: string;
+  readonly name: string;
+}
+
+export interface InboundHistoryMessage {
+  readonly id?: string;
+  readonly senderId: string;
+  readonly senderName?: string;
+  readonly fromMe: boolean;
+  /** True when explicitly sent by the automated bot; false/undefined for manual phone-owner messages. */
+  readonly sentByBot?: boolean;
+  readonly text: string;
+  readonly timestamp: number;
+}
+
+export interface InboundGroupTranscriptQuery {
+  readonly chatId: string;
+  readonly date?: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly query?: string;
+  readonly sender?: string;
+  readonly limit?: number;
+}
+
+export interface InboundGroupTranscriptStats {
+  readonly messageCount: number;
+  readonly todayCount: number;
+  readonly earliestTimestamp?: number;
+  readonly latestTimestamp?: number;
+}
+
+export interface InboundGroupTranscriptResult {
+  readonly messages: readonly InboundHistoryMessage[];
+  readonly totalMatched: number;
+  readonly truncated: boolean;
+  readonly earliestTimestamp?: number;
+  readonly latestTimestamp?: number;
+  readonly effectiveRangeLabel: string;
+}
+
+export interface InboundGroupTranscriptAccess {
+  readonly allowedGroups: readonly InboundSharedGroupInfo[];
+  getGroupStats(chatId: string): Promise<InboundGroupTranscriptStats>;
+  readTranscript(query: InboundGroupTranscriptQuery): Promise<InboundGroupTranscriptResult>;
+}
+
 export interface InboundEnvelope {
   readonly channelId: ChannelId;
   readonly chatId: string;
+  /** Canonical chat/peer identifier for session & memory isolation (e.g. unifying WhatsApp LID & PN DMs). */
+  readonly canonicalChatId?: string;
   readonly senderId: string;
+  /** Alternative sender identifiers (e.g. WhatsApp LID & phone JID forms) for allowlist/pairing matching. */
+  readonly senderAliases?: readonly string[];
   readonly senderName?: string;
+  readonly agentName?: string;
+  /** Linked bot phone digits (e.g. "256760997092") for unambiguous mention/identity context. */
+  readonly botPhoneDigits?: string;
+  /** Linked bot LID digits (e.g. "180737374449833") for unambiguous mention/identity context. */
+  readonly botLidDigits?: string;
   readonly messageId?: string;
   readonly isGroup?: boolean;
+  readonly groupName?: string;
+  readonly groupParticipants?: readonly InboundParticipantInfo[];
+  /** Total member count of the group including the bot itself (when known from group metadata). */
+  readonly totalParticipantCount?: number;
+  readonly sharedGroups?: readonly InboundSharedGroupInfo[];
+  /** Per-turn permission-scoped read-only access to WhatsApp group chat transcripts. */
+  readonly groupTranscriptAccess?: InboundGroupTranscriptAccess;
+  readonly activePolls?: readonly InboundPollSummary[];
+  /** Full prior synced WhatsApp chat history for initial turn seeding. */
+  readonly syncedHistory?: readonly InboundHistoryMessage[];
+  /** Unseen WhatsApp messages captured since the last checkpointed turn. */
+  readonly undeliveredHistory?: readonly InboundHistoryMessage[];
+  readonly onHistoryDelivered?: (messageIds: readonly string[]) => Promise<void> | void;
+  readonly wasMentioned?: boolean;
   readonly fromMe?: boolean;
   /** True when the message originates from the linked account owner's private self-chat. */
   readonly isSelfChat?: boolean;
@@ -94,11 +182,28 @@ export interface PairingRequest {
   readonly lastSeenAt: number;
 }
 
+export interface AllowedGroupEntry {
+  readonly chatId: string;
+  readonly name?: string;
+  readonly addedAt: number;
+}
+
+export interface ObservedGroupEntry {
+  readonly chatId: string;
+  readonly name?: string;
+  readonly lastSenderId?: string;
+  readonly lastSenderName?: string;
+  readonly lastSeenAt: number;
+}
+
 export interface ChannelPairingSummary {
   readonly channelId: ChannelId;
   readonly dmPolicy: DmPolicy;
   readonly allowFrom: readonly string[];
   readonly pendingCount: number;
+  readonly groupPolicy: GroupPolicy;
+  readonly allowedGroups: readonly AllowedGroupEntry[];
+  readonly observedGroups: readonly ObservedGroupEntry[];
 }
 
 export type AppConnectorType = 'openapi' | 'github' | 'notion' | 'mcp';
@@ -130,6 +235,7 @@ export interface GatewayStatusResponse {
   readonly object: 'gateway.status';
   readonly channels: readonly ChannelStatusSnapshot[];
   readonly activeQueues: number;
+  readonly activeBackgroundTasksCount?: number;
   readonly pendingPairingCount: number;
   readonly connectedConnectorsCount: number;
 }

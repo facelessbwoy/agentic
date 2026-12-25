@@ -34,28 +34,59 @@ import type {
   ChannelStatusSnapshot,
   DmPolicy,
   GatewayInboundSink,
+  InboundAttachment,
+  InboundGroupTranscriptAccess,
+  InboundParticipantInfo,
+  InboundPollSummary,
+  InboundSharedGroupInfo,
   OutboundMessage,
 } from '../../types.js';
 import {
+  createInboundDebouncer,
+  DEFAULT_INBOUND_DEBOUNCE_MS,
+  DEFAULT_INBOUND_MAX_WAIT_MS,
+  isInboundControlCommand,
+  type InboundDebouncer,
+} from '../inboundDebouncer.js';
+import {
+  WhatsappHistoryStore,
+  type WhatsappHistoryRecord,
+} from './history.js';
+import {
+  isBroadcastJid,
   normalizeJidDigits,
   SentMessageLoopGuard,
 } from './loopGuard.js';
 import {
   downloadWhatsappAttachments,
   extractWhatsappMessageParts,
+  resolveInboundWhatsappMentions,
   sendWhatsappOutbound,
 } from './media.js';
 import {
   clearWhatsappAuthDir,
+  DEFAULT_WHATSAPP_AGENT_NAME,
   ensureWhatsappAuthDir,
   formatPairingCodeDisplay,
   hasLinkedWhatsappCreds,
   loadWhatsappMeta,
+  sanitizeWhatsappAgentName,
   sanitizeWhatsappPhoneNumber,
   saveWhatsappMeta,
+  updateWhatsappMeta,
 } from './pairingAuth.js';
+import { WhatsappPollStore } from './polls.js';
 
 export const DEFAULT_WHATSAPP_BROWSER = Browsers.ubuntu('Chrome');
+
+export interface WhatsappGroupParticipantMeta {
+  readonly id: string;
+  readonly lid?: string;
+  readonly phoneNumber?: string;
+  readonly name?: string;
+  readonly notify?: string;
+  readonly verifiedName?: string;
+}
 
 export interface WhatsappSocketLike {
   readonly ev: {
@@ -68,6 +99,36 @@ export interface WhatsappSocketLike {
   };
   readonly user?: { readonly id?: string; readonly lid?: string };
   readonly ws?: { readonly isOpen?: boolean };
+  readonly signalRepository?: {
+    readonly lidMapping?: {
+      getPNForLID?(lid: string): Promise<string | null | undefined>;
+    };
+  };
+  groupMetadata?(jid: string): Promise<
+    | {
+        readonly id?: string;
+        readonly subject?: string;
+        readonly participants?: readonly WhatsappGroupParticipantMeta[];
+      }
+    | null
+    | undefined
+  >;
+  groupFetchAllParticipating?(): Promise<
+    Record<
+      string,
+      {
+        readonly id?: string;
+        readonly subject?: string;
+        readonly participants?: readonly WhatsappGroupParticipantMeta[];
+      }
+    >
+  >;
+  fetchMessageHistory?(
+    count: number,
+    oldestMsgKey: WAMessage['key'],
+    oldestMsgTimestamp: number,
+  ): Promise<string | void>;
+  sendPresenceUpdate?(type: 'composing' | 'paused' | 'available', toJid?: string): Promise<void>;
   requestPairingCode(phoneNumber: string): Promise<string>;
   sendMessage: WASocket['sendMessage'];
   end(error: Error | undefined): void;
@@ -82,6 +143,7 @@ export interface WhatsAppAdapterOptions {
   readonly gateway: GatewayInboundSink;
   readonly stateEnv: ExecutionEnvironment;
   readonly pairing: PairingStore;
+  readonly botMentionNames?: readonly string[];
   readonly socketFactory?: WhatsappSocketFactory;
   readonly authStateLoader?: (dir: string) => Promise<{
     readonly state: AuthenticationState;
@@ -89,6 +151,35 @@ export interface WhatsAppAdapterOptions {
   }>;
   readonly downloadMedia?: (msg: WAMessage) => Promise<Buffer>;
   readonly qrRenderer?: (qr: string) => Promise<string>;
+  /** Idle batching window in ms for consecutive WhatsApp text messages (default: 2000; 0 disables). */
+  readonly debounceMs?: number;
+  /** Maximum total wait ms before flushing a continuously active message batch (default: 8000). */
+  readonly debounceMaxWaitMs?: number;
+}
+
+interface BufferedWhatsappTurn {
+  readonly debounceKey: string;
+  readonly chatId: string;
+  readonly canonicalChatId: string;
+  readonly senderId: string;
+  readonly senderAliases: readonly string[];
+  readonly senderName?: string;
+  readonly messageId?: string;
+  readonly isGroup: boolean;
+  readonly groupName?: string;
+  readonly groupParticipants?: readonly InboundParticipantInfo[];
+  readonly totalParticipantCount?: number;
+  readonly extraBotIds?: ReadonlySet<string>;
+  readonly sharedGroups?: readonly InboundSharedGroupInfo[];
+  readonly groupTranscriptAccess?: InboundGroupTranscriptAccess;
+  readonly activePolls?: readonly InboundPollSummary[];
+  readonly wasMentioned: boolean;
+  readonly fromMe: boolean;
+  readonly isSelfChat: boolean;
+  readonly text: string;
+  readonly attachments?: readonly InboundAttachment[];
+  readonly timestamp: number;
+  readonly msg: WAMessage;
 }
 
 const MAX_RECONNECT_ATTEMPTS = 8;
@@ -135,12 +226,21 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   private readonly authStateLoader: NonNullable<WhatsAppAdapterOptions['authStateLoader']>;
   private readonly downloadMedia?: (msg: WAMessage) => Promise<Buffer>;
   private readonly qrRenderer: (qr: string) => Promise<string>;
+  private readonly configuredMentionNames: readonly string[];
+  private readonly groupSubjectCache = new Map<string, { subject: string; fetchedAt: number }>();
+  private readonly groupParticipantsCache = new Map<string, Map<string, InboundParticipantInfo>>();
+  private readonly groupBotIdsCache = new Map<string, Set<string>>();
+  private readonly pollStore = new WhatsappPollStore();
+  private readonly historyStore: WhatsappHistoryStore;
+  private readonly debouncer: InboundDebouncer<BufferedWhatsappTurn>;
 
   private sock: WhatsappSocketLike | null = null;
   private state: ChannelConnectionState = 'disconnected';
   private pairingCode?: string;
   private qrDataUrl?: string;
   private completingHandshake = false;
+  private agentName: string = DEFAULT_WHATSAPP_AGENT_NAME;
+  private botMentionNames: string[] = [];
   private phoneNumber?: string;
   private linkedJid?: string;
   private linkedLid?: string;
@@ -159,7 +259,27 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     this.gateway = options.gateway;
     this.stateEnv = options.stateEnv;
     this.pairing = options.pairing;
+    this.historyStore = new WhatsappHistoryStore(this.stateEnv);
+    this.debouncer = createInboundDebouncer<BufferedWhatsappTurn>({
+      debounceMs: options.debounceMs ?? DEFAULT_INBOUND_DEBOUNCE_MS,
+      maxWaitMs: options.debounceMaxWaitMs ?? DEFAULT_INBOUND_MAX_WAIT_MS,
+      buildKey: (item) => item.debounceKey,
+      shouldDebounce: (item) =>
+        !(item.attachments && item.attachments.length > 0) &&
+        !isInboundControlCommand(item.text),
+      onFlush: async (items) => {
+        await this.flushBufferedTurn(items);
+      },
+      onError: (err) => {
+        this.lastError = err instanceof Error ? err.message : String(err);
+      },
+    });
     this.downloadMedia = options.downloadMedia;
+    this.configuredMentionNames =
+      options.botMentionNames && options.botMentionNames.length > 0
+        ? options.botMentionNames
+        : [];
+    this.rebuildMentionNames();
     this.qrRenderer =
       options.qrRenderer ??
       ((qr: string) =>
@@ -188,7 +308,9 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
           // Chrome browser descriptor prevents WhatsApp 400 bad-request on companion_hello.
           browser: DEFAULT_WHATSAPP_BROWSER,
           markOnlineOnConnect: false,
-          syncFullHistory: false,
+          syncFullHistory: true,
+          shouldSyncHistoryMessage: () => true,
+          autoImportGroupHistory: true,
           connectTimeoutMs: 25_000,
           defaultQueryTimeoutMs: 25_000,
         });
@@ -196,9 +318,31 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       });
   }
 
+  private rebuildMentionNames(): void {
+    const names = new Set<string>();
+    names.add(this.agentName.toLowerCase());
+    for (const raw of this.configuredMentionNames) {
+      const cleaned = raw.trim().toLowerCase();
+      if (cleaned) names.add(cleaned);
+    }
+    this.botMentionNames = Array.from(names);
+  }
+
+  public async setAgentName(rawName?: string): Promise<string> {
+    const cleaned = sanitizeWhatsappAgentName(rawName);
+    this.agentName = cleaned;
+    this.rebuildMentionNames();
+    await updateWhatsappMeta(this.stateEnv, { agentName: cleaned });
+    return cleaned;
+  }
+
   public async restoreIfLinked(): Promise<void> {
     this.dmPolicy = await this.pairing.getDmPolicy(this.id);
     const meta = await loadWhatsappMeta(this.stateEnv);
+    if (meta?.agentName) {
+      this.agentName = sanitizeWhatsappAgentName(meta.agentName);
+      this.rebuildMentionNames();
+    }
     if (meta?.phoneNumber) this.phoneNumber = meta.phoneNumber;
     if (meta?.linkedJid) this.linkedJid = meta.linkedJid;
     if (meta?.linkedLid) this.linkedLid = meta.linkedLid;
@@ -285,15 +429,23 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   public async startPairing(
     rawPhoneNumber: string,
     policyOverride?: DmPolicy,
+    agentNameOverride?: string,
   ): Promise<{
     readonly pairingCode: string;
     readonly phoneNumber: string;
     readonly qrDataUrl?: string;
   }> {
     const cleanPhone = sanitizeWhatsappPhoneNumber(rawPhoneNumber);
+    if (agentNameOverride !== undefined) {
+      this.agentName = sanitizeWhatsappAgentName(agentNameOverride);
+      this.rebuildMentionNames();
+    }
     const { generation, readyPromise } = await this.initializePairingSession(policyOverride);
     this.phoneNumber = cleanPhone;
-    await saveWhatsappMeta(this.stateEnv, { phoneNumber: cleanPhone });
+    await saveWhatsappMeta(this.stateEnv, {
+      phoneNumber: cleanPhone,
+      agentName: this.agentName,
+    });
 
     try {
       await this.openSocket();
@@ -339,9 +491,18 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
   public async startQrLogin(
     policyOverride?: DmPolicy,
+    agentNameOverride?: string,
   ): Promise<{ readonly qrDataUrl?: string; readonly connected: boolean }> {
     this.phoneNumber = undefined;
+    if (agentNameOverride !== undefined) {
+      this.agentName = sanitizeWhatsappAgentName(agentNameOverride);
+      this.rebuildMentionNames();
+    }
     const { generation, readyPromise } = await this.initializePairingSession(policyOverride);
+    await updateWhatsappMeta(this.stateEnv, {
+      agentName: this.agentName,
+      phoneNumber: undefined,
+    });
 
     try {
       await this.openSocket();
@@ -378,6 +539,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     this.resolveWaitReady = undefined;
     this.rejectWaitReady = undefined;
     this.clearReconnectTimer();
+    this.debouncer.dispose();
     this.pairingCode = undefined;
     this.qrDataUrl = undefined;
     this.completingHandshake = false;
@@ -388,25 +550,68 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
   public async clearConfigAndStop(): Promise<void> {
     await this.stop();
+    this.agentName = DEFAULT_WHATSAPP_AGENT_NAME;
+    this.rebuildMentionNames();
     this.phoneNumber = undefined;
     this.linkedJid = undefined;
     this.linkedLid = undefined;
     this.connectedAt = undefined;
     this.lastError = undefined;
+    this.groupSubjectCache.clear();
+    this.groupParticipantsCache.clear();
+    this.groupBotIdsCache.clear();
+    await this.historyStore.clearAll();
     await clearWhatsappAuthDir(this.stateEnv);
     if (typeof this.stateEnv.deleteFile === 'function') {
       await this.stateEnv.deleteFile('gateway/whatsapp-meta.json').catch(() => undefined);
     }
   }
 
+  private getGroupParticipantsForPrompt(groupJid: string): InboundParticipantInfo[] {
+    const cached = this.groupParticipantsCache.get(groupJid);
+    if (!cached) return [];
+    const botIds = this.collectBotIdentitySet(this.groupBotIdsCache.get(groupJid));
+    return Array.from(cached.values()).filter(
+      (p) => !this.matchesBotIdentity(p.jid, botIds) && !this.matchesBotIdentity(p.senderId, botIds),
+    );
+  }
+
   public async send(message: OutboundMessage): Promise<void> {
     if (!this.sock) {
       throw new Error('WhatsApp adapter is not connected.');
     }
+    const participants = message.chatId.endsWith('@g.us')
+      ? this.getGroupParticipantsForPrompt(message.chatId)
+      : undefined;
+    const botJid =
+      this.linkedJid || (this.phoneNumber ? `${this.phoneNumber}@s.whatsapp.net` : undefined);
+    const ownerDigits =
+      this.phoneNumber ?? (this.linkedJid ? normalizeJidDigits(this.linkedJid) : undefined);
+    const canonicalChatId = message.chatId.endsWith('@g.us')
+      ? message.chatId
+      : await this.historyStore.resolveCanonicalChatId(message.chatId);
     await sendWhatsappOutbound({
       sock: this.sock,
       message,
       loopGuard: this.loopGuard,
+      participants,
+      pollStore: this.pollStore,
+      botJid,
+      onBotMessageSent: async (info) => {
+        if (!info.messageId || !info.text.trim()) return;
+        await this.historyStore.recordMessages([
+          {
+            id: info.messageId,
+            chatId: canonicalChatId,
+            senderId: ownerDigits || botJid || 'bot',
+            senderName: this.agentName,
+            fromMe: true,
+            sentByBot: true,
+            text: info.text.trim(),
+            timestamp: info.timestamp,
+          },
+        ]);
+      },
     });
   }
 
@@ -433,6 +638,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       pairingCode: this.pairingCode,
       qrDataUrl: this.qrDataUrl,
       phoneNumber: maskedPhone,
+      botUsername: this.agentName,
       connectedAt: this.connectedAt,
       lastError: this.lastError,
       dmPolicy: this.dmPolicy,
@@ -521,11 +727,19 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         if (connectedDigits && !this.phoneNumber) {
           this.phoneNumber = connectedDigits;
         }
+        const ownerPnDigits = connectedDigits || this.phoneNumber;
+        if (this.linkedLid && ownerPnDigits) {
+          void this.historyStore
+            .recordLidPnMappings([{ lid: this.linkedLid, pn: ownerPnDigits }])
+            .catch(() => undefined);
+        }
+        void this.refreshAllParticipatingGroups().catch(() => undefined);
         void saveWhatsappMeta(this.stateEnv, {
           phoneNumber: this.phoneNumber,
           linkedJid: this.linkedJid,
           linkedLid: this.linkedLid,
           linkedAt: this.connectedAt,
+          agentName: this.agentName,
         }).catch(() => undefined);
         return;
       }
@@ -599,31 +813,705 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         return;
       }
       for (const msg of upsert.messages) {
-        void this.handleUpsertMessage(msg).catch(() => undefined);
+        void this.handleUpsertMessage(msg, upsert.type).catch((err) => {
+          this.lastError = err instanceof Error ? err.message : String(err);
+        });
       }
     });
+
+    const attachOptional = (sock.ev as { on?: (ev: string, fn: (arg: unknown) => void) => void }).on?.bind(
+      sock.ev,
+    );
+    if (attachOptional) {
+      try {
+        attachOptional('groups.update', (updates) => {
+          if (this.sock !== sock || !Array.isArray(updates)) return;
+          const nowTs = Date.now();
+          const groupUpdates: Array<{ id?: string; subject?: string }> = [];
+          for (const upd of updates as Array<{ id?: string; subject?: string }>) {
+            if (upd?.id && upd?.subject?.trim()) {
+              this.groupSubjectCache.set(upd.id, {
+                subject: upd.subject.trim(),
+                fetchedAt: nowTs,
+              });
+              groupUpdates.push({ id: upd.id, subject: upd.subject.trim() });
+            }
+          }
+          if (groupUpdates.length > 0) {
+            void this.historyStore.recordGroups(groupUpdates, nowTs).catch(() => undefined);
+          }
+        });
+
+        attachOptional('groups.upsert', (groups) => {
+          if (this.sock !== sock || !Array.isArray(groups)) return;
+          const typed = groups as Array<{
+            id?: string;
+            subject?: string;
+            participants?: readonly WhatsappGroupParticipantMeta[];
+          }>;
+          this.ingestGroupMetadataBatch(typed);
+          void this.historyStore.recordGroups(typed).catch(() => undefined);
+        });
+
+        attachOptional('group-participants.update', (upd) => {
+          if (this.sock !== sock || !upd || typeof upd !== 'object') return;
+          const groupId = (upd as { id?: string }).id;
+          if (groupId && groupId.endsWith('@g.us')) {
+            void this.resolveGroupInfo(groupId, true).catch(() => undefined);
+          }
+        });
+
+        attachOptional('lid-mapping.update', (mapping) => {
+          if (this.sock !== sock || !mapping || typeof mapping !== 'object') return;
+          const pair = mapping as { lid?: string; pn?: string };
+          void this.historyStore.recordLidPnMappings([pair]).catch(() => undefined);
+        });
+
+        const handleContacts = (contacts: unknown) => {
+          if (this.sock !== sock || !Array.isArray(contacts)) return;
+          void this.historyStore
+            .recordContacts(
+              contacts as ReadonlyArray<{
+                id?: string | null;
+                lid?: string | null;
+                phoneNumber?: string | null;
+                name?: string | null;
+                notify?: string | null;
+                verifiedName?: string | null;
+              }>,
+            )
+            .catch(() => undefined);
+        };
+        attachOptional('contacts.upsert', handleContacts);
+        attachOptional('contacts.update', handleContacts);
+
+        attachOptional('messaging-history.set', (payload) => {
+          if (this.sock !== sock || !payload || typeof payload !== 'object') return;
+          const data = payload as {
+            chats?: ReadonlyArray<{ id?: string | null; name?: string | null; subject?: string | null }>;
+            contacts?: ReadonlyArray<{
+              id?: string | null;
+              lid?: string | null;
+              phoneNumber?: string | null;
+              name?: string | null;
+              notify?: string | null;
+              verifiedName?: string | null;
+            }>;
+            messages?: readonly WAMessage[];
+            lidPnMappings?: ReadonlyArray<{ lid?: string | null; pn?: string | null }>;
+          };
+          void this.handleMessagingHistorySet(data).catch(() => undefined);
+        });
+      } catch {
+        // Minimal test sockets may not expose all optional events.
+      }
+    }
   }
 
-  private async handleUpsertMessage(msg: WAMessage): Promise<void> {
-    const remoteJid = msg.key?.remoteJid;
-    const messageId = msg.key?.id ?? undefined;
+  private ingestGroupMetadataBatch(
+    groups: ReadonlyArray<{
+      readonly id?: string | null;
+      readonly subject?: string | null;
+      readonly participants?: readonly WhatsappGroupParticipantMeta[];
+    }>,
+    nowTs = Date.now(),
+  ): void {
+    const baseBotIds = this.collectBotIdentitySet();
+    for (const meta of groups) {
+      const groupJid = meta?.id?.trim();
+      if (!groupJid || !groupJid.endsWith('@g.us')) continue;
+      const subject = meta.subject?.trim();
+      if (subject) {
+        this.groupSubjectCache.set(groupJid, { subject, fetchedAt: nowTs });
+      }
+      if (Array.isArray(meta.participants)) {
+        const partMap =
+          this.groupParticipantsCache.get(groupJid) ?? new Map<string, InboundParticipantInfo>();
+        const botExtra = this.groupBotIdsCache.get(groupJid) ?? new Set<string>();
+
+        for (const p of meta.participants) {
+          if (!p?.id) continue;
+          const isBotParticipant =
+            this.matchesBotIdentity(p.id, baseBotIds) ||
+            (p.lid ? this.matchesBotIdentity(p.lid, baseBotIds) : false) ||
+            (p.phoneNumber ? this.matchesBotIdentity(p.phoneNumber, baseBotIds) : false);
+          if (isBotParticipant) {
+            for (const candidate of [p.id, p.lid, p.phoneNumber]) {
+              if (!candidate) continue;
+              const trimmed = candidate.trim().toLowerCase();
+              if (trimmed) {
+                botExtra.add(trimmed);
+                botExtra.add(trimmed.replace(/:\d+(?=@)/, ''));
+              }
+              const digits = normalizeJidDigits(candidate);
+              if (digits) botExtra.add(digits);
+            }
+          }
+
+          const primaryDigits =
+            normalizeJidDigits(p.phoneNumber || '') || normalizeJidDigits(p.id);
+          const senderId = primaryDigits || p.id;
+          const displayName =
+            p.name?.trim() || p.notify?.trim() || p.verifiedName?.trim() || undefined;
+          const key = primaryDigits || p.id.toLowerCase();
+          const prev = partMap.get(key);
+          partMap.set(key, {
+            jid: p.id,
+            senderId,
+            name: displayName || prev?.name,
+          });
+        }
+
+        if (botExtra.size > 0) {
+          this.groupBotIdsCache.set(groupJid, botExtra);
+        }
+        this.groupParticipantsCache.set(groupJid, partMap);
+      }
+    }
+  }
+
+  private async refreshAllParticipatingGroups(): Promise<void> {
+    if (!this.sock?.groupFetchAllParticipating) return;
+    try {
+      const all = await this.sock.groupFetchAllParticipating();
+      if (!all || typeof all !== 'object') return;
+      const list = Object.values(all);
+      if (list.length === 0) return;
+      this.ingestGroupMetadataBatch(list);
+      await this.historyStore.recordGroups(list);
+    } catch {
+      // Best-effort participating groups preload.
+    }
+  }
+
+  private async handleMessagingHistorySet(payload: {
+    readonly chats?: ReadonlyArray<{ id?: string | null; name?: string | null; subject?: string | null }>;
+    readonly contacts?: ReadonlyArray<{
+      id?: string | null;
+      lid?: string | null;
+      phoneNumber?: string | null;
+      name?: string | null;
+      notify?: string | null;
+      verifiedName?: string | null;
+    }>;
+    readonly messages?: readonly WAMessage[];
+    readonly lidPnMappings?: ReadonlyArray<{ lid?: string | null; pn?: string | null }>;
+  }): Promise<void> {
+    if (Array.isArray(payload.lidPnMappings) && payload.lidPnMappings.length > 0) {
+      await this.historyStore.recordLidPnMappings(payload.lidPnMappings);
+    }
+    if (Array.isArray(payload.contacts) && payload.contacts.length > 0) {
+      await this.historyStore.recordContacts(payload.contacts);
+    }
+    if (Array.isArray(payload.chats) && payload.chats.length > 0) {
+      const groupChats = payload.chats
+        .filter((c) => c.id?.endsWith('@g.us'))
+        .map((c) => ({ id: c.id, subject: c.subject ?? c.name }));
+      if (groupChats.length > 0) {
+        this.ingestGroupMetadataBatch(groupChats);
+        await this.historyStore.recordGroups(groupChats);
+      }
+    }
+    if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+      await this.recordRawBaileysMessages(payload.messages);
+    }
+  }
+
+  private formatHistoryMessageText(extracted: ReturnType<typeof extractWhatsappMessageParts>): string {
+    if (extracted.text.trim()) {
+      return extracted.text.trim();
+    }
+    if (extracted.media) {
+      if (extracted.media.kind === 'image') return '[Image attached]';
+      if (extracted.media.kind === 'audio') return '[Audio message]';
+      return `[Document attached: ${extracted.media.filename}]`;
+    }
+    return '';
+  }
+
+  private async recordRawBaileysMessages(messages: readonly WAMessage[]): Promise<void> {
+    const records: WhatsappHistoryRecord[] = [];
+    for (const msg of messages) {
+      if (!msg || msg.messageStubType) continue;
+      const key = msg.key as
+        | (WAMessage['key'] & { remoteJidAlt?: string; participantAlt?: string })
+        | undefined;
+      const remoteJid = key?.remoteJid?.trim();
+      const messageId = key?.id?.trim();
+      if (!remoteJid || !messageId || isBroadcastJid(remoteJid)) continue;
+
+      const extracted = extractWhatsappMessageParts(msg);
+      const bodyText = this.formatHistoryMessageText(extracted);
+      if (!bodyText) continue;
+
+      const isGroup = remoteJid.endsWith('@g.us');
+      const rawSenderJid = (isGroup ? key?.participant : undefined) || remoteJid;
+      let altJid = isGroup ? key?.participantAlt : key?.remoteJidAlt;
+      if (!altJid && rawSenderJid.endsWith('@lid')) {
+        const mappedPn = await this.historyStore.getPnForLid(rawSenderJid);
+        if (mappedPn) altJid = `${mappedPn}@s.whatsapp.net`;
+      }
+
+      const rawDigits = normalizeJidDigits(rawSenderJid);
+      const altDigits = altJid ? normalizeJidDigits(altJid) : '';
+      const senderId = key?.fromMe
+        ? this.phoneNumber || altDigits || rawDigits || rawSenderJid
+        : altDigits || rawDigits || rawSenderJid;
+
+      const canonicalChatId = await this.historyStore.resolveCanonicalChatId(
+        remoteJid,
+        !isGroup ? altJid : undefined,
+      );
+      const senderName = key?.fromMe
+        ? this.agentName
+        : msg.pushName?.trim() ||
+          (await this.historyStore.getContactName(senderId)) ||
+          (await this.historyStore.getContactName(rawSenderJid));
+
+      records.push({
+        id: messageId,
+        chatId: canonicalChatId,
+        senderId,
+        ...(senderName ? { senderName } : {}),
+        fromMe: Boolean(key?.fromMe),
+        text: bodyText,
+        timestamp: this.extractMessageTimestampMs(msg.messageTimestamp),
+      });
+    }
+    if (records.length > 0) {
+      await this.historyStore.recordMessages(records);
+    }
+  }
+
+  private extractMessageTimestampMs(rawTs: WAMessage['messageTimestamp']): number {
+    if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+      return rawTs > 1_000_000_000_000 ? rawTs : rawTs * 1000;
+    }
+    if (rawTs && typeof rawTs === 'object' && 'low' in rawTs && typeof rawTs.low === 'number') {
+      return rawTs.low * 1000;
+    }
+    return Date.now();
+  }
+
+  private recordGroupParticipant(
+    groupJid: string,
+    rawSenderJid: string,
+    senderId: string,
+    displayName?: string,
+  ): void {
+    const botIds = this.collectBotIdentitySet(this.groupBotIdsCache.get(groupJid));
+    if (
+      this.matchesBotIdentity(rawSenderJid, botIds) ||
+      this.matchesBotIdentity(senderId, botIds)
+    ) {
+      return;
+    }
+    const partMap =
+      this.groupParticipantsCache.get(groupJid) ?? new Map<string, InboundParticipantInfo>();
+    const key = normalizeJidDigits(senderId) || rawSenderJid.toLowerCase();
+    const prev = partMap.get(key);
+    partMap.set(key, {
+      jid: rawSenderJid,
+      senderId,
+      name: displayName?.trim() || prev?.name,
+    });
+    this.groupParticipantsCache.set(groupJid, partMap);
+  }
+
+  private lookupGroupParticipantPnJid(groupJid: string, lidJid: string): string | undefined {
+    const lidDigits = normalizeJidDigits(lidJid);
+    if (!lidDigits) return undefined;
+    const partMap = this.groupParticipantsCache.get(groupJid);
+    if (!partMap) return undefined;
+    for (const p of partMap.values()) {
+      if (normalizeJidDigits(p.jid) === lidDigits) {
+        const pnDigits = normalizeJidDigits(p.senderId);
+        if (pnDigits && pnDigits !== lidDigits) {
+          return `${pnDigits}@s.whatsapp.net`;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveGroupInfo(
+    groupJid: string,
+    forceRefresh = false,
+  ): Promise<{
+    readonly subject?: string;
+    readonly participants: InboundParticipantInfo[];
+    readonly botExtraIds?: ReadonlySet<string>;
+  }> {
+    const cached = this.groupSubjectCache.get(groupJid);
+    const nowTs = Date.now();
+    if (!forceRefresh && cached && nowTs - cached.fetchedAt < 5 * 60_000) {
+      return {
+        subject: cached.subject,
+        participants: this.getGroupParticipantsForPrompt(groupJid),
+        botExtraIds: this.groupBotIdsCache.get(groupJid),
+      };
+    }
+    try {
+      const meta = await this.sock?.groupMetadata?.(groupJid);
+      if (meta) {
+        this.ingestGroupMetadataBatch([{ ...meta, id: meta.id || groupJid }], nowTs);
+        await this.historyStore.recordGroups([{ ...meta, id: meta.id || groupJid }], nowTs);
+      }
+      return {
+        subject: meta?.subject?.trim() ?? cached?.subject,
+        participants: this.getGroupParticipantsForPrompt(groupJid),
+        botExtraIds: this.groupBotIdsCache.get(groupJid),
+      };
+    } catch {
+      // Best-effort group metadata lookup.
+    }
+    return {
+      subject: cached?.subject,
+      participants: this.getGroupParticipantsForPrompt(groupJid),
+      botExtraIds: this.groupBotIdsCache.get(groupJid),
+    };
+  }
+
+  private collectBotIdentitySet(extraIds?: ReadonlySet<string>): Set<string> {
+    const ids = new Set<string>(extraIds);
+    const candidates = [
+      this.linkedJid,
+      this.linkedLid,
+      this.sock?.user?.id,
+      this.sock?.user?.lid,
+      this.phoneNumber,
+    ];
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const trimmed = raw.trim().toLowerCase();
+      if (trimmed) {
+        ids.add(trimmed);
+        ids.add(trimmed.replace(/:\d+(?=@)/, ''));
+      }
+      const digits = normalizeJidDigits(raw);
+      if (digits) ids.add(digits);
+    }
+    return ids;
+  }
+
+  private matchesBotIdentity(jidOrId: string, botIds: ReadonlySet<string>): boolean {
+    const cleaned = jidOrId.trim().toLowerCase();
+    if (!cleaned) return false;
+    if (botIds.has(cleaned) || botIds.has(cleaned.replace(/:\d+(?=@)/, ''))) {
+      return true;
+    }
+    const digits = normalizeJidDigits(cleaned);
+    return Boolean(digits && botIds.has(digits));
+  }
+
+  private isGroupMessageAddressedToBot(params: {
+    readonly text: string;
+    readonly mentionedJids?: readonly string[];
+    readonly quotedParticipant?: string;
+    readonly quotedStanzaId?: string;
+    readonly fromMe: boolean;
+    readonly extraBotIds?: ReadonlySet<string>;
+  }): boolean {
+    const botIds = this.collectBotIdentitySet(params.extraBotIds);
+
+    // 1. Native WhatsApp @mention (covers both @s.whatsapp.net and @lid JIDs)
+    if (params.mentionedJids?.some((jid) => this.matchesBotIdentity(jid, botIds))) {
+      return true;
+    }
+
+    // 2. Direct quote-reply to a message sent by this agent (always accepted),
+    //    or quote-reply by another member to the bot's WhatsApp JID/LID.
+    if (params.quotedStanzaId && this.loopGuard.wasSentByAgent(params.quotedStanzaId)) {
+      return true;
+    }
+    if (!params.fromMe && params.quotedParticipant && this.matchesBotIdentity(params.quotedParticipant, botIds)) {
+      return true;
+    }
+
+    // 3. Explicit text wake mention (e.g. "@Skye" or "@<botNumber>"), ignoring WhatsApp BiDi/zero-width marks.
+    const cleanText = params.text
+      .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
+      .trim();
+    if (cleanText) {
+      for (const name of this.botMentionNames) {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (
+          new RegExp(
+            `(?:^|[\\s,([{"'])@${escaped}(?=$|[\\s.,!?:;)\\]}'"/\\\\]|[^\\p{L}\\p{N}_-])`,
+            'iu',
+          ).test(cleanText)
+        ) {
+          return true;
+        }
+      }
+      for (const id of botIds) {
+        if (
+          /^\d{7,}$/.test(id) &&
+          new RegExp(`(?:^|[\\s,([{"'])@${id}(?=$|\\D)`).test(cleanText)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private async handleUpsertMessage(msg: WAMessage, upsertType?: string): Promise<void> {
+    if (msg.messageStubType) {
+      return;
+    }
+    const key = msg.key as (WAMessage['key'] & {
+      remoteJidAlt?: string;
+      participantAlt?: string;
+    }) | undefined;
+    const remoteJid = key?.remoteJid;
+    if (!remoteJid) {
+      return;
+    }
+
+    const msgTimestampMs = this.extractMessageTimestampMs(msg.messageTimestamp);
+    const extracted = extractWhatsappMessageParts(msg);
+    const isGroup = remoteJid.endsWith('@g.us');
+    const rawSenderJid = (isGroup ? key?.participant : undefined) || remoteJid;
+    let altJid = isGroup ? key?.participantAlt : key?.remoteJidAlt;
+    if (!altJid && rawSenderJid.endsWith('@lid')) {
+      try {
+        altJid = (await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(rawSenderJid)) ?? undefined;
+      } catch {
+        // Best-effort LID -> phone JID resolution.
+      }
+      if (!altJid) {
+        const storedPn = await this.historyStore.getPnForLid(rawSenderJid);
+        if (storedPn) altJid = `${storedPn}@s.whatsapp.net`;
+      }
+    }
+
+    let groupInfo:
+      | {
+          readonly subject?: string;
+          readonly participants: InboundParticipantInfo[];
+          readonly botExtraIds?: ReadonlySet<string>;
+        }
+      | undefined;
+    if (isGroup) {
+      groupInfo = await this.resolveGroupInfo(remoteJid);
+      if (!altJid && rawSenderJid.endsWith('@lid')) {
+        altJid = this.lookupGroupParticipantPnJid(remoteJid, rawSenderJid);
+      }
+    }
+
+    if (rawSenderJid.endsWith('@lid') && altJid) {
+      const pnDigits = normalizeJidDigits(altJid);
+      const lidDigits = normalizeJidDigits(rawSenderJid);
+      if (pnDigits && lidDigits) {
+        await this.historyStore.recordLidPnMappings([{ lid: lidDigits, pn: pnDigits }]);
+      }
+    }
+
+    const messageId = key?.id ?? undefined;
     const ownerDigits =
       this.phoneNumber ?? (this.linkedJid ? normalizeJidDigits(this.linkedJid) : undefined);
     const lidDigits = this.linkedLid ? normalizeJidDigits(this.linkedLid) : undefined;
+    const remoteAltDigits =
+      !isGroup && key?.remoteJidAlt
+        ? normalizeJidDigits(key.remoteJidAlt)
+        : altJid && !isGroup
+          ? normalizeJidDigits(altJid)
+          : undefined;
 
     const decision = this.loopGuard.shouldProcessUpsertMessage({
       messageId,
       remoteJid,
-      fromMe: msg.key?.fromMe ?? undefined,
+      remoteAltDigits,
+      fromMe: key?.fromMe ?? undefined,
       linkedOwnerDigits: ownerDigits,
       linkedLidDigits: lidDigits,
+      text: extracted.text,
     });
 
-    if (!decision.accept || !remoteJid) {
+    const rawDigits = normalizeJidDigits(rawSenderJid);
+    const altDigits = altJid ? normalizeJidDigits(altJid) : '';
+    const senderId = altDigits || rawDigits || rawSenderJid;
+
+    const resolvedCanonical = await this.historyStore.resolveCanonicalChatId(
+      remoteJid,
+      !isGroup ? altJid : undefined,
+    );
+    const canonicalChatId = isGroup
+      ? remoteJid
+      : decision.isSelfChat
+        ? ownerDigits
+          ? `${ownerDigits}@s.whatsapp.net`
+          : resolvedCanonical
+        : resolvedCanonical;
+
+    const knownContactName =
+      msg.pushName?.trim() ||
+      (await this.historyStore.getContactName(senderId)) ||
+      (await this.historyStore.getContactName(rawSenderJid));
+
+    if (knownContactName && !key?.fromMe) {
+      await this.historyStore.recordContacts([
+        {
+          id: rawSenderJid,
+          phoneNumber: altDigits ? `${altDigits}@s.whatsapp.net` : undefined,
+          notify: knownContactName,
+        },
+      ]);
+    }
+
+    const contactDirectory = await this.historyStore.getContactDirectory();
+    const resolveMentions = (
+      rawText: string,
+      participants?: readonly InboundParticipantInfo[],
+      extraBotIds?: ReadonlySet<string>,
+    ): string =>
+      resolveInboundWhatsappMentions(rawText, {
+        agentName: this.agentName,
+        botIds: Array.from(this.collectBotIdentitySet(extraBotIds)),
+        participants,
+        extraLabelByDigits: contactDirectory,
+      });
+
+    const readableText = resolveMentions(
+      extracted.text,
+      groupInfo?.participants,
+      groupInfo?.botExtraIds,
+    );
+
+    // Record live DM/group messages (including unmentioned group chatter & manual owner phone messages)
+    // into WhatsappHistoryStore before filtering, skipping echoes already sent by the agent itself.
+    const isAgentEcho =
+      this.loopGuard.wasSentByAgent(messageId) ||
+      (Boolean(key?.fromMe) && this.loopGuard.wasRecentOutboundText(remoteJid, extracted.text));
+    const historyBody = readableText.trim()
+      ? readableText.trim()
+      : this.formatHistoryMessageText(extracted);
+    if (!isBroadcastJid(remoteJid) && !isAgentEcho && messageId && historyBody) {
+      await this.historyStore.recordMessages([
+        {
+          id: messageId,
+          chatId: canonicalChatId,
+          senderId: key?.fromMe ? ownerDigits || senderId : senderId,
+          ...(knownContactName || key?.fromMe
+            ? { senderName: key?.fromMe ? this.agentName : knownContactName }
+            : {}),
+          fromMe: Boolean(key?.fromMe),
+          sentByBot: false,
+          text: historyBody,
+          timestamp: msgTimestampMs,
+        },
+      ]);
+    }
+
+    if (upsertType === 'append' && this.connectedAt && msgTimestampMs < this.connectedAt - 120_000) {
       return;
     }
 
-    const extracted = extractWhatsappMessageParts(msg);
+    if (extracted.pollUpdate && !isBroadcastJid(remoteJid) && !this.loopGuard.wasSentByAgent(messageId)) {
+      const partMap = isGroup ? this.groupParticipantsCache.get(remoteJid) : undefined;
+      const participantKey = normalizeJidDigits(senderId) || rawSenderJid.toLowerCase();
+      const cachedParticipant = partMap?.get(participantKey);
+      const voterLabel = knownContactName || cachedParticipant?.name || senderId;
+      const voterJid = key?.fromMe
+        ? this.linkedJid || this.sock?.user?.id || rawSenderJid
+        : rawSenderJid;
+      const voterCandidates = [
+        rawSenderJid,
+        altJid,
+        this.linkedJid,
+        this.linkedLid,
+        this.sock?.user?.id,
+        this.sock?.user?.lid,
+      ].filter((v): v is string => Boolean(v));
+      const creatorCandidates = [
+        this.linkedJid,
+        this.linkedLid,
+        this.sock?.user?.id,
+        this.sock?.user?.lid,
+      ].filter((v): v is string => Boolean(v));
+
+      this.pollStore.recordPollVoteUpdate({
+        pollUpdate: extracted.pollUpdate,
+        voterJid,
+        voterLabel,
+        voterJidCandidates: voterCandidates,
+        creatorJidCandidates: creatorCandidates,
+      });
+      return;
+    }
+
+    if (extracted.pollCreation && messageId && !isBroadcastJid(remoteJid)) {
+      this.pollStore.recordPollCreation({
+        pollId: messageId,
+        chatId: remoteJid,
+        creatorJid: key?.fromMe
+          ? this.linkedJid || this.sock?.user?.id || rawSenderJid
+          : rawSenderJid,
+        question: extracted.pollCreation.question,
+        options: extracted.pollCreation.options,
+        selectableCount: extracted.pollCreation.selectableCount,
+        messageSecret: extracted.pollCreation.messageSecret,
+        now: msgTimestampMs,
+      });
+    }
+
+    if (!decision.accept) {
+      return;
+    }
+
+    const senderAliases = Array.from(
+      new Set(
+        [rawSenderJid, rawDigits, altJid, altDigits].filter(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0,
+        ),
+      ),
+    );
+
+    // OpenClaw-style batching key:
+    // - 1-to-1 DMs batch per canonical chat
+    // - Group chats batch per (group, sender) so distinct speakers stay separate
+    const debounceKey = isGroup
+      ? `whatsapp:${canonicalChatId}:${senderId}`
+      : `whatsapp:${canonicalChatId}`;
+
+    let groupName: string | undefined;
+    let groupParticipants: InboundParticipantInfo[] | undefined;
+    let wasMentioned = false;
+    if (isGroup) {
+      this.recordGroupParticipant(
+        remoteJid,
+        rawSenderJid,
+        senderId,
+        knownContactName || undefined,
+      );
+      groupInfo = await this.resolveGroupInfo(remoteJid);
+      groupName = groupInfo.subject;
+      groupParticipants = groupInfo.participants;
+      await this.pairing.recordObservedGroup({
+        channelId: this.id,
+        chatId: remoteJid,
+        name: groupName,
+        senderId,
+        senderName: knownContactName || undefined,
+      });
+
+      wasMentioned = this.isGroupMessageAddressedToBot({
+        text: extracted.text,
+        mentionedJids: extracted.mentionedJids,
+        quotedParticipant: extracted.quotedParticipant,
+        quotedStanzaId: extracted.quotedStanzaId,
+        fromMe: Boolean(key?.fromMe),
+        extraBotIds: groupInfo.botExtraIds,
+      });
+      // Group mention chaining: allow a quick plain follow-up from the same sender
+      // to join an already-open mentioned debounce buffer in this group.
+      if (!wasMentioned && !this.debouncer.hasPending(debounceKey)) {
+        return;
+      }
+    }
+
     const attachments = await downloadWhatsappAttachments({
       msg,
       extracted,
@@ -634,25 +1522,232 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       return;
     }
 
-    const senderJid = msg.key?.participant || remoteJid;
-    const senderId = normalizeJidDigits(senderJid) || senderJid;
+    // Re-translate with refreshed group participants if groupMetadata loaded new names above.
+    const finalText = isGroup
+      ? resolveMentions(extracted.text, groupParticipants, groupInfo?.botExtraIds)
+      : readableText;
 
-    await this.gateway.handleInbound({
+    const preAccess = await this.pairing.checkAccess({
       channelId: this.id,
-      chatId: remoteJid,
       senderId,
-      senderName: msg.pushName || undefined,
-      messageId,
-      isGroup: remoteJid.endsWith('@g.us'),
-      fromMe: Boolean(msg.key?.fromMe),
+      senderAliases,
       isSelfChat: decision.isSelfChat,
-      text: extracted.text,
-      attachments: attachments.length > 0 ? attachments : undefined,
-      timestamp:
-        typeof msg.messageTimestamp === 'number'
-          ? msg.messageTimestamp * 1000
-          : Date.now(),
-      raw: msg,
+      isGroup,
+      chatId: remoteJid,
+      fromMe: Boolean(key?.fromMe),
     });
+
+    let sharedGroups: InboundSharedGroupInfo[] | undefined;
+    let groupTranscriptAccess: InboundGroupTranscriptAccess | undefined;
+
+    if (preAccess.allowed) {
+      let accessibleGroups: InboundSharedGroupInfo[] = [];
+      if (isGroup) {
+        accessibleGroups = [{ chatId: remoteJid, name: groupName || 'WhatsApp Group' }];
+      } else if (decision.isSelfChat) {
+        accessibleGroups = await this.historyStore.listRecordedGroups();
+      } else {
+        const commonGroups = await this.historyStore.findSharedGroups([
+          rawSenderJid,
+          altJid,
+          senderId,
+          ...senderAliases,
+        ]);
+        if (commonGroups.length > 0) {
+          sharedGroups = commonGroups;
+          accessibleGroups = commonGroups;
+        }
+      }
+
+      if (accessibleGroups.length > 0) {
+        const allowedChatIds = new Set(accessibleGroups.map((g) => g.chatId));
+        groupTranscriptAccess = {
+          allowedGroups: accessibleGroups,
+          getGroupStats: async (chatId) => {
+            if (!allowedChatIds.has(chatId)) {
+              return { messageCount: 0, todayCount: 0 };
+            }
+            return this.historyStore.getChatTranscriptStats(chatId);
+          },
+          readTranscript: async (query) => {
+            if (!allowedChatIds.has(query.chatId)) {
+              return {
+                messages: [],
+                totalMatched: 0,
+                truncated: false,
+                effectiveRangeLabel: 'unauthorized group',
+              };
+            }
+            const rawResult = await this.historyStore.queryGroupTranscript(query);
+            const liveContacts = await this.historyStore.getContactDirectory();
+            const targetParticipants = this.getGroupParticipantsForPrompt(query.chatId);
+            const botIdsList = Array.from(
+              this.collectBotIdentitySet(this.groupBotIdsCache.get(query.chatId)),
+            );
+            return {
+              ...rawResult,
+              messages: rawResult.messages.map((m) => ({
+                ...m,
+                text: resolveInboundWhatsappMentions(m.text, {
+                  agentName: this.agentName,
+                  botIds: botIdsList,
+                  participants: targetParticipants,
+                  extraLabelByDigits: liveContacts,
+                }),
+              })),
+            };
+          },
+        };
+      }
+    }
+
+    const activePolls = this.pollStore.listActivePolls(remoteJid);
+
+    await this.debouncer.enqueue({
+      debounceKey,
+      chatId: remoteJid,
+      canonicalChatId,
+      senderId,
+      senderAliases,
+      senderName: knownContactName || undefined,
+      messageId,
+      isGroup,
+      groupName,
+      groupParticipants:
+        groupParticipants && groupParticipants.length > 0 ? groupParticipants : undefined,
+      totalParticipantCount:
+        isGroup && groupParticipants ? groupParticipants.length + 1 : undefined,
+      extraBotIds: groupInfo?.botExtraIds,
+      sharedGroups,
+      groupTranscriptAccess,
+      activePolls: activePolls.length > 0 ? activePolls : undefined,
+      wasMentioned: wasMentioned || (isGroup && this.debouncer.hasPending(debounceKey)),
+      fromMe: Boolean(key?.fromMe),
+      isSelfChat: decision.isSelfChat,
+      text: finalText,
+      attachments: attachments.length > 0 ? attachments : undefined,
+      timestamp: msgTimestampMs,
+      msg,
+    });
+  }
+
+  private async flushBufferedTurn(items: readonly BufferedWhatsappTurn[]): Promise<void> {
+    if (items.length === 0) return;
+    const latest = items[items.length - 1]!;
+    const first = items[0]!;
+    const batchIds = Array.from(
+      new Set(items.map((i) => i.messageId).filter((id): id is string => Boolean(id))),
+    );
+    const batchIdSet = new Set(batchIds);
+
+    const combinedText = items
+      .map((i) => i.text.trim())
+      .filter((t) => t.length > 0)
+      .join('\n');
+
+    const mergedAttachments = items.flatMap((i) => i.attachments ?? []);
+    if (!combinedText && mergedAttachments.length === 0) {
+      return;
+    }
+
+    const preAccess = await this.pairing.checkAccess({
+      channelId: this.id,
+      senderId: latest.senderId,
+      senderAliases: latest.senderAliases,
+      isSelfChat: latest.isSelfChat,
+      isGroup: latest.isGroup,
+      chatId: latest.chatId,
+      fromMe: latest.fromMe,
+    });
+
+    let syncedHistory: WhatsappHistoryRecord[] | undefined;
+    let undeliveredHistory: WhatsappHistoryRecord[] | undefined;
+
+    if (preAccess.allowed) {
+      if (
+        first.msg.key &&
+        first.messageId &&
+        this.sock?.fetchMessageHistory &&
+        (await this.historyStore.needsOnDemandSync(latest.canonicalChatId))
+      ) {
+        await this.historyStore.markOnDemandSynced(latest.canonicalChatId);
+        const waitPromise = this.historyStore.waitForChatSync(latest.canonicalChatId, 1_200);
+        try {
+          await this.sock.fetchMessageHistory(50, first.msg.key, first.timestamp);
+          await waitPromise;
+        } catch {
+          // Best-effort on-demand history fetch.
+        }
+      }
+
+      const contactDir = await this.historyStore.getContactDirectory();
+      const botIdsList = Array.from(this.collectBotIdentitySet(latest.extraBotIds));
+      const translateHistory = (records: WhatsappHistoryRecord[]): WhatsappHistoryRecord[] =>
+        records.map((m) => ({
+          ...m,
+          text: resolveInboundWhatsappMentions(m.text, {
+            agentName: this.agentName,
+            botIds: botIdsList,
+            participants: latest.groupParticipants,
+            extraLabelByDigits: contactDir,
+          }),
+        }));
+
+      const fullHistory = (await this.historyStore.getMessages(latest.canonicalChatId)).filter(
+        (m) => !batchIdSet.has(m.id),
+      );
+      if (fullHistory.length > 0) {
+        syncedHistory = translateHistory(fullHistory);
+      }
+
+      const unseen = (
+        await this.historyStore.getUndeliveredMessages(latest.canonicalChatId)
+      ).filter((m) => !batchIdSet.has(m.id));
+      if (unseen.length > 0) {
+        undeliveredHistory = translateHistory(unseen);
+      }
+    }
+
+    const activePolls = this.pollStore.listActivePolls(latest.chatId);
+    const botPhoneDigits =
+      this.phoneNumber ?? (this.linkedJid ? normalizeJidDigits(this.linkedJid) : undefined);
+    const botLidDigits = this.linkedLid ? normalizeJidDigits(this.linkedLid) : undefined;
+
+    void this.sock?.sendPresenceUpdate?.('composing', latest.chatId).catch(() => undefined);
+    try {
+      await this.gateway.handleInbound({
+        channelId: this.id,
+        chatId: latest.chatId,
+        canonicalChatId: latest.canonicalChatId,
+        senderId: latest.senderId,
+        senderAliases: latest.senderAliases,
+        senderName: latest.senderName,
+        agentName: this.agentName,
+        botPhoneDigits: botPhoneDigits || undefined,
+        botLidDigits: botLidDigits || undefined,
+        messageId: latest.messageId,
+        isGroup: latest.isGroup,
+        groupName: latest.groupName,
+        groupParticipants: latest.groupParticipants,
+        totalParticipantCount: latest.totalParticipantCount,
+        sharedGroups: latest.sharedGroups,
+        groupTranscriptAccess: latest.groupTranscriptAccess,
+        syncedHistory,
+        undeliveredHistory,
+        onHistoryDelivered: async (ids) => {
+          await this.historyStore.markDelivered(latest.canonicalChatId, [...ids, ...batchIds]);
+        },
+        activePolls: activePolls.length > 0 ? activePolls : latest.activePolls,
+        wasMentioned: items.some((i) => i.wasMentioned),
+        fromMe: latest.fromMe,
+        isSelfChat: latest.isSelfChat,
+        text: combinedText,
+        attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+        timestamp: latest.timestamp,
+        raw: latest.msg,
+      });
+    } finally {
+      void this.sock?.sendPresenceUpdate?.('paused', latest.chatId).catch(() => undefined);
+    }
   }
 }

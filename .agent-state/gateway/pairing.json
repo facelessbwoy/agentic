@@ -1,0 +1,24 @@
+{
+  "policies": {
+    "whatsapp": "pairing"
+  },
+  "allowFrom": {
+    "whatsapp": [
+      "+256787400229"
+    ]
+  },
+  "pending": [],
+  "groupPolicies": {},
+  "allowedGroups": {},
+  "observedGroups": {
+    "whatsapp": [
+      {
+        "chatId": "120363415676974514@g.us",
+        "name": "G.O.A.Ts",
+        "lastSenderId": "256787400229",
+        "lastSenderName": "Douglas",
+        "lastSeenAt": 1798211170156
+      }
+    ]
+  }
+}

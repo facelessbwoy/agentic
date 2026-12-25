@@ -23,7 +23,7 @@ import {
   DEFAULT_WORKSPACE_INSTRUCTIONS_PATH,
   SystemPromptBuilder,
 } from '../prompts/builder.js';
-import type { RuntimeEnvironmentMeta } from '../prompts/defaults.js';
+import type { PromptSection, RuntimeEnvironmentMeta } from '../prompts/defaults.js';
 import type { ModelCatalog, ProviderRegistry } from '../providers/index.js';
 import {
   createTextMessage,
@@ -39,9 +39,10 @@ import {
 } from '../types/state.js';
 import type { ExecutionEnvironment } from '../types/tools.js';
 import { InMemoryExecutionEnvironment } from '../tools/environments/memory.js';
-import type { ToolRegistry } from '../tools/registry.js';
+import { ToolRegistry, type AnyAgentTool } from '../tools/registry.js';
 import { EnvCheckpointStore } from './checkpoint.js';
 import type { LoopDeps } from './deps.js';
+import type { SteeringGateDrainSource } from '../gateway/lanes.js';
 import {
   queryLoop,
   type LoopEvent,
@@ -98,7 +99,15 @@ export interface AgentRunParams {
   readonly contextWindowOverride?: number;
   readonly workspaceInstructionsOverride?: string;
   readonly additionalSystemPrompt?: string;
+  /** Structured per-turn prompt sections preserving cacheable vs dynamic prompt tiers. */
+  readonly additionalSystemSections?: readonly PromptSection[];
   readonly initialMessages?: readonly Message[];
+  /** Optional per-turn/per-scope MemoryManager overriding the engine-wide memory store. */
+  readonly memoryManager?: MemoryManager;
+  /** Optional per-turn extra tools merged into an ephemeral ToolRegistry without mutating engine.toolRegistry. */
+  readonly additionalTools?: readonly AnyAgentTool[];
+  /** Optional per-turn steering gate for mid-run message admission. */
+  readonly steeringGate?: SteeringGateDrainSource;
   readonly metadata?: Readonly<Record<string, unknown>>;
   readonly signal?: AbortSignal;
 }
@@ -158,6 +167,19 @@ export class AgentEngine {
     this.checkpointStore = options.checkpointStore ?? new EnvCheckpointStore(this.stateEnv);
   }
 
+  public createScopedMemoryManager(scopeKey: string): MemoryManager {
+    const safeScope =
+      scopeKey
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'default';
+    return new MemoryManager({
+      store: new EnvMemoryStore(this.stateEnv, {
+        baseDir: `.agent/memory/scopes/${safeScope}`,
+      }),
+    });
+  }
+
   public async initializeWorkspace(force = false): Promise<void> {
     if (this.workspaceLoaded && !force) return;
     if (this.options.autoLoadWorkspace !== false) {
@@ -189,6 +211,8 @@ export class AgentEngine {
   private async assemblePrompts(
     overrideInstructions?: string,
     additionalSystemPrompt?: string,
+    additionalSystemSections?: readonly PromptSection[],
+    activeMemoryManager: MemoryManager | undefined = this.memoryManager,
   ): Promise<{
     readonly cacheableSystemPrompt: string;
     readonly dynamicSystemPrompt: string;
@@ -218,8 +242,8 @@ export class AgentEngine {
       );
     }
 
-    if (this.memoryManager) {
-      const memSection = await this.memoryManager.getPromptSection();
+    if (activeMemoryManager) {
+      const memSection = await activeMemoryManager.getPromptSection();
       builder.addSection(memSection);
     }
 
@@ -236,6 +260,12 @@ export class AgentEngine {
     );
 
     builder.setSkillsCatalog(this.extensions.getSkillCatalog());
+
+    if (additionalSystemSections && additionalSystemSections.length > 0) {
+      for (const section of additionalSystemSections) {
+        builder.addSection(section);
+      }
+    }
 
     if (additionalSystemPrompt && additionalSystemPrompt.trim().length > 0) {
       builder.addSection({
@@ -272,6 +302,7 @@ export class AgentEngine {
     result: LoopTerminalResult,
     modelTarget: string,
     reasoningEffort?: ReasoningEffort,
+    activeMemoryManager: MemoryManager | undefined = this.memoryManager,
   ): Promise<void> {
     await this.hookRunner.run('session_end', {
       sessionId: result.state.sessionId,
@@ -282,14 +313,14 @@ export class AgentEngine {
       },
     });
 
-    if (!this.memoryManager) return;
+    if (!activeMemoryManager) return;
 
-    await this.memoryManager.recordSessionCompleted();
+    await activeMemoryManager.recordSessionCompleted();
 
     if (this.options.enableAutoDream === false) return;
 
     const resolved = this.providerRegistry.resolveTarget(modelTarget);
-    const dreamPromise = this.memoryManager
+    const dreamPromise = activeMemoryManager
       .maybeRunAutoDream({
         provider: resolved.provider,
         modelConfig: {
@@ -329,14 +360,25 @@ export class AgentEngine {
       readonly contextWindowOverride?: number;
       readonly workspaceInstructionsOverride?: string;
       readonly additionalSystemPrompt?: string;
+      readonly additionalSystemSections?: readonly PromptSection[];
+      readonly memoryManager?: MemoryManager;
+      readonly additionalTools?: readonly AnyAgentTool[];
+      readonly steeringGate?: SteeringGateDrainSource;
       readonly signal?: AbortSignal;
     },
   ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
     await this.initializeWorkspace();
 
+    const activeMemoryManager = params.memoryManager ?? this.memoryManager;
+    const effectiveToolRegistry =
+      params.additionalTools && params.additionalTools.length > 0
+        ? new ToolRegistry([...this.toolRegistry.list(), ...params.additionalTools])
+        : this.toolRegistry;
     const prompts = await this.assemblePrompts(
       params.workspaceInstructionsOverride,
       params.additionalSystemPrompt,
+      params.additionalSystemSections,
+      activeMemoryManager,
     );
 
     const loopParams: QueryLoopParams = {
@@ -358,12 +400,13 @@ export class AgentEngine {
       contextWindowOverride: params.contextWindowOverride,
       providerRegistry: this.providerRegistry,
       catalog: this.catalog,
-      toolRegistry: this.toolRegistry,
+      toolRegistry: effectiveToolRegistry,
       env: this.env,
       stateEnv: this.stateEnv,
       hookRunner: this.hookRunner,
-      memoryManager: this.memoryManager,
+      memoryManager: activeMemoryManager,
       checkpointStore: this.checkpointStore,
+      steeringGate: params.steeringGate,
       signal: params.signal,
       deps: this.options.deps,
     };
@@ -379,7 +422,12 @@ export class AgentEngine {
       yield next.value;
     }
 
-    await this.runPostSessionHooks(result, params.modelTarget, params.reasoningEffort);
+    await this.runPostSessionHooks(
+      result,
+      params.modelTarget,
+      params.reasoningEffort,
+      activeMemoryManager,
+    );
     return result;
   }
 
@@ -423,6 +471,10 @@ export class AgentEngine {
       contextWindowOverride: params.contextWindowOverride,
       workspaceInstructionsOverride: params.workspaceInstructionsOverride,
       additionalSystemPrompt: params.additionalSystemPrompt,
+      additionalSystemSections: params.additionalSystemSections,
+      memoryManager: params.memoryManager,
+      additionalTools: params.additionalTools,
+      steeringGate: params.steeringGate,
       signal: params.signal,
     });
   }
@@ -488,6 +540,10 @@ export class AgentEngine {
       contextWindowOverride: params.contextWindowOverride,
       workspaceInstructionsOverride: params.workspaceInstructionsOverride,
       additionalSystemPrompt: params.additionalSystemPrompt,
+      additionalSystemSections: params.additionalSystemSections,
+      memoryManager: params.memoryManager,
+      additionalTools: params.additionalTools,
+      steeringGate: params.steeringGate,
       signal: params.signal,
     });
   }

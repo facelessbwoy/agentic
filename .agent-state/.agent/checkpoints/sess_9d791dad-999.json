@@ -1,0 +1,40 @@
+{
+  "sessionId": "sess_9d791dad-999",
+  "updatedAt": 1798207724234,
+  "state": {
+    "sessionId": "sess_9d791dad-999",
+    "messages": [
+      {
+        "id": "msg_u_0_1798207724158",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hi"
+          }
+        ],
+        "timestamp": 1798207724158
+      }
+    ],
+    "turnCount": 0,
+    "tokenUsage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "thinkingTokens": 0,
+      "totalTokens": 0
+    },
+    "compactionFailures": 0,
+    "compaction": {
+      "compacted": false,
+      "consecutiveFailures": 0,
+      "maxConsecutiveFailures": 3
+    },
+    "metadata": {
+      "sessionId": "sess_9d791dad-999",
+      "modelTarget": "nvidia/nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+      "lastTerminalReason": "error"
+    }
+  }
+}

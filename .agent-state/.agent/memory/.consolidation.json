@@ -1,5 +1,6 @@
 {
-  "lastConsolidatedAt": 0,
-  "sessionsSinceLastConsolidation": 2,
-  "totalConsolidations": 0
+  "lastConsolidatedAt": 1798207725842,
+  "sessionsSinceLastConsolidation": 1,
+  "totalConsolidations": 1,
+  "lastSummary": "No durable facts to consolidate from the greeting session; memory remains empty."
 }

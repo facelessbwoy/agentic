@@ -3,12 +3,20 @@
  */
 
 export * from './types.js';
+export * from './lanes.js';
+export * from './backgroundTasks.js';
 export * from './pairing.js';
 export * from './router.js';
 export * from './connectors.js';
 export * from './channels/chunker.js';
+export * from './channels/inboundDebouncer.js';
 export * from './channels/whatsapp/loopGuard.js';
 export * from './channels/whatsapp/pairingAuth.js';
+export * from './channels/whatsapp/history.js';
+export * from './channels/whatsapp/tools.js';
+export * from './channels/whatsapp/format.js';
+export * from './channels/whatsapp/prompts.js';
+export * from './channels/whatsapp/polls.js';
 export * from './channels/whatsapp/media.js';
 export * from './channels/whatsapp/index.js';
 export * from './channels/telegram/media.js';

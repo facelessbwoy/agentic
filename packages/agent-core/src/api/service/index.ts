@@ -41,6 +41,7 @@ import {
   NvidiaNimProvider,
   OpenAIProvider,
   ProviderRegistry,
+  selectPreferredModel,
 } from '../../providers/index.js';
 import {
   LocalExecutionEnvironment,
@@ -80,7 +81,10 @@ import {
   handleGatewayPairingListRoute,
   handleGatewayStatusRoute,
   handleGatewayWebhookRoute,
+  handleListBackgroundTasksRoute,
   handleListConnectorsRoute,
+  handleStopBackgroundTaskRoute,
+  handleDismissBackgroundTaskRoute,
   handleWhatsappPairRoute,
 } from './routes/gateway.js';
 import { createDefaultGateway } from '../../gateway/index.js';
@@ -319,6 +323,25 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
       return;
     }
 
+    if (method === 'GET' && pathname === '/v1/gateway/tasks') {
+      await handleListBackgroundTasksRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (pathname.startsWith('/v1/gateway/tasks/')) {
+      const rest = pathname.slice('/v1/gateway/tasks/'.length);
+      if (method === 'POST' && rest.endsWith('/stop')) {
+        const taskId = decodePathParam(rest.slice(0, -'/stop'.length), 'taskId');
+        await handleStopBackgroundTaskRoute(req, res, ctx, taskId, corsHeaders);
+        return;
+      }
+      if (method === 'DELETE' && !rest.includes('/')) {
+        const taskId = decodePathParam(rest, 'taskId');
+        await handleDismissBackgroundTaskRoute(req, res, ctx, taskId, corsHeaders);
+        return;
+      }
+    }
+
     if (pathname.startsWith('/v1/sessions/')) {
       const rest = pathname.slice('/v1/sessions/'.length);
       if (method === 'POST' && rest.endsWith('/resume')) {
@@ -443,13 +466,13 @@ export async function createStandaloneAgentApiService(
   const toolRegistry = createDefaultToolRegistry();
   const subagentRegistry = new SubagentRegistry();
   const discoveredModels = await registry.catalog.listAllModels().catch(() => []);
-  const preferredModel =
-    discoveredModels.find((m) =>
-      /gemini-2\.5-flash$|gemini-flash-latest$|nemotron|gpt-4o|claude/i.test(m.id),
-    ) ?? discoveredModels[0];
-  const defaultModelTarget = preferredModel
-    ? `${preferredModel.provider}/${preferredModel.id}`
-    : undefined;
+  const envDefaultModel = process.env.AGENT_DEFAULT_MODEL?.trim();
+  const preferredModel = selectPreferredModel(discoveredModels);
+  const defaultModelTarget = envDefaultModel
+    ? envDefaultModel
+    : preferredModel
+      ? `${preferredModel.provider}/${preferredModel.id}`
+      : undefined;
 
   const engine = new AgentEngine({
     providerRegistry: registry,

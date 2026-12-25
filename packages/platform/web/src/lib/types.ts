@@ -169,6 +169,7 @@ export interface Checkpoint {
 export type ChannelId = 'whatsapp' | 'telegram' | 'discord' | 'webhook' | (string & {});
 export type ChannelConnectionState = 'disconnected' | 'pairing' | 'connecting' | 'connected' | 'error';
 export type DmPolicy = 'pairing' | 'allowlist' | 'open';
+export type GroupPolicy = 'allowlist' | 'open' | 'disabled';
 
 export interface ChannelStatusSnapshot {
   channelId: ChannelId;
@@ -198,19 +199,80 @@ export interface PairingRequest {
   lastSeenAt: number;
 }
 
+export interface AllowedGroupEntry {
+  chatId: string;
+  name?: string;
+  addedAt: number;
+}
+
+export interface ObservedGroupEntry {
+  chatId: string;
+  name?: string;
+  lastSenderId?: string;
+  lastSenderName?: string;
+  lastSeenAt: number;
+}
+
 export interface ChannelPairingSummary {
   channelId: ChannelId;
   dmPolicy: DmPolicy;
   allowFrom: string[];
   pendingCount: number;
+  groupPolicy: GroupPolicy;
+  allowedGroups: AllowedGroupEntry[];
+  observedGroups: ObservedGroupEntry[];
 }
 
 export interface GatewayStatusResponse {
   object: 'gateway.status';
   channels: ChannelStatusSnapshot[];
   activeQueues: number;
+  activeBackgroundTasksCount?: number;
   pendingPairingCount: number;
   connectedConnectorsCount: number;
+}
+
+export type BackgroundTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'timed_out'
+  | 'canceled'
+  | 'interrupted';
+
+export interface BackgroundTaskOrigin {
+  sessionId: string;
+  channelId: ChannelId;
+  chatId: string;
+  canonicalChatId: string;
+  isGroup: boolean;
+  groupName?: string;
+  senderId: string;
+  senderName?: string;
+  isSelfChat?: boolean;
+  agentName: string;
+}
+
+export interface BackgroundTaskRecord {
+  taskId: string;
+  runId: string;
+  origin: BackgroundTaskOrigin;
+  description: string;
+  prompt: string;
+  status: BackgroundTaskStatus;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  deadlineAt: number;
+  turnsUsed: number;
+  currentAction?: string;
+  progressNote?: string;
+  progressUpdatesSent: number;
+  summary?: string;
+  error?: string;
+  createdFiles?: string[];
+  announceStatus: 'pending' | 'steered' | 'direct' | 'queued' | 'failed' | 'skipped';
 }
 
 export interface GatewayPairingSnapshot {

@@ -1,11 +1,13 @@
 import type {
   AppConnectorSummary,
+  BackgroundTaskRecord,
   ChannelStatusSnapshot,
   Checkpoint,
   ConnectConnectorInput,
   DmPolicy,
   GatewayPairingSnapshot,
   GatewayStatusResponse,
+  GroupPolicy,
   Health,
   MarketplaceSkill,
   MarketplaceSourceId,
@@ -136,6 +138,7 @@ export const pairWhatsapp = (body: {
   phoneNumber?: string;
   mode?: 'code' | 'qr';
   dmPolicy?: DmPolicy;
+  agentName?: string;
 }) =>
   json<{
     channelId: string;
@@ -177,8 +180,19 @@ export const updatePairingAction = (body: {
   channelId: string;
   code?: string;
   senderId?: string;
-  action?: 'approve' | 'reject' | 'policy' | 'allow' | 'remove_allow';
+  chatId?: string;
+  groupName?: string;
+  action?:
+    | 'approve'
+    | 'reject'
+    | 'policy'
+    | 'allow'
+    | 'remove_allow'
+    | 'group_policy'
+    | 'allow_group'
+    | 'remove_group';
   dmPolicy?: DmPolicy;
+  groupPolicy?: GroupPolicy;
 }) =>
   json<Record<string, unknown>>('/v1/gateway/pairing/approve', {
     method: 'POST',
@@ -196,6 +210,22 @@ export const connectConnector = (body: ConnectConnectorInput) =>
 
 export const removeConnector = (connectorId: string) =>
   json<{ deleted: boolean; id: string }>(`/v1/gateway/connectors/${enc(connectorId)}`, {
+    method: 'DELETE',
+  });
+
+export const listBackgroundTasks = (status?: string) => {
+  const query = status && status !== 'all' ? `?status=${enc(status)}` : '';
+  return json<{ data: BackgroundTaskRecord[]; activeCount: number }>(`/v1/gateway/tasks${query}`);
+};
+
+export const stopBackgroundTask = (taskId: string) =>
+  json<{ ok: boolean; task: BackgroundTaskRecord; reason: string }>(
+    `/v1/gateway/tasks/${enc(taskId)}/stop`,
+    { method: 'POST' },
+  );
+
+export const dismissBackgroundTask = (taskId: string) =>
+  json<{ deleted: boolean; taskId: string }>(`/v1/gateway/tasks/${enc(taskId)}`, {
     method: 'DELETE',
   });
 

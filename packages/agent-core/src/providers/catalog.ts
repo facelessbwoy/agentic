@@ -295,3 +295,42 @@ export class ModelCatalog {
     return this.getModel(providerId, modelId);
   }
 }
+
+const NON_CHAT_MODEL_RE =
+  /(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner|rerank|whisper|tts)(?:$|-|\/)/i;
+
+export function isUtilityOrNonChatModel(model: ModelInfo): boolean {
+  if (NON_CHAT_MODEL_RE.test(model.id)) return true;
+  if (model.capabilities.toolCall === false) return true;
+  return false;
+}
+
+const PREFERRED_MODEL_PATTERNS: readonly RegExp[] = [
+  /gemini-2\.5-flash$|gemini-flash-latest$/i,
+  /nemotron-3\.5-super-vl-120b|nemotron.*120b/i,
+  /gpt-4o|gpt-5|claude-sonnet|claude-3\.7|claude-4/i,
+  /nemotron-3-ultra|nemotron-3\.5-lightning|nemotron/i,
+  /glm-5|qwen|kimi|minimax|claude|gpt-/i,
+];
+
+/**
+ * Selects the best general-purpose conversational + tool-capable model from a
+ * discovered catalog list, avoiding safety guards, embeddings, and non-chat
+ * utility models that return empty completions on agentic prompts.
+ */
+export function selectPreferredModel(models: readonly ModelInfo[]): ModelInfo | undefined {
+  if (models.length === 0) return undefined;
+  const chatCapable = models.filter((m) => !isUtilityOrNonChatModel(m));
+  const pool =
+    chatCapable.length > 0
+      ? chatCapable
+      : models.filter((m) => !NON_CHAT_MODEL_RE.test(m.id));
+  const searchPool = pool.length > 0 ? pool : models;
+
+  for (const pattern of PREFERRED_MODEL_PATTERNS) {
+    const match = searchPool.find((m) => pattern.test(m.id));
+    if (match) return match;
+  }
+
+  return searchPool.find((m) => m.capabilities.toolCall) ?? searchPool[0];
+}

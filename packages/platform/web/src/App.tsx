@@ -101,10 +101,19 @@ export default function App() {
       setLoadError(list.length ? '' : 'The API reports no models. Check the provider keys on the server.');
       setSettings((current) => {
         if (list.some((m) => m.id === current.model)) return current;
+        const chatModels = list.filter(
+          (m) =>
+            m.tools !== false &&
+            !/(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner)(?:$|-|\/)/i.test(
+              m.id,
+            ),
+        );
+        const pool = chatModels.length > 0 ? chatModels : list;
         const preferred =
-          list.find((m) => /gemini-2\.5-flash$|gemini-flash-latest$|nemotron|gpt-|claude|glm/i.test(m.id)) ??
-          list.find((m) => /gemini/i.test(m.id)) ??
-          list[0];
+          pool.find((m) => /gemini-2\.5-flash$|gemini-flash-latest$/i.test(m.id)) ??
+          pool.find((m) => /nemotron-3\.5-super-vl-120b|nemotron.*120b/i.test(m.id)) ??
+          pool.find((m) => /gpt-4o|gpt-5|claude|nemotron|glm/i.test(m.id)) ??
+          pool[0];
         return { ...current, model: preferred?.id ?? '' };
       });
     } catch (err) {

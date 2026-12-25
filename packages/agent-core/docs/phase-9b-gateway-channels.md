@@ -60,11 +60,18 @@ packages/agent-core/src/gateway/
 ├── router.ts                    # AgentGateway: deterministic routing, per-session FIFO queue, Phase 9A media staging & outbound file tracking
 ├── connectors.ts                # OpenAPI 3.x Auto-Connector, GitHub, Notion, Custom Remote MCP (persisted & token-masked)
 ├── channels/
+│   ├── chunker.ts               # Paragraph-safe message splitter per channel limit
+│   ├── inboundDebouncer.ts      # OpenClaw-style createInboundDebouncer (batching, maxWaitMs, command/media bypass)
 │   ├── whatsapp/
-│   │   ├── index.ts             # WhatsAppChannelAdapter implementing ChannelAdapter
-│   │   ├── pairingAuth.ts       # StateEnv-backed Baileys auth directory + requestPairingCode(digits) + reconnect/loggedOut reset
+│   │   ├── index.ts             # WhatsAppChannelAdapter (debouncer, group mention chaining, history sync, LID translation)
+│   │   ├── pairingAuth.ts       # StateEnv-backed Baileys auth directory + agentName meta + requestPairingCode(digits)
 │   │   ├── loopGuard.ts         # Bounded SentMessageIdSet + fromMe/self-chat guard
-│   │   └── media.ts             # Inbound Baileys downloadMediaMessage + paragraph-safe chunker + outbound document/image upload
+│   │   ├── history.ts           # Full/on-demand chat history archive, LID↔PN directory, shared groups & transcript query
+│   │   ├── tools.ts             # Scoped read-only whatsapp_list_groups & whatsapp_read_group_transcript tools
+│   │   ├── format.ts            # WHATSAPP_FORMATTING_PROMPT + deterministic Markdown/LaTeX-to-WhatsApp sanitizer
+│   │   ├── prompts.ts           # Structured PromptSection[] (cacheable rules + dynamic chat context + examples)
+│   │   ├── polls.ts             # [[POLL]] parser + AES-GCM poll vote decryption & tallies
+│   │   └── media.ts             # Inbound/outbound @mention translation, media download, chunked send & sentByBot hook
 │   ├── telegram/
 │   │   ├── index.ts             # TelegramChannelAdapter (getMe, getUpdates long-polling, webhook handler, send)
 │   │   └── media.ts             # Telegram file download + 4096-char split + sendDocument/sendPhoto
@@ -122,3 +129,44 @@ packages/agent-core/src/gateway/
   - `channelTokenForm.tsx` — reusable token/URL configuration for Telegram, Discord, Webhook, GitHub, Notion, OpenAPI Auto-Connector, and Custom Remote MCP.
   - `pairingApprovalList.tsx` — live pending pairing queue with 1-click **Approve** / **Reject**.
 - Dedicated responsive stylesheets (`src/styles/mobile/apps.css` and `src/styles/desktop/apps.css`) inheriting dark/light theme CSS variables (`--bg`, `--panel`, `--raised`, `--line`, `--text`, `--accent`) with strictly **zero** CSS gradients and zero static pill badge clutter.
+
+---
+
+## 4. WhatsApp Context, Inbound Batching, Mentions & Prompt Caching
+
+### 4.1 OpenClaw Inbound Message Debouncing (`channels/inboundDebouncer.ts`)
+Aligned with OpenClaw's `createInboundDebouncer` (`messages.inbound.debounceMs` / `byChannel.whatsapp`), consecutive WhatsApp messages sent in rapid bursts are coalesced into a single agent turn before hitting `AgentGateway.handleInbound`:
+- **Defaults**: `debounceMs = 2000` (set `0` to disable in deterministic tests), `maxWaitMs = 8000` total ceiling so continuous typing still flushes, and `maxTrackedKeys = 2048` (oldest key flushes first when full).
+- **Batching Keys**:
+  - 1-to-1 DMs: `whatsapp:<canonicalChatId>`
+  - Group Chats: `whatsapp:<canonicalChatId>:<senderId>` (keeps different speakers strictly distinct).
+- **Immediate Bypass**: Media/attachment messages and control commands (`/stop`, `/reset`, `/new`, `/status`, `/clear`, `/help`) flush any pending buffer for that key first and then dispatch immediately to preserve arrival order.
+- **Group Mention Chaining**: If a sender mentions `@<agentName>` (opening a pending buffer for `whatsapp:<groupJid>:<senderId>`) and immediately sends a follow-up text message without repeating `@<agentName>` within `debounceMs`, the follow-up joins the active turn automatically. Unmentioned chatter without an open buffer is archived silently as before.
+- **History Hygiene**: Flushed messages combine with `\n`, thread replies against the latest `messageId`, exclude *all* batched message IDs from `syncedHistory` / `undeliveredHistory` catch-up so nothing duplicates, and mark all batched IDs delivered once the turn completes.
+- **Graceful Shutdown**: `adapter.stop()` calls `debouncer.dispose()` to clear pending timers cleanly.
+
+### 4.2 Structured `SystemPromptBuilder` Integration (`whatsapp/prompts.ts`)
+`AgentEngine` accepts `additionalSystemSections?: readonly PromptSection[]` alongside `additionalSystemPrompt?: string`. WhatsApp turns emit structured sections via `buildWhatsappPromptSections(ctx)` so prompt caching works end-to-end:
+- **`cacheable: true` (stable prefix, orders 70–90)**:
+  - `whatsapp_behavior_style`: Human-like DM or group persona, progressive disclosure, strict boundaries, and concrete `<example>` demonstrations.
+  - `whatsapp_mentions_polls`: Native `@Name`/`@<digits>` mention syntax and `[[POLL]]...[[/POLL]]` creation/reading rules.
+  - `whatsapp_formatting`: WhatsApp's 8 supported formatting styles (no raw Markdown tables or LaTeX).
+- **`cacheable: false` (volatile per-turn suffix, orders 60–90)**:
+  - `whatsapp_channel_context`: Agent display name plus exact linked phone & LID tags, chat type, active speaker, participants list, shared/accessible groups, and DM-to-group action boundary.
+  - `whatsapp_group_transcripts_guidance`: On-demand instructions for `whatsapp_read_group_transcript` / `whatsapp_list_groups` (including proactive lookup for unfamiliar names/topics mentioned in a DM).
+  - `whatsapp_synced_history_digest`: Overflow digest of older synced WhatsApp messages.
+  - `whatsapp_active_polls`: Live decrypted vote tallies for active polls in the chat.
+
+### 4.3 Strict 1-to-1 DM vs. Group Boundaries & Cross-Chat Transcripts
+- **1-to-1 DM Boundary**: The agent is explicitly instructed that from a 1-to-1 DM it can **never** send, post, reply, or act inside any WhatsApp group. When asked to interact in a group, it directs the user casually in one short line to go to that group and tag `@<agentName>` there.
+- **On-Demand Group Transcript Tools (`whatsapp/tools.ts`)**: `whatsapp_list_groups` and `whatsapp_read_group_transcript` are attached per-turn only (never polluting global `engine.toolRegistry`) with strict closure-enforced isolation:
+  - **1-to-1 DM**: Read-only access to groups shared in common with that specific contact.
+  - **Owner Self-Chat**: Read-only access to all participating groups on the linked account.
+  - **Group Chat**: Read-only access strictly to the current group only.
+- **Bot vs. Phone Owner Attribution (`sentByBot`)**: Outbound bot replies sent via `sendWhatsappOutbound` are recorded in `WhatsappHistoryStore` with `fromMe: true, sentByBot: true`, whereas manual messages typed on the linked phone record `fromMe: true, sentByBot: false`. Transcripts clearly distinguish `<agentName> (bot)` from `Account owner / <agentName> (sent from phone)` (or `You (phone)` in self-chat).
+
+### 4.4 Inbound & Outbound `@Mention` LID Translation (`whatsapp/media.ts`)
+WhatsApp natively sends raw `@<lid>` digits (e.g., `@180737374449833` for the bot or `@59331483574354` for a member) inside `messages.upsert` text.
+- `resolveInboundWhatsappMentions()` rewrites known bot phone/LID digits to `@<agentName>` and known contact/participant phone/LID digits to `@<Name>` while preserving inline and fenced code blocks.
+- Translation runs on live inbound messages, `syncedHistory` / `undeliveredHistory` catch-up, and archived `whatsapp_read_group_transcript` results so the LLM never sees confusing raw LID digits.
+- On outbound delivery, `resolveWhatsappOutboundMentions()` performs the inverse mapping from `@Name` / `@<digits>` back into Baileys native `mentions` JIDs.

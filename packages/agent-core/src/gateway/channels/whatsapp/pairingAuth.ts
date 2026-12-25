@@ -9,12 +9,23 @@ import type { ExecutionEnvironment } from '../../../types/tools.js';
 
 const WHATSAPP_AUTH_SUBPATH = path.join('gateway', 'whatsapp-auth', 'default');
 const WHATSAPP_META_PATH = 'gateway/whatsapp-meta.json';
+export const DEFAULT_WHATSAPP_AGENT_NAME = 'Skye';
 
 export interface WhatsappPersistedMeta {
   readonly phoneNumber?: string;
   readonly linkedJid?: string;
   readonly linkedLid?: string;
   readonly linkedAt?: number;
+  readonly agentName?: string;
+}
+
+export function sanitizeWhatsappAgentName(raw?: string): string {
+  const cleaned = (raw ?? '')
+    .replace(/^@+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+  return cleaned || DEFAULT_WHATSAPP_AGENT_NAME;
 }
 
 /**
@@ -81,4 +92,17 @@ export async function saveWhatsappMeta(
   meta: WhatsappPersistedMeta,
 ): Promise<void> {
   await stateEnv.writeFile(WHATSAPP_META_PATH, JSON.stringify(meta, null, 2));
+}
+
+export async function updateWhatsappMeta(
+  stateEnv: ExecutionEnvironment,
+  patch: Partial<WhatsappPersistedMeta>,
+): Promise<WhatsappPersistedMeta> {
+  const existing = (await loadWhatsappMeta(stateEnv)) ?? {};
+  const merged: WhatsappPersistedMeta = {
+    ...existing,
+    ...patch,
+  };
+  await saveWhatsappMeta(stateEnv, merged);
+  return merged;
 }

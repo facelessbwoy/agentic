@@ -8,9 +8,12 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import type { ExecutionEnvironment } from '../types/tools.js';
 import type {
+  AllowedGroupEntry,
   ChannelId,
   ChannelPairingSummary,
   DmPolicy,
+  GroupPolicy,
+  ObservedGroupEntry,
   PairingRequest,
 } from './types.js';
 
@@ -18,17 +21,33 @@ const PAIRING_STATE_PATH = 'gateway/pairing.json';
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PAIRING_CODE_LEN = 6;
 const MAX_PENDING_PER_CHANNEL = 25;
+const MAX_OBSERVED_GROUPS_PER_CHANNEL = 40;
 const PAIRING_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface PersistedPairingState {
   policies: Record<string, DmPolicy>;
   allowFrom: Record<string, string[]>;
   pending: PairingRequest[];
+  groupPolicies: Record<string, GroupPolicy>;
+  allowedGroups: Record<string, AllowedGroupEntry[]>;
+  observedGroups: Record<string, ObservedGroupEntry[]>;
 }
 
 export interface PairingAccessDecision {
   readonly allowed: boolean;
-  readonly reason: 'open' | 'allowlisted' | 'self_chat' | 'pairing_required' | 'not_allowlisted';
+  readonly reason:
+    | 'open'
+    | 'allowlisted'
+    | 'self_chat'
+    | 'pairing_required'
+    | 'not_allowlisted'
+    | 'group_disabled'
+    | 'group_not_allowlisted'
+    | 'group_sender_not_allowlisted';
+}
+
+export function normalizeGroupKey(raw: string): string {
+  return raw.trim().toLowerCase();
 }
 
 export function normalizeSenderKey(raw: string): string {
@@ -72,10 +91,15 @@ export class PairingStore {
   private readonly stateEnv: ExecutionEnvironment;
   private readonly now: () => number;
   private loaded = false;
+  private loadPromise?: Promise<void>;
+  private writeQueue: Promise<void> = Promise.resolve();
   private state: PersistedPairingState = {
     policies: {},
     allowFrom: {},
     pending: [],
+    groupPolicies: {},
+    allowedGroups: {},
+    observedGroups: {},
   };
 
   public constructor(stateEnv: ExecutionEnvironment, options: { readonly now?: () => number } = {}) {
@@ -85,27 +109,67 @@ export class PairingStore {
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const raw = await this.stateEnv.readFile(PAIRING_STATE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedPairingState>;
-      this.state = {
-        policies: parsed.policies && typeof parsed.policies === 'object' ? { ...parsed.policies } : {},
-        allowFrom:
-          parsed.allowFrom && typeof parsed.allowFrom === 'object'
-            ? Object.fromEntries(
-                Object.entries(parsed.allowFrom).map(([k, v]) => [k, Array.isArray(v) ? [...v] : []]),
-              )
-            : {},
-        pending: Array.isArray(parsed.pending) ? [...parsed.pending] : [],
-      };
-    } catch {
-      this.state = { policies: {}, allowFrom: {}, pending: [] };
+    if (this.loadPromise) {
+      await this.loadPromise;
+      return;
     }
+    this.loadPromise = (async () => {
+      try {
+        const raw = await this.stateEnv.readFile(PAIRING_STATE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<PersistedPairingState>;
+        this.state = {
+          policies: parsed.policies && typeof parsed.policies === 'object' ? { ...parsed.policies } : {},
+          allowFrom:
+            parsed.allowFrom && typeof parsed.allowFrom === 'object'
+              ? Object.fromEntries(
+                  Object.entries(parsed.allowFrom).map(([k, v]) => [k, Array.isArray(v) ? [...v] : []]),
+                )
+              : {},
+          pending: Array.isArray(parsed.pending) ? [...parsed.pending] : [],
+          groupPolicies:
+            parsed.groupPolicies && typeof parsed.groupPolicies === 'object'
+              ? { ...parsed.groupPolicies }
+              : {},
+          allowedGroups:
+            parsed.allowedGroups && typeof parsed.allowedGroups === 'object'
+              ? Object.fromEntries(
+                  Object.entries(parsed.allowedGroups).map(([k, v]) => [
+                    k,
+                    Array.isArray(v) ? [...v] : [],
+                  ]),
+                )
+              : {},
+          observedGroups:
+            parsed.observedGroups && typeof parsed.observedGroups === 'object'
+              ? Object.fromEntries(
+                  Object.entries(parsed.observedGroups).map(([k, v]) => [
+                    k,
+                    Array.isArray(v) ? [...v] : [],
+                  ]),
+                )
+              : {},
+        };
+      } catch {
+        this.state = {
+          policies: {},
+          allowFrom: {},
+          pending: [],
+          groupPolicies: {},
+          allowedGroups: {},
+          observedGroups: {},
+        };
+      }
+      this.loaded = true;
+    })();
+    await this.loadPromise;
   }
 
   private async persist(): Promise<void> {
-    await this.stateEnv.writeFile(PAIRING_STATE_PATH, JSON.stringify(this.state, null, 2));
+    const payload = JSON.stringify(this.state, null, 2);
+    this.writeQueue = this.writeQueue
+      .catch(() => undefined)
+      .then(() => this.stateEnv.writeFile(PAIRING_STATE_PATH, payload));
+    await this.writeQueue;
   }
 
   private pruneExpired(): boolean {
@@ -155,12 +219,195 @@ export class PairingStore {
     return true;
   }
 
+  public async getGroupPolicy(channelId: ChannelId): Promise<GroupPolicy> {
+    await this.ensureLoaded();
+    return this.state.groupPolicies[channelId] ?? 'allowlist';
+  }
+
+  public async setGroupPolicy(channelId: ChannelId, policy: GroupPolicy): Promise<void> {
+    await this.ensureLoaded();
+    this.state.groupPolicies[channelId] = policy;
+    await this.persist();
+  }
+
+  public async listAllowedGroups(channelId: ChannelId): Promise<AllowedGroupEntry[]> {
+    await this.ensureLoaded();
+    return [...(this.state.allowedGroups[channelId] ?? [])];
+  }
+
+  public async listObservedGroups(channelId: ChannelId): Promise<ObservedGroupEntry[]> {
+    await this.ensureLoaded();
+    return [...(this.state.observedGroups[channelId] ?? [])].sort(
+      (a, b) => b.lastSeenAt - a.lastSeenAt,
+    );
+  }
+
+  public async allowGroup(
+    channelId: ChannelId,
+    chatId: string,
+    name?: string,
+  ): Promise<boolean> {
+    await this.ensureLoaded();
+    let trimmed = chatId.trim();
+    let norm = normalizeGroupKey(trimmed);
+    if (!norm) return false;
+
+    const observedList = this.state.observedGroups[channelId] ?? [];
+    if (!trimmed.includes('@') && trimmed !== '*') {
+      const byName = observedList.find((g) => g.name && normalizeGroupKey(g.name) === norm);
+      if (byName) {
+        trimmed = byName.chatId;
+        norm = normalizeGroupKey(trimmed);
+      }
+    }
+
+    const current = this.state.allowedGroups[channelId] ?? [];
+    const existingIdx = current.findIndex((g) => normalizeGroupKey(g.chatId) === norm);
+    const observedMatch = observedList.find((g) => normalizeGroupKey(g.chatId) === norm);
+    const resolvedName = name?.trim() || observedMatch?.name;
+
+    if (existingIdx >= 0) {
+      const existing = current[existingIdx]!;
+      if (resolvedName && resolvedName !== existing.name) {
+        current[existingIdx] = { ...existing, name: resolvedName };
+        this.state.allowedGroups[channelId] = [...current];
+        await this.persist();
+      }
+      return false;
+    }
+
+    const entry: AllowedGroupEntry = {
+      chatId: trimmed,
+      ...(resolvedName ? { name: resolvedName } : {}),
+      addedAt: this.now(),
+    };
+    this.state.allowedGroups[channelId] = [...current, entry];
+    // Remove from observed list once explicitly allowlisted
+    if (this.state.observedGroups[channelId]) {
+      this.state.observedGroups[channelId] = this.state.observedGroups[channelId]!.filter(
+        (g) => normalizeGroupKey(g.chatId) !== norm,
+      );
+    }
+    await this.persist();
+    return true;
+  }
+
+  public async removeAllowedGroup(channelId: ChannelId, chatId: string): Promise<boolean> {
+    await this.ensureLoaded();
+    const norm = normalizeGroupKey(chatId);
+    const current = this.state.allowedGroups[channelId] ?? [];
+    const next = current.filter((g) => normalizeGroupKey(g.chatId) !== norm);
+    if (next.length === current.length) return false;
+    this.state.allowedGroups[channelId] = next;
+    await this.persist();
+    return true;
+  }
+
+  public async recordObservedGroup(params: {
+    readonly channelId: ChannelId;
+    readonly chatId: string;
+    readonly name?: string;
+    readonly senderId?: string;
+    readonly senderName?: string;
+  }): Promise<void> {
+    await this.ensureLoaded();
+    const trimmed = params.chatId.trim();
+    const norm = normalizeGroupKey(trimmed);
+    if (!norm) return;
+
+    const cleanName = params.name?.trim() || undefined;
+    const allowed = this.state.allowedGroups[params.channelId] ?? [];
+    const allowedIdx = allowed.findIndex((g) => normalizeGroupKey(g.chatId) === norm);
+    if (allowedIdx >= 0) {
+      const existing = allowed[allowedIdx]!;
+      if (cleanName && cleanName !== existing.name) {
+        allowed[allowedIdx] = { ...existing, name: cleanName };
+        this.state.allowedGroups[params.channelId] = [...allowed];
+        await this.persist();
+      }
+      return;
+    }
+
+    const observed = [...(this.state.observedGroups[params.channelId] ?? [])];
+    const idx = observed.findIndex((g) => normalizeGroupKey(g.chatId) === norm);
+    const entry: ObservedGroupEntry = {
+      chatId: trimmed,
+      name: cleanName ?? (idx >= 0 ? observed[idx]!.name : undefined),
+      lastSenderId: params.senderId?.trim() || (idx >= 0 ? observed[idx]!.lastSenderId : undefined),
+      lastSenderName:
+        params.senderName?.trim() || (idx >= 0 ? observed[idx]!.lastSenderName : undefined),
+      lastSeenAt: this.now(),
+    };
+    if (idx >= 0) {
+      observed[idx] = entry;
+    } else {
+      observed.push(entry);
+    }
+    observed.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+    this.state.observedGroups[params.channelId] = observed.slice(
+      0,
+      MAX_OBSERVED_GROUPS_PER_CHANNEL,
+    );
+    await this.persist();
+  }
+
   public async checkAccess(params: {
     readonly channelId: ChannelId;
     readonly senderId: string;
+    readonly senderAliases?: readonly string[];
     readonly isSelfChat?: boolean;
+    readonly isGroup?: boolean;
+    readonly chatId?: string;
+    readonly fromMe?: boolean;
   }): Promise<PairingAccessDecision> {
     await this.ensureLoaded();
+
+    if (params.isGroup) {
+      const groupPolicy = this.state.groupPolicies[params.channelId] ?? 'allowlist';
+      if (groupPolicy === 'disabled') {
+        return { allowed: false, reason: 'group_disabled' };
+      }
+      if (groupPolicy === 'open') {
+        return { allowed: true, reason: 'open' };
+      }
+
+      const normChat = params.chatId ? normalizeGroupKey(params.chatId) : '';
+      const allowedGroups = this.state.allowedGroups[params.channelId] ?? [];
+      const groupAllowed =
+        Boolean(normChat) &&
+        allowedGroups.some(
+          (g) => g.chatId === '*' || normalizeGroupKey(g.chatId) === normChat,
+        );
+      if (!groupAllowed) {
+        return { allowed: false, reason: 'group_not_allowlisted' };
+      }
+
+      // The linked account owner (`fromMe`) is always permitted inside allowlisted groups.
+      if (params.fromMe) {
+        return { allowed: true, reason: 'allowlisted' };
+      }
+
+      // If DM policy allows everyone ("open"), any sender in an allowlisted group is permitted too.
+      if ((this.state.policies[params.channelId] ?? 'pairing') === 'open') {
+        return { allowed: true, reason: 'open' };
+      }
+
+      const candidateKeys = new Set<string>(
+        [params.senderId, ...(params.senderAliases ?? [])]
+          .map((id) => normalizeSenderKey(id))
+          .filter(Boolean),
+      );
+      const allowedList = this.state.allowFrom[params.channelId] ?? [];
+      const senderAllowed = allowedList.some(
+        (entry) => entry === '*' || candidateKeys.has(normalizeSenderKey(entry)),
+      );
+      if (senderAllowed) {
+        return { allowed: true, reason: 'allowlisted' };
+      }
+
+      return { allowed: false, reason: 'group_sender_not_allowlisted' };
+    }
+
     if (params.isSelfChat) {
       return { allowed: true, reason: 'self_chat' };
     }
@@ -170,10 +417,14 @@ export class PairingStore {
       return { allowed: true, reason: 'open' };
     }
 
-    const normalized = normalizeSenderKey(params.senderId);
+    const candidateKeys = new Set<string>(
+      [params.senderId, ...(params.senderAliases ?? [])]
+        .map((id) => normalizeSenderKey(id))
+        .filter(Boolean),
+    );
     const allowedList = this.state.allowFrom[params.channelId] ?? [];
     const isListed = allowedList.some(
-      (entry) => entry === '*' || normalizeSenderKey(entry) === normalized,
+      (entry) => entry === '*' || candidateKeys.has(normalizeSenderKey(entry)),
     );
     if (isListed) {
       return { allowed: true, reason: 'allowlisted' };
@@ -188,17 +439,22 @@ export class PairingStore {
   public async upsertPairingRequest(params: {
     readonly channelId: ChannelId;
     readonly senderId: string;
+    readonly senderAliases?: readonly string[];
     readonly chatId: string;
     readonly senderName?: string;
   }): Promise<{ readonly request?: PairingRequest; readonly created: boolean; readonly refusedReason?: 'queue_full' }> {
     await this.ensureLoaded();
     this.pruneExpired();
 
-    const normalizedSender = normalizeSenderKey(params.senderId);
+    const candidateKeys = new Set<string>(
+      [params.senderId, ...(params.senderAliases ?? [])]
+        .map((id) => normalizeSenderKey(id))
+        .filter(Boolean),
+    );
     const nowTs = this.now();
     const existingIdx = this.state.pending.findIndex(
       (r) =>
-        r.channelId === params.channelId && normalizeSenderKey(r.senderId) === normalizedSender,
+        r.channelId === params.channelId && candidateKeys.has(normalizeSenderKey(r.senderId)),
     );
 
     if (existingIdx >= 0) {
@@ -304,6 +560,11 @@ export class PairingStore {
       dmPolicy: this.state.policies[channelId] ?? 'pairing',
       allowFrom: [...(this.state.allowFrom[channelId] ?? [])],
       pendingCount: this.state.pending.filter((r) => r.channelId === channelId).length,
+      groupPolicy: this.state.groupPolicies[channelId] ?? 'allowlist',
+      allowedGroups: [...(this.state.allowedGroups[channelId] ?? [])],
+      observedGroups: [...(this.state.observedGroups[channelId] ?? [])].sort(
+        (a, b) => b.lastSeenAt - a.lastSeenAt,
+      ),
     }));
   }
 }

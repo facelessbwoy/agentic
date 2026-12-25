@@ -36,6 +36,7 @@ import type {
 import type { CheckpointStore, LoopState } from '../types/state.js';
 import type { ExecutionEnvironment, ReadFileStateMap } from '../types/tools.js';
 import { StreamingToolExecutor, partitionToolCalls } from '../tools/index.js';
+import type { SteeringGateDrainSource } from '../gateway/lanes.js';
 import type { OutputSpillOptions } from '../tools/outputSpill.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import { createProductionLoopDeps, type LoopDeps } from './deps.js';
@@ -172,6 +173,7 @@ export interface QueryLoopParams {
   readonly hookRunner?: HookRunner;
   readonly memoryManager?: MemoryManager;
   readonly checkpointStore?: CheckpointStore;
+  readonly steeringGate?: SteeringGateDrainSource;
   readonly now?: () => number;
   readonly signal?: AbortSignal;
   readonly deps?: Partial<LoopDeps>;
@@ -784,6 +786,27 @@ export async function* queryLoop(
         messages: [...state.messages, ...toolMessages],
       };
 
+      const steeredAfterTools = params.steeringGate?.drain() ?? [];
+      if (steeredAfterTools.length > 0) {
+        const steeredMsgs = steeredAfterTools.map((item) =>
+          createTextMessage(
+            'user',
+            item.source === 'background_announce'
+              ? `[Background Task Update]:\n${item.text}`
+              : `[New message from user while you were working]:\n${item.text}`,
+            {
+              id: deps.uuid(),
+              timestamp: item.receivedAt || deps.now(),
+              metadata: { steered: true, steeringId: item.id, source: item.source },
+            },
+          ),
+        );
+        state = {
+          ...state,
+          messages: [...state.messages, ...steeredMsgs],
+        };
+      }
+
       const cpEvent = await saveCheckpoint();
       if (cpEvent) yield cpEvent;
       continue;
@@ -814,6 +837,34 @@ export async function* queryLoop(
       const cpEvent = await saveCheckpoint();
       if (cpEvent) yield cpEvent;
       continue;
+    }
+
+    // Check steering gate right before finishing; if a message arrived while the
+    // model was streaming text, handle it in this turn instead of dropping or delaying.
+    if (params.steeringGate && params.steeringGate.accepting) {
+      const steeredBeforeExit = params.steeringGate.drain();
+      if (steeredBeforeExit.length > 0) {
+        const steeredMsgs = steeredBeforeExit.map((item) =>
+          createTextMessage(
+            'user',
+            item.source === 'background_announce'
+              ? `[Background Task Update]:\n${item.text}`
+              : `[Follow-up message from user sent while you were replying]:\n${item.text}`,
+            {
+              id: deps.uuid(),
+              timestamp: item.receivedAt || deps.now(),
+              metadata: { steered: true, steeringId: item.id, source: item.source },
+            },
+          ),
+        );
+        state = {
+          ...state,
+          messages: [...state.messages, ...steeredMsgs],
+        };
+        const cpEvent = await saveCheckpoint();
+        if (cpEvent) yield cpEvent;
+        continue;
+      }
     }
 
     const done = await finish('completed');

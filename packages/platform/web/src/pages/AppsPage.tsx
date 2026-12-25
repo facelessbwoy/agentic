@@ -6,11 +6,13 @@ import {
   type SelectedAppItem,
 } from '../components/apps/appCatalog.tsx';
 import { AppDetailView } from '../components/apps/appDetailView.tsx';
+import { BackgroundTasksPanel } from '../components/apps/backgroundTasksPanel.tsx';
 import { PairingApprovalList } from '../components/apps/pairingApprovalList.tsx';
 import { AppHeader } from '../components/header.tsx';
 import {
   getGatewayStatus,
   installMarketplaceSkill,
+  listBackgroundTasks,
   listConnectors,
   listGatewayPairing,
   searchMarketplace,
@@ -19,6 +21,7 @@ import {
 import { loadSettings, loadTheme, saveTheme } from '../lib/storage.ts';
 import type {
   AppConnectorSummary,
+  BackgroundTaskRecord,
   GatewayPairingSnapshot,
   GatewayStatusResponse,
   MarketplaceSkill,
@@ -33,6 +36,8 @@ export default function AppsPage() {
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
   const [pairing, setPairing] = useState<GatewayPairingSnapshot | null>(null);
   const [connectors, setConnectors] = useState<AppConnectorSummary[]>([]);
+  const [tasks, setTasks] = useState<BackgroundTaskRecord[]>([]);
+  const [tasksError, setTasksError] = useState('');
   const [marketSkills, setMarketSkills] = useState<MarketplaceSkill[]>([]);
   const [marketSource, setMarketSource] = useState<'all' | MarketplaceSourceId>('all');
   const [filter, setFilter] = useState<AppsCategoryFilter>('all');
@@ -52,6 +57,16 @@ export default function AppsPage() {
     saveTheme(theme);
   }, [theme]);
 
+  const refreshTasks = useCallback(async () => {
+    try {
+      const res = await listBackgroundTasks();
+      setTasks(res.data);
+      setTasksError('');
+    } catch (err) {
+      setTasksError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
       const [gw, pair, conns, mkt] = await Promise.all([
@@ -70,11 +85,21 @@ export default function AppsPage() {
     } finally {
       setLoading(false);
     }
-  }, [marketSource]);
+    await refreshTasks();
+  }, [marketSource, refreshTasks]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  const hasActiveTasks = tasks.some((t) => t.status === 'queued' || t.status === 'running');
+  useEffect(() => {
+    if (!hasActiveTasks) return;
+    const timer = setInterval(() => {
+      void refreshTasks();
+    }, 4_000);
+    return () => clearInterval(timer);
+  }, [hasActiveTasks, refreshTasks]);
 
   const handleInstallSkill = async (skill: MarketplaceSkill) => {
     const key = `${skill.source}:${skill.id}`;
@@ -169,6 +194,13 @@ export default function AppsPage() {
                   onRefresh={refreshAll}
                 />
               ) : null}
+
+              <BackgroundTasksPanel
+                tasks={tasks}
+                loading={loading}
+                error={tasksError}
+                onRefresh={refreshTasks}
+              />
 
               <AppCatalog
                 filter={filter}

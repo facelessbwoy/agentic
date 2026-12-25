@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { Check, Copy, Loader2, Phone, PowerOff, QrCode, RefreshCw } from 'lucide-react';
-import { disconnectGatewayChannel, pairWhatsapp } from '../../lib/api.ts';
+import { disconnectGatewayChannel, connectGatewayChannel, pairWhatsapp } from '../../lib/api.ts';
 import type { ChannelStatusSnapshot, DmPolicy } from '../../lib/types.ts';
 
 interface Props {
@@ -11,6 +11,8 @@ interface Props {
 export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   const [linkMode, setLinkMode] = useState<'code' | 'qr'>('code');
   const [phoneNumber, setPhoneNumber] = useState('');
+  const [agentName, setAgentName] = useState<string>(channel.botUsername || 'Skye');
+  const [nameSaved, setNameSaved] = useState(false);
   const [dmPolicy, setDmPolicy] = useState<DmPolicy>(channel.dmPolicy);
   const [pairingCode, setPairingCode] = useState<string>(channel.pairingCode ?? '');
   const [qrDataUrl, setQrDataUrl] = useState<string>(channel.qrDataUrl ?? '');
@@ -20,6 +22,9 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
 
   useEffect(() => {
     setDmPolicy(channel.dmPolicy);
+    if (channel.botUsername) {
+      setAgentName(channel.botUsername);
+    }
     if (channel.pairingCode) {
       setPairingCode(channel.pairingCode);
     } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
@@ -30,7 +35,7 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
       setQrDataUrl('');
     }
-  }, [channel.dmPolicy, channel.pairingCode, channel.qrDataUrl, channel.status]);
+  }, [channel.botUsername, channel.dmPolicy, channel.pairingCode, channel.qrDataUrl, channel.status]);
 
   // Poll status smoothly while awaiting phone-side pairing / QR scan / 515 handshake completion.
   useEffect(() => {
@@ -51,7 +56,12 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     setBusy(true);
     setError('');
     try {
-      const res = await pairWhatsapp({ mode: 'code', phoneNumber: phoneNumber.trim(), dmPolicy });
+      const res = await pairWhatsapp({
+        mode: 'code',
+        phoneNumber: phoneNumber.trim(),
+        dmPolicy,
+        agentName: agentName.trim() || 'Skye',
+      });
       setPairingCode(res.pairingCode ?? '');
       setQrDataUrl(res.qrDataUrl ?? '');
       await onRefresh();
@@ -68,12 +78,35 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     setBusy(true);
     setError('');
     try {
-      const res = await pairWhatsapp({ mode: 'qr', dmPolicy });
+      const res = await pairWhatsapp({
+        mode: 'qr',
+        dmPolicy,
+        agentName: agentName.trim() || 'Skye',
+      });
       setPairingCode('');
       setQrDataUrl(res.qrDataUrl ?? '');
       await onRefresh();
     } catch (err) {
       setQrDataUrl('');
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveAgentName = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    setNameSaved(false);
+    try {
+      await connectGatewayChannel('whatsapp', {
+        agentName: agentName.trim() || 'Skye',
+      });
+      setNameSaved(true);
+      await onRefresh();
+      setTimeout(() => setNameSaved(false), 2_000);
+    } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -134,8 +167,30 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
             </span>
           </div>
           <p className="hint">
-            Message the agent directly from your WhatsApp &ldquo;Message Yourself&rdquo; chat, or allow incoming messages via your DM security policy below.
+            Message the agent directly from your WhatsApp &ldquo;Message Yourself&rdquo; chat, or allow incoming messages and groups below.
           </p>
+          <form className="apps-subsection" onSubmit={(e) => void handleSaveAgentName(e)}>
+            <label className="apps-field">
+              <span>Agent WhatsApp Name / @Handle</span>
+              <div className="apps-allow-add">
+                <input
+                  type="text"
+                  placeholder="Skye"
+                  value={agentName}
+                  onChange={(e) => setAgentName(e.target.value)}
+                  disabled={busy}
+                  maxLength={40}
+                />
+                <button type="submit" className="btn" disabled={busy}>
+                  {nameSaved ? <Check size={14} /> : null}
+                  <span>{nameSaved ? 'Saved' : 'Save Name'}</span>
+                </button>
+              </div>
+              <span className="hint">
+                Disclaimer: This name must match the WhatsApp contact or profile display name other members see and use when <code>@mentioning</code> the agent so <code>@mentions</code> and group identity work smoothly.
+              </span>
+            </label>
+          </form>
         </div>
       ) : (
         <>
@@ -195,6 +250,20 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
                   </select>
                 </label>
               </div>
+              <label className="apps-field">
+                <span>Agent WhatsApp Name / @Handle</span>
+                <input
+                  type="text"
+                  placeholder="Skye"
+                  value={agentName}
+                  onChange={(e) => setAgentName(e.target.value)}
+                  disabled={busy}
+                  maxLength={40}
+                />
+                <span className="hint">
+                  Disclaimer: This name must match the WhatsApp contact or profile display name other members see and use when <code>@mentioning</code> the agent so <code>@mentions</code> work smoothly.
+                </span>
+              </label>
 
               <div className="apps-form-actions">
                 <button type="submit" className="btn primary" disabled={busy}>
@@ -205,18 +274,34 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
             </form>
           ) : (
             <div className="apps-form">
-              <label className="apps-field">
-                <span>DM access policy</span>
-                <select
-                  value={dmPolicy}
-                  onChange={(e) => setDmPolicy(e.target.value as DmPolicy)}
-                  disabled={busy}
-                >
-                  <option value="pairing">Pairing approval required (recommended)</option>
-                  <option value="allowlist">Explicit allowlist only</option>
-                  <option value="open">Open to anyone</option>
-                </select>
-              </label>
+              <div className="apps-field-grid">
+                <label className="apps-field">
+                  <span>DM access policy</span>
+                  <select
+                    value={dmPolicy}
+                    onChange={(e) => setDmPolicy(e.target.value as DmPolicy)}
+                    disabled={busy}
+                  >
+                    <option value="pairing">Pairing approval required (recommended)</option>
+                    <option value="allowlist">Explicit allowlist only</option>
+                    <option value="open">Open to anyone</option>
+                  </select>
+                </label>
+                <label className="apps-field">
+                  <span>Agent WhatsApp Name / @Handle</span>
+                  <input
+                    type="text"
+                    placeholder="Skye"
+                    value={agentName}
+                    onChange={(e) => setAgentName(e.target.value)}
+                    disabled={busy}
+                    maxLength={40}
+                  />
+                </label>
+              </div>
+              <span className="hint">
+                Disclaimer: The agent name must match the WhatsApp contact or profile display name others see and use when <code>@mentioning</code> the agent so <code>@mentions</code> work smoothly.
+              </span>
               <div className="apps-form-actions">
                 <button
                   type="button"

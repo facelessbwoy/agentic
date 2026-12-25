@@ -16,10 +16,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { TelegramUpdateLike } from '../../../gateway/channels/telegram/index.js';
 import type { GenericWebhookPayload } from '../../../gateway/channels/webhook/index.js';
 import { createDefaultGateway, type DefaultGatewayBundle } from '../../../gateway/index.js';
+import type { BackgroundTaskStatus } from '../../../gateway/backgroundTasks.js';
 import type {
   AppConnectorType,
   ConnectConnectorInput,
   DmPolicy,
+  GroupPolicy,
 } from '../../../gateway/types.js';
 import {
   ApiHttpError,
@@ -30,6 +32,7 @@ import {
 import type { AgentApiServiceContext } from '../types.js';
 
 const VALID_DM_POLICIES: readonly DmPolicy[] = ['pairing', 'allowlist', 'open'];
+const VALID_GROUP_POLICIES: readonly GroupPolicy[] = ['allowlist', 'open', 'disabled'];
 const VALID_CONNECTOR_TYPES: readonly AppConnectorType[] = ['openapi', 'github', 'notion', 'mcp'];
 
 function ensureGateway(ctx: AgentApiServiceContext): DefaultGatewayBundle {
@@ -52,6 +55,18 @@ function parseDmPolicy(raw: unknown): DmPolicy | undefined {
     );
   }
   return raw as DmPolicy;
+}
+
+function parseGroupPolicy(raw: unknown): GroupPolicy | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !VALID_GROUP_POLICIES.includes(raw as GroupPolicy)) {
+    throw new ApiHttpError(
+      400,
+      `Invalid groupPolicy "${String(raw)}". Expected one of: allowlist, open, disabled.`,
+      { param: 'groupPolicy', code: 'invalid_group_policy' },
+    );
+  }
+  return raw as GroupPolicy;
 }
 
 async function readRawBody(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<Buffer> {
@@ -95,6 +110,7 @@ export async function handleGatewayStatusRoute(
     gw.connectors.listConnectors(),
   ]);
 
+  await gw.gateway.backgroundTasks.restore();
   sendJson(
     res,
     200,
@@ -102,6 +118,7 @@ export async function handleGatewayStatusRoute(
       object: 'gateway.status',
       channels,
       activeQueues: gw.gateway.getActiveQueueCount(),
+      activeBackgroundTasksCount: gw.gateway.getActiveBackgroundTaskCount(),
       pendingPairingCount: pending.length,
       connectedConnectorsCount: connectors.filter((c) => c.connected).length,
     },
@@ -120,14 +137,16 @@ export async function handleWhatsappPairRoute(
     phoneNumber?: string;
     mode?: 'code' | 'qr';
     dmPolicy?: DmPolicy;
+    agentName?: string;
   }>(req, ctx.maxBodyBytes);
   const mode = body.mode === 'qr' ? 'qr' : 'code';
   const phoneNumber = body.phoneNumber?.trim();
   const policy = parseDmPolicy(body.dmPolicy);
+  const agentName = body.agentName?.trim();
 
   if (mode === 'qr') {
     try {
-      const qrResult = await gw.whatsapp.startQrLogin(policy);
+      const qrResult = await gw.whatsapp.startQrLogin(policy, agentName);
       sendJson(
         res,
         200,
@@ -157,7 +176,7 @@ export async function handleWhatsappPairRoute(
   }
 
   try {
-    const result = await gw.whatsapp.startPairing(phoneNumber, policy);
+    const result = await gw.whatsapp.startPairing(phoneNumber, policy, agentName);
     sendJson(
       res,
       200,
@@ -198,8 +217,9 @@ export async function handleChannelConnectRoute(
   try {
     if (channelId === 'whatsapp') {
       const phone = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
+      const agentName = typeof body.agentName === 'string' ? body.agentName.trim() : undefined;
       if (phone) {
-        const resPair = await gw.whatsapp.startPairing(phone, policy);
+        const resPair = await gw.whatsapp.startPairing(phone, policy, agentName);
         sendJson(
           res,
           200,
@@ -208,8 +228,16 @@ export async function handleChannelConnectRoute(
         );
         return;
       }
+      if (agentName !== undefined) {
+        await gw.whatsapp.setAgentName(agentName);
+      }
       if (policy) {
         await gw.pairing.setDmPolicy('whatsapp', policy);
+      }
+      const curStatus = gw.whatsapp.getStatus().status;
+      if (agentName !== undefined && !policy && (curStatus === 'connected' || curStatus === 'connecting')) {
+        sendJson(res, 200, { channel: gw.whatsapp.getStatus() }, corsHeaders);
+        return;
       }
       await gw.whatsapp.start();
       sendJson(res, 200, { channel: gw.whatsapp.getStatus() }, corsHeaders);
@@ -349,8 +377,19 @@ export async function handleGatewayPairingApproveRoute(
     channelId?: string;
     code?: string;
     senderId?: string;
-    action?: 'approve' | 'reject' | 'policy' | 'allow' | 'remove_allow';
+    chatId?: string;
+    groupName?: string;
+    action?:
+      | 'approve'
+      | 'reject'
+      | 'policy'
+      | 'allow'
+      | 'remove_allow'
+      | 'group_policy'
+      | 'allow_group'
+      | 'remove_group';
     dmPolicy?: DmPolicy;
+    groupPolicy?: GroupPolicy;
   }>(req, ctx.maxBodyBytes);
 
   const channelId = body.channelId?.trim();
@@ -369,6 +408,38 @@ export async function handleGatewayPairingApproveRoute(
     }
     await gw.pairing.setDmPolicy(channelId, policy);
     sendJson(res, 200, { updated: true, channelId, dmPolicy: policy }, corsHeaders);
+    return;
+  }
+
+  if (action === 'group_policy') {
+    const groupPolicy = parseGroupPolicy(body.groupPolicy);
+    if (!groupPolicy) {
+      throw new ApiHttpError(400, 'Group policy update requires "groupPolicy".', {
+        param: 'groupPolicy',
+      });
+    }
+    await gw.pairing.setGroupPolicy(channelId, groupPolicy);
+    sendJson(res, 200, { updated: true, channelId, groupPolicy }, corsHeaders);
+    return;
+  }
+
+  if (action === 'allow_group') {
+    const chatId = body.chatId?.trim();
+    if (!chatId) {
+      throw new ApiHttpError(400, 'Group allowlist add requires "chatId".', { param: 'chatId' });
+    }
+    const added = await gw.pairing.allowGroup(channelId, chatId, body.groupName);
+    sendJson(res, 200, { added, channelId, chatId }, corsHeaders);
+    return;
+  }
+
+  if (action === 'remove_group') {
+    const chatId = body.chatId?.trim();
+    if (!chatId) {
+      throw new ApiHttpError(400, 'Group allowlist remove requires "chatId".', { param: 'chatId' });
+    }
+    const removed = await gw.pairing.removeAllowedGroup(channelId, chatId);
+    sendJson(res, 200, { removed, channelId, chatId }, corsHeaders);
     return;
   }
 
@@ -561,4 +632,81 @@ export async function handleGatewayWebhookRoute(
     param: 'channelId',
     code: 'webhook_not_supported',
   });
+}
+
+const VALID_TASK_STATUSES: readonly BackgroundTaskStatus[] = [
+  'queued',
+  'running',
+  'completed',
+  'failed',
+  'timed_out',
+  'canceled',
+  'interrupted',
+];
+
+export async function handleListBackgroundTasksRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  await gw.gateway.backgroundTasks.restore();
+  const url = new URL(req.url ?? '/v1/gateway/tasks', 'http://localhost');
+  const rawStatus = url.searchParams.get('status')?.trim();
+  const sessionId = url.searchParams.get('sessionId')?.trim() || undefined;
+  let statusFilter: BackgroundTaskStatus | undefined;
+  if (rawStatus && rawStatus !== 'all') {
+    if (!VALID_TASK_STATUSES.includes(rawStatus as BackgroundTaskStatus)) {
+      throw new ApiHttpError(
+        400,
+        `Invalid task status "${rawStatus}".`,
+        { param: 'status', code: 'invalid_task_status' },
+      );
+    }
+    statusFilter = rawStatus as BackgroundTaskStatus;
+  }
+
+  const tasks = gw.gateway.backgroundTasks.listTasks({ status: statusFilter, sessionId });
+  sendJson(
+    res,
+    200,
+    {
+      object: 'list',
+      data: tasks,
+      activeCount: gw.gateway.backgroundTasks.getActiveCount(),
+    },
+    corsHeaders,
+  );
+}
+
+export async function handleStopBackgroundTaskRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  taskId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const result = await gw.gateway.backgroundTasks.stopTask(taskId);
+  if (!result.task) {
+    throw new ApiHttpError(404, result.reason, { param: 'taskId', code: 'task_not_found' });
+  }
+  sendJson(res, 200, { ok: result.stopped, task: result.task, reason: result.reason }, corsHeaders);
+}
+
+export async function handleDismissBackgroundTaskRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  taskId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const result = await gw.gateway.backgroundTasks.dismissTask(taskId);
+  if (!result.dismissed) {
+    const status = /not found/i.test(result.reason) ? 404 : 409;
+    throw new ApiHttpError(status, result.reason, { param: 'taskId', code: 'task_dismiss_rejected' });
+  }
+  sendJson(res, 200, { deleted: true, taskId }, corsHeaders);
 }

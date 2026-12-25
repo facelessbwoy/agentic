@@ -5,6 +5,7 @@ import type {
   ChannelId,
   ChannelPairingSummary,
   DmPolicy,
+  GroupPolicy,
   PairingRequest,
 } from '../../lib/types.ts';
 
@@ -18,6 +19,7 @@ interface Props {
 export function PairingApprovalList({ channelFilter, policies, pending, onRefresh }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [manualSender, setManualSender] = useState('');
+  const [manualGroup, setManualGroup] = useState('');
   const [error, setError] = useState('');
 
   const filteredPending = channelFilter
@@ -193,6 +195,127 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
           ) : (
             <p className="hint">No approved sender IDs recorded yet.</p>
           )}
+
+          {pol.channelId === 'whatsapp' ||
+          pol.allowedGroups.length > 0 ||
+          pol.observedGroups.length > 0 ? (
+            <div className="apps-subsection">
+              <div className="apps-policy-row">
+                <h4>{displayChannel} Group Chat Policy</h4>
+                <select
+                  aria-label={`Group policy for ${pol.channelId}`}
+                  value={pol.groupPolicy}
+                  disabled={busyId === `gpolicy:${pol.channelId}`}
+                  onChange={(e) =>
+                    void handleAction(`gpolicy:${pol.channelId}`, {
+                      channelId: pol.channelId,
+                      action: 'group_policy',
+                      groupPolicy: e.target.value as GroupPolicy,
+                    })
+                  }
+                >
+                  <option value="allowlist">Allowlist (mentions + approved senders)</option>
+                  <option value="disabled">Disabled in groups</option>
+                  <option value="open">Open in any group (mentions only)</option>
+                </select>
+              </div>
+              <p className="hint">
+                Group sessions stay isolated from 1-to-1 DMs and respond when the agent is @tagged or replied to.
+              </p>
+
+              {channelFilter ? (
+                <div className="apps-allow-add">
+                  <input
+                    type="text"
+                    placeholder="Add group JID or observed name (e.g. 120363...@g.us)"
+                    value={manualGroup}
+                    onChange={(e) => setManualGroup(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!manualGroup.trim() || busyId === `addgrp:${pol.channelId}`}
+                    onClick={async () => {
+                      const target = manualGroup.trim();
+                      setManualGroup('');
+                      await handleAction(`addgrp:${pol.channelId}`, {
+                        channelId: pol.channelId,
+                        chatId: target,
+                        action: 'allow_group',
+                      });
+                    }}
+                  >
+                    <Plus size={13} /> Add Group
+                  </button>
+                </div>
+              ) : null}
+
+              {pol.allowedGroups.length > 0 ? (
+                <ul className="apps-allow-list">
+                  {pol.allowedGroups.map((grp) => (
+                    <li key={grp.chatId} className="apps-allow-item">
+                      <div className="apps-pairing-meta">
+                        <strong>{grp.name || grp.chatId}</strong>
+                        <span className="hint mono">{grp.chatId}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn small"
+                        aria-label={`Remove ${grp.name || grp.chatId} from allowed groups`}
+                        onClick={() =>
+                          void handleAction(`rmgrp:${pol.channelId}:${grp.chatId}`, {
+                            channelId: pol.channelId,
+                            chatId: grp.chatId,
+                            action: 'remove_group',
+                          })
+                        }
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="hint">No allowlisted groups yet.</p>
+              )}
+
+              {pol.observedGroups.length > 0 ? (
+                <>
+                  <h4>Observed Groups ({pol.observedGroups.length})</h4>
+                  <ul className="apps-pairing-list">
+                    {pol.observedGroups.map((grp) => (
+                      <li key={grp.chatId} className="apps-pairing-item">
+                        <div className="apps-pairing-meta">
+                          <strong>{grp.name || 'Unnamed WhatsApp Group'}</strong>
+                          <span className="hint">
+                            <code className="mono">{grp.chatId}</code>
+                            {grp.lastSenderName || grp.lastSenderId
+                              ? ` · Last message: ${grp.lastSenderName || grp.lastSenderId}`
+                              : ''}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busyId === `obs:${pol.channelId}:${grp.chatId}`}
+                          onClick={() =>
+                            void handleAction(`obs:${pol.channelId}:${grp.chatId}`, {
+                              channelId: pol.channelId,
+                              chatId: grp.chatId,
+                              groupName: grp.name,
+                              action: 'allow_group',
+                            })
+                          }
+                        >
+                          <Check size={13} /> Allow Group
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         );
       })}

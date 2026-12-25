@@ -1,0 +1,40 @@
+{
+  "sessionId": "sess_6a159c1a-be0",
+  "updatedAt": 1798207712046,
+  "state": {
+    "sessionId": "sess_6a159c1a-be0",
+    "messages": [
+      {
+        "id": "msg_u_0_1798207711984",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hi"
+          }
+        ],
+        "timestamp": 1798207711984
+      }
+    ],
+    "turnCount": 0,
+    "tokenUsage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "thinkingTokens": 0,
+      "totalTokens": 0
+    },
+    "compactionFailures": 0,
+    "compaction": {
+      "compacted": false,
+      "consecutiveFailures": 0,
+      "maxConsecutiveFailures": 3
+    },
+    "metadata": {
+      "sessionId": "sess_6a159c1a-be0",
+      "modelTarget": "nvidia/bigcode/starcoder2-15b",
+      "lastTerminalReason": "error"
+    }
+  }
+}

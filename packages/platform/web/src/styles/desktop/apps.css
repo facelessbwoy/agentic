@@ -53,3 +53,42 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+@media (min-width: 760px) {
+  .bg-tasks-header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .bg-tasks-top {
+    display: contents;
+  }
+
+  .bg-tasks-title-group {
+    order: 1;
+    margin-right: auto;
+  }
+
+  .bg-tasks-filter {
+    order: 2;
+  }
+
+  .bg-tasks-refresh {
+    order: 3;
+  }
+
+  .bg-tasks-row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .bg-tasks-row-actions {
+    justify-content: flex-end;
+    gap: 12px;
+  }
+}
+

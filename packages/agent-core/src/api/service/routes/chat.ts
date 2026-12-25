@@ -13,6 +13,7 @@ import {
   type LoopEvent,
   type LoopTerminalResult,
 } from '../../../loop/queryLoop.js';
+import { selectPreferredModel } from '../../../providers/catalog.js';
 import type { ContentBlock, Message } from '../../../types/messages.js';
 import { buildAttachmentContext } from '../files.js';
 import {
@@ -46,9 +47,9 @@ async function resolveDefaultModelTarget(
     return candidate;
   }
   const models = await ctx.engine.catalog.listAllModels();
-  if (models.length > 0) {
-    const first = models[0]!;
-    return `${first.provider}/${first.id}`;
+  const preferred = selectPreferredModel(models);
+  if (preferred) {
+    return `${preferred.provider}/${preferred.id}`;
   }
   throw new ApiHttpError(400, 'Missing required field "model".', {
     param: 'model',
