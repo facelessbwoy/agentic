@@ -380,6 +380,32 @@ export interface MappedAgentSseEvent {
   readonly data: unknown;
 }
 
+/** Upper bound for tool output mirrored into a single SSE frame. */
+const MAX_SSE_TOOL_OUTPUT_CHARS = 20_000;
+
+function toolResultPreview(message: Message): {
+  readonly output: string;
+  readonly isError: boolean;
+  readonly truncated: boolean;
+} {
+  let output = '';
+  let isError = false;
+  for (const block of message.content) {
+    if (block.type !== 'tool_result') continue;
+    output +=
+      typeof block.content === 'string'
+        ? block.content
+        : block.content.map((part) => part.text).join('');
+    isError ||= block.isError === true;
+  }
+  const truncated = output.length > MAX_SSE_TOOL_OUTPUT_CHARS;
+  return {
+    output: truncated ? output.slice(0, MAX_SSE_TOOL_OUTPUT_CHARS) : output,
+    isError,
+    truncated,
+  };
+}
+
 export function loopEventToAgentSse(event: LoopEvent): MappedAgentSseEvent | null {
   switch (event.type) {
     case 'tool_result':
@@ -389,6 +415,8 @@ export function loopEventToAgentSse(event: LoopEvent): MappedAgentSseEvent | nul
           turnCount: event.turnCount,
           toolCallId: event.call.id,
           toolName: event.call.name,
+          input: event.call.input,
+          ...toolResultPreview(event.message),
           durationMs: event.durationMs,
           spilled: event.spilled,
           spilledPath: event.spilledPath,
@@ -444,6 +472,25 @@ export function loopEventToAgentSse(event: LoopEvent): MappedAgentSseEvent | nul
         data: {
           sessionId: event.sessionId,
           turnCount: event.turnCount,
+        },
+      };
+    case 'turn_start':
+      return {
+        event: 'agent.turn_start',
+        data: { turnCount: event.turnCount, modelTarget: event.modelTarget },
+      };
+    case 'recovery':
+      return {
+        event: 'agent.recovery',
+        data: { kind: event.kind, attempt: event.attempt, detail: event.detail },
+      };
+    case 'loop_complete':
+      return {
+        event: 'agent.run_complete',
+        data: {
+          reason: event.reason,
+          turnCount: event.state.turnCount,
+          error: event.error,
         },
       };
     default:

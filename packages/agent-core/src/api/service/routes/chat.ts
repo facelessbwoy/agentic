@@ -8,7 +8,11 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AgentDefinition } from '../../../coordinator/types.js';
-import type { LoopEvent, LoopTerminalResult } from '../../../loop/queryLoop.js';
+import {
+  DEFAULT_MAX_TURNS,
+  type LoopEvent,
+  type LoopTerminalResult,
+} from '../../../loop/queryLoop.js';
 import {
   ApiHttpError,
   applyHeaders,
@@ -144,6 +148,12 @@ export async function executeChatRun(params: {
   const maxOutputTokens = body.max_completion_tokens ?? body.max_tokens;
 
   try {
+    // `turnCount` is cumulative across a resumed session, while `max_turns` is a
+    // per-request budget: offset it so long conversations keep working.
+    const priorTurns = resumeFromCheckpoint
+      ? ((await ctx.engine.checkpointStore.load(sessionId))?.turnCount ?? 0)
+      : 0;
+
     const generator = resumeFromCheckpoint
       ? ctx.engine.resume(sessionId, inputText || undefined, {
           model: modelTarget,
@@ -151,7 +161,8 @@ export async function executeChatRun(params: {
           reasoningEffort: body.reasoning_effort,
           temperature: body.temperature,
           maxOutputTokens,
-          maxTurns: body.max_turns,
+          maxTurns: priorTurns + (body.max_turns ?? DEFAULT_MAX_TURNS),
+          additionalSystemPrompt,
           signal: controller.signal,
         })
       : ctx.engine.run({

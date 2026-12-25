@@ -438,6 +438,7 @@ export class AgentEngine {
       defaultContextWindowTokens: params.defaultContextWindowTokens,
       contextWindowOverride: params.contextWindowOverride,
       workspaceInstructionsOverride: params.workspaceInstructionsOverride,
+      additionalSystemPrompt: params.additionalSystemPrompt,
       signal: params.signal,
     });
   }

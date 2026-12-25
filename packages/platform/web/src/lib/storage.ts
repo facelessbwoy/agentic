@@ -1,87 +1,87 @@
-import type { ReasoningEffort, SessionItem } from '../types/agent.ts';
+import type { Message, Session, Settings } from './types.ts';
 
-const STORAGE_KEYS = {
-  THEME: 'agent_platform_theme',
-  SESSIONS: 'agent_platform_sessions',
-  ACTIVE_SESSION: 'agent_platform_active_session',
-  MODEL: 'agent_platform_last_model',
-  REASONING: 'agent_platform_last_reasoning',
-} as const;
+// Keys are versioned: the previous UI stored a different session shape.
+const SESSIONS = 'agent.sessions.v2';
+const ACTIVE = 'agent.active.v2';
+const SETTINGS = 'agent.settings.v2';
+const THEME = 'agent_platform_theme';
+const MAX_SAVED_OUTPUT = 4_000;
 
-export function loadThemePreference(): 'light' | 'dark' {
-  if (typeof window === 'undefined') return 'light';
-  const saved = window.localStorage.getItem(STORAGE_KEYS.THEME);
-  if (saved === 'dark' || saved === 'light') return saved;
-  return 'light';
-}
-
-export function saveThemePreference(theme: 'light' | 'dark'): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(STORAGE_KEYS.THEME, theme);
-}
-
-export function loadSavedSessions(): SessionItem[] {
-  if (typeof window === 'undefined') return [];
+function read<T>(key: string, fallback: T): T {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEYS.SESSIONS);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SessionItem[]) : [];
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
-    return [];
+    return fallback;
   }
 }
 
-export function saveSessions(sessions: readonly SessionItem[]): void {
-  if (typeof window === 'undefined') return;
+function write(key: string, value: unknown): void {
   try {
-    window.localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(sessions));
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // LocalStorage quota safety
+    // Storage full or blocked: keep working from memory.
   }
 }
 
-export function loadActiveSessionId(): string | null {
-  if (typeof window === 'undefined') return null;
-  return window.localStorage.getItem(STORAGE_KEYS.ACTIVE_SESSION);
-}
+export const defaultSettings: Settings = {
+  apiKey: '',
+  instructions: '',
+  maxTurns: 25,
+  fallbackModel: '',
+  model: '',
+  effort: 'auto',
+};
 
-export function saveActiveSessionId(id: string): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(STORAGE_KEYS.ACTIVE_SESSION, id);
-}
+export const loadSettings = (): Settings => ({ ...defaultSettings, ...read(SETTINGS, {}) });
+export const saveSettings = (s: Settings) => write(SETTINGS, s);
+export const loadActiveId = () => read<string>(ACTIVE, '');
+export const saveActiveId = (id: string) => write(ACTIVE, id);
 
-export function loadLastModel(): string | null {
-  if (typeof window === 'undefined') return null;
-  return window.localStorage.getItem(STORAGE_KEYS.MODEL);
-}
-
-export function saveLastModel(model: string): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(STORAGE_KEYS.MODEL, model);
-}
-
-export function loadLastReasoningEffort(): ReasoningEffort {
-  if (typeof window === 'undefined') return 'auto';
-  const val = window.localStorage.getItem(STORAGE_KEYS.REASONING);
-  if (val === 'none' || val === 'low' || val === 'medium' || val === 'high' || val === 'auto') {
-    return val;
+export function loadTheme(): 'light' | 'dark' {
+  try {
+    return localStorage.getItem(THEME) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
   }
-  return 'auto';
 }
 
-export function saveLastReasoningEffort(effort: ReasoningEffort): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(STORAGE_KEYS.REASONING, effort);
+export function saveTheme(theme: 'light' | 'dark'): void {
+  try {
+    localStorage.setItem(THEME, theme);
+  } catch {
+    // ignore
+  }
 }
 
-// Aliases for getter/setter conventions
-export const getThemePreference = loadThemePreference;
-export const setThemePreference = saveThemePreference;
-export const getSavedSessions = loadSavedSessions;
-export const getActiveSessionId = loadActiveSessionId;
-export const setActiveSessionId = saveActiveSessionId;
-export const getLastModel = () => loadLastModel() || 'gpt-4o';
-export const setLastModel = saveLastModel;
-export const getLastReasoningEffort = loadLastReasoningEffort;
-export const setLastReasoningEffort = saveLastReasoningEffort;
+export function loadSessions(): Session[] {
+  return read<Session[]>(SESSIONS, []).map((s) => ({
+    ...s,
+    // A reload kills any in-flight request.
+    messages: s.messages.map((m) =>
+      m.role === 'assistant' && m.status === 'streaming' ? { ...m, status: 'stopped' } : m,
+    ),
+  }));
+}
+
+function trim(message: Message): Message {
+  if (message.role !== 'assistant') return message;
+  return {
+    ...message,
+    blocks: message.blocks.map((b) =>
+      b.kind === 'tool' && b.output && b.output.length > MAX_SAVED_OUTPUT
+        ? { ...b, output: b.output.slice(0, MAX_SAVED_OUTPUT), truncated: true }
+        : b,
+    ),
+  };
+}
+
+export function saveSessions(sessions: Session[]): void {
+  write(
+    SESSIONS,
+    sessions
+      .filter((s) => s.messages.length > 0)
+      .slice(0, 50)
+      .map((s) => ({ ...s, messages: s.messages.map(trim) })),
+  );
+}

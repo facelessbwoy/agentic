@@ -1,134 +1,79 @@
-import type { ModelItem, PluginItem, SkillItem } from '../types/agent.ts';
+import type { Checkpoint, Health, Model, Plugin, Skill } from './types.ts';
 
-export async function fetchModels(signal?: AbortSignal): Promise<ModelItem[]> {
-  try {
-    const res = await fetch('/v1/models', { signal });
-    if (!res.ok) return [];
-    const data = await res.json();
-    if (!data || !Array.isArray(data.data)) return [];
-
-    return data.data.map((m: Record<string, unknown>) => ({
-      id: String(m.id ?? ''),
-      displayName: String(m.display_name ?? m.id ?? ''),
-      provider: String(m.provider ?? m.owned_by ?? ''),
-      contextWindow: typeof m.context_window === 'number' ? m.context_window : undefined,
-      maxOutputTokens: typeof m.max_output_tokens === 'number' ? m.max_output_tokens : undefined,
-      capabilities: {
-        streaming: Boolean((m.capabilities as Record<string, unknown>)?.streaming ?? true),
-        tools: Boolean((m.capabilities as Record<string, unknown>)?.tools ?? true),
-        vision: Boolean((m.capabilities as Record<string, unknown>)?.vision ?? false),
-        reasoning: Boolean((m.capabilities as Record<string, unknown>)?.reasoning ?? false),
-      },
-    }));
-  } catch {
-    return [];
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
 }
 
-export async function fetchSession(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
-  try {
-    const res = await fetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, { signal });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
+let apiKey = '';
+export function setApiKey(key: string): void {
+  apiKey = key.trim();
 }
 
-export async function fetchSkills(signal?: AbortSignal): Promise<SkillItem[]> {
-  try {
-    const res = await fetch('/v1/extensions/skills', { signal });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data?.data) ? data.data : [];
-  } catch {
-    return [];
+/** `fetch` with the Bearer key attached and OpenAI error envelopes unwrapped. */
+export async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`);
+  if (init.body) headers.set('Content-Type', 'application/json');
+
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new ApiError(res.status, body?.error?.message ?? `Request failed (HTTP ${res.status})`);
   }
+  return res;
 }
 
-export async function createSkill(
-  payload: {
-    name: string;
-    description: string;
-    promptTemplate?: string;
-    markdown?: string;
-    trigger?: string;
-    content?: string;
-  },
-  signal?: AbortSignal,
-): Promise<boolean> {
-  try {
-    const res = await fetch('/v1/extensions/skills', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: payload.name,
-        description: payload.description,
-        promptTemplate: payload.promptTemplate || payload.content || payload.description,
-        markdown: payload.markdown,
-        trigger: payload.trigger,
-      }),
-      signal,
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+const json = async <T>(path: string, init?: RequestInit): Promise<T> =>
+  (await request(path, init)).json() as Promise<T>;
+
+const enc = encodeURIComponent;
+
+export const getHealth = () => json<Health>('/health');
+
+export async function listModels(): Promise<Model[]> {
+  const { data } = await json<{ data: Record<string, any>[] }>('/v1/models');
+  return data.map((m) => ({
+    id: m.id,
+    name: m.display_name ?? m.id,
+    provider: m.provider ?? m.owned_by,
+    contextWindow: m.context_window,
+    reasoning: Boolean(m.capabilities?.reasoning),
+  }));
 }
 
-export async function deleteSkill(skillId: string): Promise<boolean> {
-  try {
-    const res = await fetch(`/v1/extensions/skills/${encodeURIComponent(skillId)}`, {
-      method: 'DELETE',
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+export const getCheckpoint = (id: string) => json<Checkpoint>(`/v1/sessions/${enc(id)}`);
 
-export async function fetchPlugins(signal?: AbortSignal): Promise<PluginItem[]> {
-  try {
-    const res = await fetch('/v1/extensions/plugins', { signal });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data?.data) ? data.data : [];
-  } catch {
-    return [];
-  }
-}
+export const listSkills = async () =>
+  (await json<{ data: Skill[] }>('/v1/extensions/skills')).data;
 
-export async function createPlugin(
-  payload: {
-    id?: string;
-    name: string;
-    version?: string;
-    description?: string;
-    mcpServers?: Array<{ name: string; transport: string; url: string }>;
-  },
-  signal?: AbortSignal,
-): Promise<boolean> {
-  try {
-    const id = payload.id || payload.name.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-    const res = await fetch('/v1/extensions/plugins', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, id }),
-      signal,
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+export const addSkill = (body: {
+  name: string;
+  description: string;
+  promptTemplate: string;
+}) => request('/v1/extensions/skills', { method: 'POST', body: JSON.stringify(body) });
 
-export async function deletePlugin(pluginId: string): Promise<boolean> {
-  try {
-    const res = await fetch(`/v1/extensions/plugins/${encodeURIComponent(pluginId)}`, {
-      method: 'DELETE',
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+export const removeSkill = (id: string) =>
+  request(`/v1/extensions/skills/${enc(id)}`, { method: 'DELETE' });
+
+export const listPlugins = async () =>
+  (await json<{ data: Plugin[] }>('/v1/extensions/plugins')).data;
+
+export const addPlugin = (body: {
+  id: string;
+  name: string;
+  mcpServers: { name: string; transport: 'streamable-http' | 'sse'; url: string }[];
+  connectMcp: boolean;
+}) => request('/v1/extensions/plugins', { method: 'POST', body: JSON.stringify(body) });
+
+export const removePlugin = (id: string) =>
+  request(`/v1/extensions/plugins/${enc(id)}`, { method: 'DELETE' });
+
+export const consolidateMemory = (model: string) =>
+  json<{ dream: unknown }>('/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify({ model, force: true }),
+  });

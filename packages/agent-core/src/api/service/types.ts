@@ -162,7 +162,10 @@ export type AgentSseEventName =
   | 'agent.subagent_event'
   | 'agent.subagent_complete'
   | 'agent.compaction'
-  | 'agent.checkpoint_saved';
+  | 'agent.checkpoint_saved'
+  | 'agent.turn_start'
+  | 'agent.recovery'
+  | 'agent.run_complete';
 
 export interface DocsManifestItem {
   readonly slug: string;

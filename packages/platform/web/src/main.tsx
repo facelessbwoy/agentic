@@ -1,13 +1,19 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from './App.tsx';
-import './styles/index.css';
+
+// The docs portal ships global CSS, so each route is loaded on its own and
+// navigation between them is a full page load.
+const Route = window.location.pathname.startsWith('/docs')
+  ? lazy(() => import('./docs/DocsRoute.tsx'))
+  : lazy(() => import('./App.tsx'));
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <App />
-    </StrictMode>
+      <Suspense fallback={null}>
+        <Route />
+      </Suspense>
+    </StrictMode>,
   );
 }

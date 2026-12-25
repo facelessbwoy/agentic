@@ -388,6 +388,12 @@ test('API service: auth, models, OpenAI chat completions JSON & streaming SSE wi
 
     assert.ok(frames.some((f) => f.event === 'agent.tool_result'));
     assert.ok(frames.some((f) => f.event === 'agent.checkpoint_saved'));
+    const toolResult = JSON.parse(frames.find((f) => f.event === 'agent.tool_result')!.data);
+    assert.equal(typeof toolResult.output, 'string');
+    assert.equal(typeof toolResult.isError, 'boolean');
+    assert.ok(frames.some((f) => f.event === 'agent.turn_start'));
+    const runComplete = JSON.parse(frames.find((f) => f.event === 'agent.run_complete')!.data);
+    assert.equal(runComplete.reason, 'completed');
 
     // 6. Client abort propagation
     const abortCtrl = new AbortController();
