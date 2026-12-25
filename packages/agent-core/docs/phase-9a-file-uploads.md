@@ -54,7 +54,7 @@ Before implementation, we inspected a temporary sparse checkout of `yasasbanukao
   - Images (`<= 5 MB`, magic-byte validated PNG/JPEG/WEBP/GIF).
   - PDFs (`<= 20 MB`, `%PDF-` magic-byte check, page count & scanned density detection, auto-runs initial pages `1–5` context builder with `read({ path, pages: "6-10" })` hint).
   - Text/code/data/notebooks (`<= 16,000` chars inline `cat -n` preview with 2,000-char line truncation; workspace pointer above 16k; `.ipynb` strips heavy base64 cell outputs).
-  - ZIP archives (pure-TS `node:zlib` central directory extractor into `uploads/extracted/<slug>/`, strict Zip-Slip & symlink rejection, `MAX_ARCHIVE_FILES = 100`, `MAX_EXTRACTED_BYTES = 25 MB`, manifest-only context).
+  - ZIP archives (pure-TS `node:zlib` central directory extractor into `uploads/extracted/<slug>/`, strict Zip-Slip, symlink, duplicate-entry, and multi-disk/ZIP64 rejection on upload, upload-only `MAX_ARCHIVE_FILES = 1,000`, `MAX_EXTRACTED_BYTES = 25 MB`, manifest-only context).
   - Disallowed rejection (`415 Unsupported Media Type`): Audio (`audio/*`, `.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac`), Video (`video/*`, `.mp4`, `.mov`, `.avi`, `.webm`, `.mkv`), and Executables/binaries (`.exe`, `.dll`, `.so`, `.dylib`, `.bin`, `.dmg`).
 - **`routes/files.ts`**: `POST /v1/files` (`multipart/form-data` & JSON base64), `GET /v1/files`, `DELETE /v1/files/:filename`.
 - **`routes/chat.ts`**: Accepts `attachments?: UploadedFileRef[]` and injects multimodal blocks via `buildAttachmentContext()`.
@@ -85,3 +85,15 @@ After re-reading the full attachment and context-building pipeline in `yasasbanu
   - `src/api/service/routes/chat.ts` places `<system-reminder>` attachment blocks **before** the user's real prompt text inside the `user` turn so attachment context precedes the request while guaranteeing `contents[0].role === 'user'` across Gemini, Anthropic, and OpenAI endpoints.
 - **Additional Tests:** `src/prompts/attachments.test.ts` covers idempotent `<system-reminder>` wrapping, PDF/truncation/compact/edited/unchanged/empty/EOF wording, base64 image size validation, structured `.ipynb` formatting, directory listing caps, and `buildAttachmentContext()` output wrapping.
 
+## ZIP Archive Context & Agent Reading Alignment
+
+After inspecting the blueprint's archive and directory handling (`src/utils/dxt/zip.ts`, `src/utils/attachments.ts`, `src/utils/messages.ts`, and `src/tools/FileReadTool/FileReadTool.ts`) alongside our harness's `read` and `files` pipeline:
+
+- **Shared ZIP Central-Directory Inspector (`src/tools/primitives/read/zipReader.ts`):**
+  - Centralizes EOCD/CD parsing (`inspectZipArchive`), `sanitizeZipEntryPath`, and `readZipEntryBuffer` (strict encryption, symlink/special-file, compression-ratio, and bounds guards), reused by both `extractZipSafely()` in `src/api/service/files.ts` and the `read` tool.
+- **Blueprint Directory/Archive Context (`src/prompts/attachments.ts` & `src/api/service/files.ts`):**
+  - Raised `DEFAULT_MAX_DIR_ENTRIES` from `100` to `1_000` (matching the blueprint's `MAX_DIR_ENTRIES = 1000` with `… and N more entries` truncation inside `<system-reminder>`).
+  - Upgraded `buildAttachmentContext()` for `category === 'zip'` to inspect live extracted workspace entries via `env.listFiles(extractedDir, true)` (computing live uncompressed byte totals) and to fall back cleanly to `ref.extractedFiles` or `inspectZipArchive()` on the staged `.zip` archive when `extractedFiles` or `extractedDir` is unavailable.
+- **Read-Only ZIP Inspection & Entry Reading in `read` (`src/tools/primitives/read/`):**
+  - Added optional `entry?: string` to `readToolSchema` (`schema.ts` + `prompt.ts`) and routed `.zip` files (plus files with detected `PK` magic bytes) to `readZipArchiveDocument()`.
+  - `read({ path })` returns the central-directory manifest (sizes, compression method, pagination via `offset`/`limit`, security warnings, and `extractedDir` lookup via `uploads-meta.json`) without mutating disk; `read({ path, entry })` decompresses and validates a single entry (supporting UTF-8 text with `offset`/`limit`, `.ipynb` notebooks, magic-byte-checked images, and PDFs via `readPdfFromBuffer()`, while rejecting executables, nested ZIPs, encrypted entries, and Zip-Slip paths).

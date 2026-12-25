@@ -1,11 +1,11 @@
 /**
- * Batch-partitioning tool dispatcher.
+ * Blueprint-aligned tool orchestration engine (`runTools` + `partitionToolCalls`).
  *
- * Groups consecutive concurrency-safe read-only tool calls into parallel
- * batches (`Promise.all`), while isolating any mutating or non-safe tool call
- * into its own single-item serial barrier batch so writes and shell commands
- * never race. All validation failures and runtime exceptions are converted
- * into canonical `role: "tool"` messages with `isError: true`.
+ * Groups consecutive concurrency-safe read-only tool calls into concurrent
+ * generator pools bounded by `getMaxToolUseConcurrency()` (default `10`, matching
+ * the blueprint's `MAX_TOOL_USE_CONCURRENCY`), yielding each tool result via
+ * `all()` as soon as it finishes (`Promise.race`) instead of blocking on `Promise.all()`.
+ * Non-concurrency-safe calls run as single-item serial barriers.
  */
 
 import type { HookRunner } from '../extensions/hooks/runner.js';
@@ -16,10 +16,23 @@ import type {
   ReadFileStateMap,
   ToolContext,
 } from '../types/tools.js';
+import { all } from '../utils/generators.js';
 import { createToolMessage, formatToolResult } from './formatter.js';
 import { spillOversizedOutput, type OutputSpillOptions } from './outputSpill.js';
 import type { AnyAgentTool, ToolRegistry } from './registry.js';
 import { validateToolInput } from './validator.js';
+
+export const DEFAULT_MAX_TOOL_USE_CONCURRENCY = 10;
+
+export function getMaxToolUseConcurrency(): number {
+  const raw =
+    process.env.HARNESS_MAX_TOOL_USE_CONCURRENCY ??
+    process.env.CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY;
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_MAX_TOOL_USE_CONCURRENCY;
+}
 
 export interface ToolBatch {
   readonly isConcurrencySafe: boolean;
@@ -58,6 +71,7 @@ export interface ToolDispatchContext {
 export interface ToolDispatchOptions {
   readonly spill?: OutputSpillOptions;
   readonly hookRunner?: HookRunner;
+  readonly concurrencyCap?: number;
   readonly onBatchStart?: (batch: ToolBatch, batchIndex: number) => void;
   readonly onBatchComplete?: (
     batch: ToolBatch,
@@ -67,7 +81,10 @@ export interface ToolDispatchOptions {
   readonly onToolComplete?: (record: ToolDispatchRecord) => void;
 }
 
-function isCallConcurrencySafe(tool: AnyAgentTool | undefined, call: ToolCall): boolean {
+export function isCallConcurrencySafe(
+  tool: AnyAgentTool | undefined,
+  call: ToolCall,
+): boolean {
   if (!tool) {
     // Unknown tools produce immediate error messages with no side effects.
     return true;
@@ -118,11 +135,11 @@ export function partitionToolCalls(
   return batches;
 }
 
-async function executeSingleCall(
+export async function executeSingleCall(
   call: ToolCall,
   registry: ToolRegistry,
   dispatchContext: ToolDispatchContext,
-  options: ToolDispatchOptions,
+  options: ToolDispatchOptions = {},
 ): Promise<ToolDispatchRecord> {
   const startedAt = Date.now();
 
@@ -338,6 +355,107 @@ async function executeSingleCall(
   }
 }
 
+export type RunToolsEvent =
+  | {
+      readonly type: 'batch_start';
+      readonly batch: ToolBatch;
+      readonly batchIndex: number;
+    }
+  | {
+      readonly type: 'tool_complete';
+      readonly batchIndex: number;
+      readonly callIndex: number;
+      readonly record: ToolDispatchRecord;
+    }
+  | {
+      readonly type: 'batch_complete';
+      readonly batch: ToolBatch;
+      readonly batchIndex: number;
+      readonly records: readonly ToolDispatchRecord[];
+    };
+
+async function* runToolsConcurrently(
+  calls: readonly { readonly call: ToolCall; readonly callIndex: number }[],
+  batchIndex: number,
+  registry: ToolRegistry,
+  context: ToolDispatchContext,
+  options: ToolDispatchOptions,
+): AsyncGenerator<{ readonly callIndex: number; readonly record: ToolDispatchRecord }, void> {
+  const concurrencyCap = options.concurrencyCap ?? getMaxToolUseConcurrency();
+  const generators = calls.map(({ call, callIndex }) =>
+    (async function* () {
+      const record = await executeSingleCall(call, registry, context, options);
+      options.onToolComplete?.(record);
+      yield { callIndex, record };
+    })(),
+  );
+  yield* all(generators, concurrencyCap);
+  void batchIndex;
+}
+
+async function* runToolsSerially(
+  calls: readonly { readonly call: ToolCall; readonly callIndex: number }[],
+  registry: ToolRegistry,
+  context: ToolDispatchContext,
+  options: ToolDispatchOptions,
+): AsyncGenerator<{ readonly callIndex: number; readonly record: ToolDispatchRecord }, void> {
+  for (const { call, callIndex } of calls) {
+    const record = await executeSingleCall(call, registry, context, options);
+    options.onToolComplete?.(record);
+    yield { callIndex, record };
+  }
+}
+
+/**
+ * Blueprint-aligned generator orchestrator (`src/services/tools/toolOrchestration.ts`).
+ * Executes concurrency-safe batches concurrently up to `getMaxToolUseConcurrency()`
+ * using `all()` (`Promise.race`) and isolates mutating calls into serial barriers,
+ * yielding every completed tool record immediately without waiting for slow siblings.
+ */
+export async function* runTools(
+  calls: readonly ToolCall[],
+  registry: ToolRegistry,
+  context: ToolDispatchContext,
+  options: ToolDispatchOptions = {},
+): AsyncGenerator<RunToolsEvent, void> {
+  if (calls.length === 0) {
+    return;
+  }
+
+  const indexByRef = new Map<ToolCall, number>();
+  calls.forEach((c, idx) => indexByRef.set(c, idx));
+
+  const batches = partitionToolCalls(calls, registry);
+  let fallbackIdx = 0;
+
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i];
+    if (!batch) continue;
+
+    options.onBatchStart?.(batch, i);
+    yield { type: 'batch_start', batch, batchIndex: i };
+
+    const indexedCalls = batch.calls.map((call) => ({
+      call,
+      callIndex: indexByRef.get(call) ?? fallbackIdx++,
+    }));
+
+    const batchRecords: ToolDispatchRecord[] = [];
+    const runner =
+      batch.isConcurrencySafe && indexedCalls.length > 1
+        ? runToolsConcurrently(indexedCalls, i, registry, context, options)
+        : runToolsSerially(indexedCalls, registry, context, options);
+
+    for await (const { callIndex, record } of runner) {
+      batchRecords.push(record);
+      yield { type: 'tool_complete', batchIndex: i, callIndex, record };
+    }
+
+    options.onBatchComplete?.(batch, i, batchRecords);
+    yield { type: 'batch_complete', batch, batchIndex: i, records: batchRecords };
+  }
+}
+
 export async function dispatchToolCalls(
   calls: readonly ToolCall[],
   registry: ToolRegistry,
@@ -348,36 +466,11 @@ export async function dispatchToolCalls(
     return [];
   }
 
-  const batches = partitionToolCalls(calls, registry);
-  const allRecords: ToolDispatchRecord[] = [];
-
-  for (let i = 0; i < batches.length; i++) {
-    const batch = batches[i];
-    if (!batch) continue;
-
-    options.onBatchStart?.(batch, i);
-
-    let batchRecords: ToolDispatchRecord[];
-    if (batch.isConcurrencySafe && batch.calls.length > 1) {
-      batchRecords = await Promise.all(
-        batch.calls.map(async (call) => {
-          const record = await executeSingleCall(call, registry, context, options);
-          options.onToolComplete?.(record);
-          return record;
-        }),
-      );
-    } else {
-      batchRecords = [];
-      for (const call of batch.calls) {
-        const record = await executeSingleCall(call, registry, context, options);
-        options.onToolComplete?.(record);
-        batchRecords.push(record);
-      }
+  const ordered = new Array<ToolDispatchRecord>(calls.length);
+  for await (const ev of runTools(calls, registry, context, options)) {
+    if (ev.type === 'tool_complete') {
+      ordered[ev.callIndex] = ev.record;
     }
-
-    options.onBatchComplete?.(batch, i, batchRecords);
-    allRecords.push(...batchRecords);
   }
-
-  return allRecords;
+  return ordered;
 }

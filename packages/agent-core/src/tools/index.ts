@@ -9,6 +9,7 @@ export const TOOLS_MODULE_PHASE = 2 as const;
 
 export * from './registry.js';
 export * from './orchestrator.js';
+export * from './streamingExecutor.js';
 export * from './formatter.js';
 export * from './outputSpill.js';
 export * from './validator.js';

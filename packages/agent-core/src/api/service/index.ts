@@ -71,6 +71,19 @@ import {
   handleListFilesRoute,
   handleUploadFileRoute,
 } from './routes/files.js';
+import {
+  handleChannelConnectRoute,
+  handleChannelDisconnectRoute,
+  handleConnectConnectorRoute,
+  handleDeleteConnectorRoute,
+  handleGatewayPairingApproveRoute,
+  handleGatewayPairingListRoute,
+  handleGatewayStatusRoute,
+  handleGatewayWebhookRoute,
+  handleListConnectorsRoute,
+  handleWhatsappPairRoute,
+} from './routes/gateway.js';
+import { createDefaultGateway } from '../../gateway/index.js';
 import { handleHealthRoute, handleHeartbeatRoute } from './routes/heartbeat.js';
 import { handleModelsListRoute } from './routes/models.js';
 import {
@@ -111,14 +124,23 @@ function decodePathParam(raw: string, paramName: string): string {
 }
 
 export function createAgentApiService(options: AgentApiServiceOptions): AgentApiService {
+  const allowPrivateExtensionUrls = options.allowPrivateExtensionUrls ?? false;
+  const gateway =
+    options.gateway ??
+    createDefaultGateway({
+      engine: options.engine,
+      allowPrivateExtensionUrls,
+    });
+
   const ctx: AgentApiServiceContext = {
     engine: options.engine,
     subagentRegistry: options.subagentRegistry,
+    gateway,
     docsDir: options.docsDir ?? DEFAULT_DOCS_DIR,
     apiKeys: (options.apiKeys ?? []).filter((k) => k.trim().length > 0),
     allowedOrigins: options.allowedOrigins,
     maxBodyBytes: options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES,
-    allowPrivateExtensionUrls: options.allowPrivateExtensionUrls ?? false,
+    allowPrivateExtensionUrls,
     version: options.version ?? '0.1.0',
     startedAt: Date.now(),
   };
@@ -138,6 +160,14 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
 
     if (method === 'GET' && pathname === '/health') {
       await handleHealthRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    // Inbound channel webhooks authenticate via cryptographic channel secrets / HMAC-SHA256.
+    if (method === 'POST' && pathname.startsWith('/v1/gateway/webhooks/')) {
+      const rawChannelId = pathname.slice('/v1/gateway/webhooks/'.length);
+      const channelId = decodePathParam(rawChannelId, 'channelId');
+      await handleGatewayWebhookRoute(req, res, ctx, channelId, corsHeaders);
       return;
     }
 
@@ -236,6 +266,59 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
       return;
     }
 
+    if (method === 'GET' && pathname === '/v1/gateway/status') {
+      await handleGatewayStatusRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/gateway/whatsapp/pair') {
+      await handleWhatsappPairRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'POST' && pathname.startsWith('/v1/gateway/channels/')) {
+      const rest = pathname.slice('/v1/gateway/channels/'.length);
+      if (rest.endsWith('/connect')) {
+        const channelId = decodePathParam(rest.slice(0, -'/connect'.length), 'channelId');
+        await handleChannelConnectRoute(req, res, ctx, channelId, corsHeaders);
+        return;
+      }
+      if (rest.endsWith('/disconnect')) {
+        const channelId = decodePathParam(rest.slice(0, -'/disconnect'.length), 'channelId');
+        await handleChannelDisconnectRoute(req, res, ctx, channelId, corsHeaders);
+        return;
+      }
+    }
+
+    if (method === 'GET' && pathname === '/v1/gateway/pairing') {
+      await handleGatewayPairingListRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/gateway/pairing/approve') {
+      await handleGatewayPairingApproveRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/gateway/connectors') {
+      await handleListConnectorsRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/gateway/connectors/connect') {
+      await handleConnectConnectorRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/v1/gateway/connectors/')) {
+      const connectorId = decodePathParam(
+        pathname.slice('/v1/gateway/connectors/'.length),
+        'connectorId',
+      );
+      await handleDeleteConnectorRoute(req, res, ctx, connectorId, corsHeaders);
+      return;
+    }
+
     if (pathname.startsWith('/v1/sessions/')) {
       const rest = pathname.slice('/v1/sessions/'.length);
       if (method === 'POST' && rest.endsWith('/resume')) {
@@ -288,8 +371,9 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
         });
       });
     },
-    stop() {
-      return new Promise((resolve, reject) => {
+    async stop() {
+      await gateway.gateway.stopAll().catch(() => undefined);
+      return new Promise<void>((resolve, reject) => {
         if (!server.listening) {
           resolve();
           return;
@@ -396,14 +480,23 @@ export async function createStandaloneAgentApiService(
       ? process.env.AGENT_API_KEY.split(',').map((k) => k.trim()).filter(Boolean)
       : []);
 
+  const allowPrivateExtensionUrls =
+    options.allowPrivateExtensionUrls ?? process.env.AGENT_ALLOW_PRIVATE_MCP === 'true';
+  const gateway = createDefaultGateway({
+    engine,
+    defaultModelTarget,
+    allowPrivateExtensionUrls,
+  });
+  await gateway.restoreAll().catch(() => undefined);
+
   return createAgentApiService({
     engine,
     subagentRegistry,
+    gateway,
     docsDir: options.docsDir,
     apiKeys,
     allowedOrigins: options.allowedOrigins,
-    allowPrivateExtensionUrls:
-      options.allowPrivateExtensionUrls ?? process.env.AGENT_ALLOW_PRIVATE_MCP === 'true',
+    allowPrivateExtensionUrls,
     version: options.version,
   });
 }

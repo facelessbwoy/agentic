@@ -4,7 +4,11 @@ import { describe, it } from 'node:test';
 import { InMemoryExecutionEnvironment } from '../../tools/environments/memory.js';
 import { readTool } from '../../tools/primitives/read/index.js';
 import { detectMagicSignature, isValidUtf8Text } from './fileMagic.js';
-import { processAndStageUpload } from './files.js';
+import {
+  MAX_ARCHIVE_FILES,
+  loadUploadsMeta,
+  processAndStageUpload,
+} from './files.js';
 
 function makeZipBuffer(
   entries: readonly {
@@ -280,5 +284,96 @@ describe('File upload security: exact magic bytes & ZIP content scanning', () =>
     );
     assert.equal(res.isError, true);
     assert.match(res.content, /magic bytes/i);
+  });
+
+  it('enforces strict 1000-file maximum, duplicate-path, and EOCD checks ONLY on uploaded ZIP archives', async () => {
+    assert.equal(MAX_ARCHIVE_FILES, 1_000);
+
+    // 1. Exactly 1,000 files succeeds on upload
+    const maxAllowedEntries = Array.from({ length: 1_000 }, (_, i) => ({
+      name: `dir/f_${String(i).padStart(4, '0')}.txt`,
+      content: 'ok',
+    }));
+    const envOk = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const stateOk = new InMemoryExecutionEnvironment({ cwd: '/state' });
+    const okRef = await processAndStageUpload({
+      filename: 'exact-1000.zip',
+      mimeType: 'application/zip',
+      data: makeZipBuffer(maxAllowedEntries),
+      env: envOk,
+      stateEnv: stateOk,
+    });
+    assert.equal(okRef.category, 'zip');
+    assert.equal(okRef.extractedFiles?.length, 1_000);
+
+    // 2. 1,001 files is rejected atomically on upload (0 files written, 0 metadata saved)
+    const tooManyEntries = Array.from({ length: 1_001 }, (_, i) => ({
+      name: `dir/f_${String(i).padStart(4, '0')}.txt`,
+      content: 'ok',
+    }));
+    const overLimitZip = makeZipBuffer(tooManyEntries);
+    const envOver = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const stateOver = new InMemoryExecutionEnvironment({ cwd: '/state' });
+    await assert.rejects(
+      () =>
+        processAndStageUpload({
+          filename: 'too-many-1001.zip',
+          mimeType: 'application/zip',
+          data: overLimitZip,
+          env: envOver,
+          stateEnv: stateOver,
+        }),
+      (err: any) =>
+        err.status === 400 &&
+        err.code === 'zip_too_many_files' &&
+        /1001 files.*1000 files/i.test(err.message),
+    );
+    assert.equal((await envOver.listFiles('.')).length, 0);
+    assert.equal((await loadUploadsMeta(stateOver)).length, 0);
+
+    // 3. Duplicate normalized entry path rejected on upload
+    const dupEnv = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const dupState = new InMemoryExecutionEnvironment({ cwd: '/state' });
+    await assert.rejects(
+      () =>
+        processAndStageUpload({
+          filename: 'dups.zip',
+          mimeType: 'application/zip',
+          data: makeZipBuffer([
+            { name: 'src/a.txt', content: 'first' },
+            { name: './src/a.txt', content: 'second' },
+          ]),
+          env: dupEnv,
+          stateEnv: dupState,
+        }),
+      (err: any) => err.status === 400 && err.code === 'zip_duplicate_entry',
+    );
+    assert.equal((await dupEnv.listFiles('.')).length, 0);
+
+    // 4. Multi-disk / ZIP64 sentinel EOCD rejected on upload
+    const diskSpoofZip = makeZipBuffer([{ name: 'a.txt', content: 'ok' }]);
+    diskSpoofZip.writeUInt16LE(1, diskSpoofZip.byteLength - 22 + 4);
+    await assert.rejects(
+      () =>
+        processAndStageUpload({
+          filename: 'multidisk.zip',
+          mimeType: 'application/zip',
+          data: diskSpoofZip,
+          env: dupEnv,
+          stateEnv: dupState,
+        }),
+      (err: any) => err.status === 400 && err.code === 'zip_unsupported_format',
+    );
+
+    // 5. Workspace readTool STILL reads archives with >1,000 files (upload-only limit)
+    const wsEnv = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    await wsEnv.writeBinaryFile('workspace-big.zip', overLimitZip);
+    const readRes = await readTool.execute(
+      { path: 'workspace-big.zip' },
+      { env: wsEnv, stateEnv: wsEnv, readFileState: new Map(), sessionId: 's-read' } as any,
+    );
+    assert.equal(readRes.isError, undefined);
+    assert.match(readRes.content, /ZIP archive: workspace-big\.zip \(1001 files/);
+    assert.match(readRes.content, /… and 1 more entries/);
   });
 });

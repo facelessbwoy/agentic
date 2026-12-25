@@ -108,6 +108,15 @@ export interface ToolCallDeltaChunk {
   readonly index?: number;
 }
 
+export interface ToolCallEndChunk {
+  readonly type: 'tool_call_end';
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly input: Record<string, unknown>;
+  readonly index?: number;
+  readonly signature?: string;
+}
+
 export interface MessageCompleteChunk {
   readonly type: 'message_complete';
   readonly stopReason: StopReason;
@@ -126,6 +135,7 @@ export type StreamChunk =
   | ThinkingDeltaChunk
   | ToolCallStartChunk
   | ToolCallDeltaChunk
+  | ToolCallEndChunk
   | MessageCompleteChunk
   | ErrorChunk;
 

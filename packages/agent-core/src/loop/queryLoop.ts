@@ -35,7 +35,7 @@ import type {
 } from '../types/providers.js';
 import type { CheckpointStore, LoopState } from '../types/state.js';
 import type { ExecutionEnvironment, ReadFileStateMap } from '../types/tools.js';
-import { dispatchToolCalls, partitionToolCalls } from '../tools/orchestrator.js';
+import { StreamingToolExecutor, partitionToolCalls } from '../tools/index.js';
 import type { OutputSpillOptions } from '../tools/outputSpill.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import { createProductionLoopDeps, type LoopDeps } from './deps.js';
@@ -486,6 +486,57 @@ export async function* queryLoop(
       modelTarget: activeTarget,
     };
 
+    // Instantiate per-turn StreamingToolExecutor (blueprint src/query.ts +
+    // StreamingToolExecutor.ts) so completed tool_use blocks start executing
+    // mid-stream and stream results as soon as each finishes.
+    const streamingToolExecutor = new StreamingToolExecutor(
+      params.toolRegistry,
+      {
+        sessionId: state.sessionId,
+        env: params.env,
+        stateEnv: params.stateEnv,
+        readFileState,
+        activeModelTarget: activeTarget,
+        providerRegistry: params.providerRegistry,
+        now: params.now,
+        signal: params.signal,
+        metadata: {
+          modelTarget: activeTarget,
+          subagentDepth:
+            typeof state.metadata.subagentDepth === 'number'
+              ? state.metadata.subagentDepth
+              : 0,
+        },
+      },
+      {
+        hookRunner: params.hookRunner,
+        spill: params.spill,
+      },
+    );
+
+    const emitStreamingItem = (
+      item:
+        | { readonly kind: 'nested_event'; readonly event: unknown }
+        | { readonly kind: 'tool_result'; readonly record: import('../tools/orchestrator.js').ToolDispatchRecord },
+    ): LoopEvent | null => {
+      if (item.kind === 'nested_event') {
+        if (item.event && typeof item.event === 'object' && 'type' in item.event) {
+          return item.event as LoopEvent;
+        }
+        return null;
+      }
+      const { record } = item;
+      return {
+        type: 'tool_result',
+        turnCount: currentTurn,
+        call: record.call,
+        message: record.message,
+        durationMs: record.durationMs,
+        spilled: record.spilled,
+        spilledPath: record.spilledPath,
+      };
+    };
+
     // Call provider via injectable LoopDeps seam.
     let assistantBlocks: ContentBlock[] = [];
     let stopReason: StreamChunk extends never ? never : string = 'end_turn';
@@ -512,12 +563,26 @@ export async function* queryLoop(
 
         if (chunk.type === 'text_delta') {
           streamedText += chunk.delta;
+        } else if (chunk.type === 'tool_call_end') {
+          streamingToolExecutor.addTool({
+            id: chunk.toolCallId,
+            name: chunk.toolName,
+            input: chunk.input,
+            ...(chunk.signature ? { signature: chunk.signature } : {}),
+          });
         } else if (chunk.type === 'message_complete') {
           assistantBlocks = [...chunk.content];
           stopReason = chunk.stopReason;
           turnUsage = chunk.usage;
         } else if (chunk.type === 'error') {
           providerError = chunk.error;
+        }
+
+        // Drain any completed tool results or nested subagent events right away
+        // while the model continues streaming subsequent blocks.
+        for (const completed of streamingToolExecutor.getCompletedResults()) {
+          const ev = emitStreamingItem(completed);
+          if (ev) yield ev;
         }
       }
     } catch (err) {
@@ -526,6 +591,7 @@ export async function* queryLoop(
 
     // Handle provider errors (abort, reactive compaction, transient retry, fallback).
     if (providerError) {
+      streamingToolExecutor.discard();
       if (providerError.code === 'aborted' || params.signal?.aborted) {
         const done = await finish('aborted', providerError.message);
         yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
@@ -699,79 +765,20 @@ export async function* queryLoop(
         batchCount: batches.length,
       };
 
-      // Merge live nested subagent events with parallel Promise.all tool execution.
-      const queuedSubagentEvents: LoopEvent[] = [];
-      let notifyQueue: (() => void) | null = null;
-      let dispatchFinished = false;
-
-      const pushNestedEvent = (rawEvent: unknown): void => {
-        if (rawEvent && typeof rawEvent === 'object' && 'type' in rawEvent) {
-          queuedSubagentEvents.push(rawEvent as LoopEvent);
-          const wakeup = notifyQueue;
-          notifyQueue = null;
-          wakeup?.();
-        }
-      };
-
-      const dispatchPromise = dispatchToolCalls(
-        toolCalls,
-        params.toolRegistry,
-        {
-          sessionId: state.sessionId,
-          env: params.env,
-          stateEnv: params.stateEnv,
-          readFileState,
-          activeModelTarget: activeTarget,
-          providerRegistry: params.providerRegistry,
-          now: params.now,
-          signal: params.signal,
-          metadata: {
-            modelTarget: activeTarget,
-            subagentDepth:
-              typeof state.metadata.subagentDepth === 'number'
-                ? state.metadata.subagentDepth
-                : 0,
-          },
-          emitEvent: pushNestedEvent,
-        },
-        {
-          hookRunner: params.hookRunner,
-          spill: params.spill,
-        },
-      ).finally(() => {
-        dispatchFinished = true;
-        const wakeup = notifyQueue;
-        notifyQueue = null;
-        wakeup?.();
-      });
-
-      while (!dispatchFinished || queuedSubagentEvents.length > 0) {
-        if (queuedSubagentEvents.length > 0) {
-          const nextNested = queuedSubagentEvents.shift()!;
-          yield nextNested;
-          continue;
-        }
-        await new Promise<void>((resolve) => {
-          notifyQueue = resolve;
-        });
+      // Add any tool calls not yet queued mid-stream (e.g. providers that
+      // only materialize tool_use blocks inside message_complete).
+      for (const call of toolCalls) {
+        streamingToolExecutor.addTool(call);
       }
 
-      const dispatchRecords = await dispatchPromise;
-
-      const toolMessages: Message[] = [];
-      for (const record of dispatchRecords) {
-        toolMessages.push(record.message);
-        yield {
-          type: 'tool_result',
-          turnCount: currentTurn,
-          call: record.call,
-          message: record.message,
-          durationMs: record.durationMs,
-          spilled: record.spilled,
-          spilledPath: record.spilledPath,
-        };
+      // Yield nested subagent events and tool_result events live as each finishes
+      // via Promise.race instead of waiting for the slowest sibling in a batch.
+      for await (const item of streamingToolExecutor.getRemainingResults()) {
+        const ev = emitStreamingItem(item);
+        if (ev) yield ev;
       }
 
+      const toolMessages = streamingToolExecutor.getOrderedMessages();
       state = {
         ...state,
         messages: [...state.messages, ...toolMessages],
@@ -781,6 +788,8 @@ export async function* queryLoop(
       if (cpEvent) yield cpEvent;
       continue;
     }
+
+    streamingToolExecutor.dispose();
 
     // max_tokens truncation auto-continuation recovery.
     if (stopReason === 'max_tokens' && maxOutputTokensRecoveryCount < maxOutputRecoveries) {

@@ -5,6 +5,7 @@
 
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AgentDefinition, SubagentRegistry } from '../../coordinator/index.js';
+import type { DefaultGatewayBundle } from '../../gateway/index.js';
 import type { AgentEngine } from '../../loop/engine.js';
 import type { ReasoningEffort, UsageMetrics } from '../../types/providers.js';
 
@@ -222,11 +223,14 @@ export interface AgentApiServiceOptions {
   readonly version?: string;
   /** Optional hook to materialize API-supplied custom agents into runtime definitions. */
   readonly mapCustomAgent?: (input: OpenAICustomAgentInput) => AgentDefinition;
+  /** Optional pre-created gateway bundle (channels, pairing store, connectors). */
+  readonly gateway?: DefaultGatewayBundle;
 }
 
 export interface AgentApiServiceContext {
   readonly engine: AgentEngine;
   readonly subagentRegistry?: SubagentRegistry;
+  gateway?: DefaultGatewayBundle;
   readonly docsDir: string;
   readonly apiKeys: readonly string[];
   readonly allowedOrigins?: readonly string[];

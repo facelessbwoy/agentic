@@ -1,5 +1,11 @@
 import type {
+  AppConnectorSummary,
+  ChannelStatusSnapshot,
   Checkpoint,
+  ConnectConnectorInput,
+  DmPolicy,
+  GatewayPairingSnapshot,
+  GatewayStatusResponse,
   Health,
   MarketplaceSkill,
   MarketplaceSourceId,
@@ -122,3 +128,74 @@ export const deleteFile = (filename: string) =>
   json<{ deleted: boolean; filename: string }>(`/v1/files/${enc(filename)}`, {
     method: 'DELETE',
   });
+
+export const getGatewayStatus = () =>
+  json<GatewayStatusResponse>('/v1/gateway/status');
+
+export const pairWhatsapp = (body: {
+  phoneNumber?: string;
+  mode?: 'code' | 'qr';
+  dmPolicy?: DmPolicy;
+}) =>
+  json<{
+    channelId: string;
+    status: ChannelStatusSnapshot;
+    pairingCode?: string;
+    qrDataUrl?: string;
+    phoneNumber?: string;
+    connected?: boolean;
+  }>('/v1/gateway/whatsapp/pair', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+export const connectGatewayChannel = (
+  channelId: string,
+  body: Record<string, unknown>,
+) =>
+  json<{ channel: ChannelStatusSnapshot; pairingCode?: string }>(
+    `/v1/gateway/channels/${enc(channelId)}/connect`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+
+export const disconnectGatewayChannel = (channelId: string, clearCredentials = false) =>
+  json<{ channel: ChannelStatusSnapshot }>(
+    `/v1/gateway/channels/${enc(channelId)}/disconnect`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ clearCredentials }),
+    },
+  );
+
+export const listGatewayPairing = () =>
+  json<GatewayPairingSnapshot>('/v1/gateway/pairing');
+
+export const updatePairingAction = (body: {
+  channelId: string;
+  code?: string;
+  senderId?: string;
+  action?: 'approve' | 'reject' | 'policy' | 'allow' | 'remove_allow';
+  dmPolicy?: DmPolicy;
+}) =>
+  json<Record<string, unknown>>('/v1/gateway/pairing/approve', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+export const listConnectors = async () =>
+  (await json<{ data: AppConnectorSummary[] }>('/v1/gateway/connectors')).data;
+
+export const connectConnector = (body: ConnectConnectorInput) =>
+  json<{ connector: AppConnectorSummary }>('/v1/gateway/connectors/connect', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+export const removeConnector = (connectorId: string) =>
+  json<{ deleted: boolean; id: string }>(`/v1/gateway/connectors/${enc(connectorId)}`, {
+    method: 'DELETE',
+  });
+

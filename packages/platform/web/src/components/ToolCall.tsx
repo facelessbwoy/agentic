@@ -19,7 +19,11 @@ function describe({ name, input = {} }: ToolBlock): Meta {
   const i = input;
   switch (name) {
     case 'bash': return { icon: Terminal, label: 'Run', summary: str(i.command) };
-    case 'read': return { icon: FileText, label: 'Read', summary: str(i.path) };
+    case 'read': return {
+      icon: FileText,
+      label: 'Read',
+      summary: str(i.entry) ? `${str(i.path)} :: ${str(i.entry)}` : str(i.path),
+    };
     case 'write': return { icon: FilePlus2, label: 'Write', summary: str(i.path) };
     case 'edit': return { icon: FilePen, label: 'Edit', summary: str(i.path) };
     case 'glob': return { icon: FolderSearch, label: 'Find files', summary: str(i.pattern) };

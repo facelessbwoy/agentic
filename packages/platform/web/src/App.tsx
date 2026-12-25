@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { PanelLeft, PanelRight } from 'lucide-react';
+import { PanelLeft, PanelRight, PlugZap } from 'lucide-react';
 import { Composer } from './components/Composer.tsx';
 import { Details } from './components/Details.tsx';
 import { ExtensionsDialog } from './components/ExtensionsDialog.tsx';
@@ -155,6 +155,10 @@ export default function App() {
               <PanelLeft size={16} />
             </button>
             <h1>{chat.active.title}</h1>
+            <a href="/apps" className="btn" aria-label="Open Apps and Plugins" style={{ textDecoration: 'none' }}>
+              <PlugZap size={14} />
+              <span>Apps</span>
+            </a>
             <button type="button" className="icon-btn" aria-label="Session details" aria-pressed={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}>
               <PanelRight size={16} />
             </button>

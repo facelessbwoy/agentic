@@ -397,8 +397,24 @@ export class AnthropicStreamAccumulator {
       id?: string;
       name?: string;
       args: string;
+      ended?: boolean;
     }
   >();
+
+  private parseToolInput(rawArgs: string): Record<string, unknown> {
+    if (rawArgs.trim().length === 0) {
+      return {};
+    }
+    try {
+      const raw = JSON.parse(rawArgs) as unknown;
+      if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+        return raw as Record<string, unknown>;
+      }
+      return {};
+    } catch {
+      return { _rawArguments: rawArgs };
+    }
+  }
 
   public ingest(eventName: string | undefined, data: Record<string, unknown>): StreamChunk[] {
     const type = typeof data.type === 'string' ? data.type : eventName;
@@ -432,7 +448,7 @@ export class AnthropicStreamAccumulator {
       if (block.type === 'tool_use') {
         const id = String(block.id ?? `tool_${index}`);
         const name = String(block.name ?? '');
-        this.blocks.set(index, { type: 'tool_use', text: '', id, name, args: '' });
+        this.blocks.set(index, { type: 'tool_use', text: '', id, name, args: '', ended: false });
         emitted.push({ type: 'tool_call_start', toolCallId: id, toolName: name, index });
       } else if (block.type === 'thinking') {
         this.blocks.set(index, { type: 'thinking', text: '', args: '' });
@@ -462,6 +478,22 @@ export class AnthropicStreamAccumulator {
           type: 'tool_call_delta',
           toolCallId: block.id ?? `tool_${index}`,
           argumentsDelta: delta.partial_json,
+          index,
+        });
+      }
+      return emitted;
+    }
+
+    if (type === 'content_block_stop') {
+      const index = typeof data.index === 'number' ? data.index : 0;
+      const block = this.blocks.get(index);
+      if (block && block.type === 'tool_use' && !block.ended) {
+        block.ended = true;
+        emitted.push({
+          type: 'tool_call_end',
+          toolCallId: block.id ?? `tool_${index}`,
+          toolName: block.name ?? '',
+          input: this.parseToolInput(block.args),
           index,
         });
       }
@@ -501,22 +533,11 @@ export class AnthropicStreamAccumulator {
       } else if (block.type === 'text') {
         content.push({ type: 'text', text: block.text });
       } else {
-        let parsedInput: Record<string, unknown> = {};
-        if (block.args.trim().length > 0) {
-          try {
-            const raw = JSON.parse(block.args) as unknown;
-            if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
-              parsedInput = raw as Record<string, unknown>;
-            }
-          } catch {
-            parsedInput = { _rawArguments: block.args };
-          }
-        }
         content.push({
           type: 'tool_use',
           id: block.id ?? 'tool_0',
           name: block.name ?? '',
-          input: parsedInput,
+          input: this.parseToolInput(block.args),
         });
       }
     }

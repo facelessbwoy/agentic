@@ -142,8 +142,8 @@ describe('Blueprint attachment prompt helpers', () => {
     assert.ok(!result.text.includes('B'.repeat(100)));
   });
 
-  it('caps directory listings and wraps normalized attachment types in <system-reminder>', () => {
-    const entries = Array.from({ length: 105 }, (_, i) => `file-${i}.ts`);
+  it('caps directory listings at 1000 entries and wraps normalized attachment types in <system-reminder>', () => {
+    const entries = Array.from({ length: 1005 }, (_, i) => `file-${i}.ts`);
     const dirBlocks = normalizeAttachmentToBlocks({
       type: 'directory',
       path: 'uploads/extracted/app',
@@ -154,6 +154,25 @@ describe('Blueprint attachment prompt helpers', () => {
     assert.equal(dirBlocks[0]!.type, 'text');
     assert.ok(isSystemReminderWrapped(dirBlocks[0]!.text));
     assert.match(dirBlocks[0]!.text, /… and 5 more entries/);
+
+    const unextractedBlocks = normalizeAttachmentToBlocks({
+      type: 'directory',
+      path: 'uploads/raw.zip',
+      archivePath: 'uploads/raw.zip',
+      displayName: 'raw.zip',
+      sizeBytes: 512,
+      totalUncompressedBytes: 1024,
+      extracted: false,
+      entries: ['src/index.ts'],
+    });
+    assert.equal(unextractedBlocks.length, 1);
+    const unextractedBlock = unextractedBlocks[0]!;
+    assert.equal(unextractedBlock.type, 'text');
+    if (unextractedBlock.type === 'text') {
+      assert.ok(isSystemReminderWrapped(unextractedBlock.text));
+      assert.match(unextractedBlock.text, /ZIP archive attached: raw\.zip/);
+      assert.match(unextractedBlock.text, /entry: "<entry>"/);
+    }
 
     const oversizedImg = normalizeAttachmentToBlocks({
       type: 'file_image',

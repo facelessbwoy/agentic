@@ -333,8 +333,55 @@ export class OpenAIStreamAccumulator {
   private usage: UsageMetrics = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   private readonly toolCalls = new Map<
     number,
-    { id: string; name: string; args: string; started: boolean }
+    { id: string; name: string; args: string; started: boolean; ended: boolean }
   >();
+
+  private tryParseCompleteObject(rawArgs: string): Record<string, unknown> | undefined {
+    const trimmed = rawArgs.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Partial JSON object not yet complete.
+    }
+    return undefined;
+  }
+
+  private parseFinalizeInput(rawArgs: string): Record<string, unknown> {
+    if (rawArgs.trim().length === 0) {
+      return {};
+    }
+    try {
+      const raw = JSON.parse(rawArgs) as unknown;
+      if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+        return raw as Record<string, unknown>;
+      }
+      return {};
+    } catch {
+      return { _rawArguments: rawArgs };
+    }
+  }
+
+  private emitEndForIndex(
+    idx: number,
+    state: { id: string; name: string; args: string; started: boolean; ended: boolean },
+    emitted: StreamChunk[],
+  ): void {
+    if (!state.started || state.ended) return;
+    state.ended = true;
+    emitted.push({
+      type: 'tool_call_end',
+      toolCallId: state.id,
+      toolName: state.name,
+      input: this.parseFinalizeInput(state.args),
+      index: idx,
+    });
+  }
 
   public ingest(payload: OpenAIStreamChunkPayload): StreamChunk[] {
     const emitted: StreamChunk[] = [];
@@ -353,60 +400,92 @@ export class OpenAIStreamAccumulator {
     }
 
     const delta = choice.delta;
-    if (!delta) return emitted;
+    if (delta) {
+      const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
+      if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) {
+        this.thinking += reasoningDelta;
+        emitted.push({
+          type: 'thinking_delta',
+          delta: reasoningDelta,
+        });
+      }
 
-    const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
-    if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) {
-      this.thinking += reasoningDelta;
-      emitted.push({
-        type: 'thinking_delta',
-        delta: reasoningDelta,
-      });
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        this.text += delta.content;
+        emitted.push({
+          type: 'text_delta',
+          delta: delta.content,
+        });
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+
+          // Flush any earlier un-ended tool call once a subsequent index begins.
+          for (const [prevIdx, prevState] of this.toolCalls.entries()) {
+            if (prevIdx < idx && prevState.started && !prevState.ended) {
+              this.emitEndForIndex(prevIdx, prevState, emitted);
+            }
+          }
+
+          let state = this.toolCalls.get(idx);
+          if (!state) {
+            state = {
+              id: tc.id ?? `call_${idx}`,
+              name: tc.function?.name ?? '',
+              args: '',
+              started: false,
+              ended: false,
+            };
+            this.toolCalls.set(idx, state);
+          } else {
+            if (tc.id && !state.started) state.id = tc.id;
+            if (tc.function?.name) state.name += tc.function.name;
+          }
+
+          if (!state.started && state.name.length > 0) {
+            state.started = true;
+            emitted.push({
+              type: 'tool_call_start',
+              toolCallId: state.id,
+              toolName: state.name,
+              index: idx,
+            });
+          }
+
+          if (tc.function?.arguments && tc.function.arguments.length > 0) {
+            state.args += tc.function.arguments;
+            emitted.push({
+              type: 'tool_call_delta',
+              toolCallId: state.id,
+              argumentsDelta: tc.function.arguments,
+              index: idx,
+            });
+          }
+
+          if (state.started && !state.ended) {
+            const completeInput = this.tryParseCompleteObject(state.args);
+            if (completeInput !== undefined) {
+              state.ended = true;
+              emitted.push({
+                type: 'tool_call_end',
+                toolCallId: state.id,
+                toolName: state.name,
+                input: completeInput,
+                index: idx,
+              });
+            }
+          }
+        }
+      }
     }
 
-    if (typeof delta.content === 'string' && delta.content.length > 0) {
-      this.text += delta.content;
-      emitted.push({
-        type: 'text_delta',
-        delta: delta.content,
-      });
-    }
-
-    if (Array.isArray(delta.tool_calls)) {
-      for (const tc of delta.tool_calls) {
-        const idx = tc.index ?? 0;
-        let state = this.toolCalls.get(idx);
-        if (!state) {
-          state = {
-            id: tc.id ?? `call_${idx}`,
-            name: tc.function?.name ?? '',
-            args: '',
-            started: false,
-          };
-          this.toolCalls.set(idx, state);
-        } else {
-          if (tc.id && !state.started) state.id = tc.id;
-          if (tc.function?.name) state.name += tc.function.name;
-        }
-
-        if (!state.started && state.name.length > 0) {
-          state.started = true;
-          emitted.push({
-            type: 'tool_call_start',
-            toolCallId: state.id,
-            toolName: state.name,
-            index: idx,
-          });
-        }
-
-        if (tc.function?.arguments && tc.function.arguments.length > 0) {
-          state.args += tc.function.arguments;
-          emitted.push({
-            type: 'tool_call_delta',
-            toolCallId: state.id,
-            argumentsDelta: tc.function.arguments,
-            index: idx,
-          });
+    if (choice.finish_reason) {
+      const sorted = Array.from(this.toolCalls.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [idx, state] of sorted) {
+        if (state.started && !state.ended) {
+          this.emitEndForIndex(idx, state, emitted);
         }
       }
     }
@@ -425,22 +504,11 @@ export class OpenAIStreamAccumulator {
 
     const sortedCalls = Array.from(this.toolCalls.entries()).sort((a, b) => a[0] - b[0]);
     for (const [, tc] of sortedCalls) {
-      let parsedInput: Record<string, unknown> = {};
-      if (tc.args.trim().length > 0) {
-        try {
-          const raw = JSON.parse(tc.args) as unknown;
-          if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
-            parsedInput = raw as Record<string, unknown>;
-          }
-        } catch {
-          parsedInput = { _rawArguments: tc.args };
-        }
-      }
       content.push({
         type: 'tool_use',
         id: tc.id,
         name: tc.name,
-        input: parsedInput,
+        input: this.parseFinalizeInput(tc.args),
       });
     }
 

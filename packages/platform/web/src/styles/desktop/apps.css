@@ -1,0 +1,55 @@
+/* Apps & Plugins Desktop Layout Enhancements */
+
+@media (min-width: 760px) {
+  .apps-header-inner {
+    padding: 10px 24px;
+    gap: 18px;
+  }
+
+  .apps-container {
+    padding: 24px 24px 56px;
+    gap: 22px;
+  }
+
+  .apps-hero {
+    flex-direction: row;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+
+  .apps-hero h1 {
+    font-size: 22px;
+  }
+
+  .apps-toolbar {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .apps-search {
+    flex: 1;
+    max-width: 440px;
+  }
+
+  .apps-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .apps-field-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+@media (min-width: 1080px) {
+  .apps-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .apps-tool-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

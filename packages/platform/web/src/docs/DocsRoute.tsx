@@ -10,9 +10,10 @@ export default function DocsRoute() {
 
   return (
     <>
-      <a href="/" style={{ display: 'block', padding: '8px 20px', fontSize: 13 }}>
-        ← Back to workspace
-      </a>
+      <nav style={{ display: 'flex', gap: 16, alignItems: 'center', padding: '8px 20px', fontSize: 13 }}>
+        <a href="/">← Back to workspace</a>
+        <a href="/apps">Apps &amp; Plugins</a>
+      </nav>
       <DocsApp />
     </>
   );

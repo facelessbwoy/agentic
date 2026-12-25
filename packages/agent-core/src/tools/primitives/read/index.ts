@@ -10,6 +10,7 @@ import { recordFileState, safeStatFile } from '../statePath.js';
 import { isVisionModelEnabled, readPdfDocument } from './pdfReader.js';
 import { READ_TOOL_NAME, READ_TOOL_PROMPT } from './prompt.js';
 import { readToolSchema, type ReadToolInput } from './schema.js';
+import { readZipArchiveDocument } from './zipReader.js';
 
 export const DEFAULT_READ_LIMIT = 2_000;
 export const MAX_LINE_LENGTH = 2_000;
@@ -140,8 +141,63 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
       };
     }
 
+    if (ext === '.zip' || input.entry !== undefined) {
+      const zipResult = await readZipArchiveDocument({
+        filePath: input.path,
+        entry: input.entry,
+        offset: input.offset,
+        limit: input.limit,
+        pages: input.pages,
+        context,
+      });
+      recordFileState(context.readFileState, context.env, input.path, {
+        mtimeMs: stat?.mtimeMs,
+        isPartial: Boolean(input.entry || input.offset || input.limit),
+      });
+      return {
+        content: zipResult.content,
+        isError: zipResult.isError,
+        images: zipResult.images,
+        documents: zipResult.documents,
+        metadata: zipResult.metadata,
+      };
+    }
+
     const raw = await context.env.readFile(input.path, 'utf8');
     if (isLikelyBinaryContent(raw)) {
+      try {
+        const b64 = await context.env.readFile(input.path, 'base64');
+        const detected = detectMagicSignature(Buffer.from(b64, 'base64'));
+        if (detected.kind === 'zip') {
+          const zipResult = await readZipArchiveDocument({
+            filePath: input.path,
+            entry: input.entry,
+            offset: input.offset,
+            limit: input.limit,
+            pages: input.pages,
+            context,
+          });
+          recordFileState(context.readFileState, context.env, input.path, {
+            mtimeMs: stat?.mtimeMs,
+            isPartial: Boolean(input.entry || input.offset || input.limit),
+          });
+          return {
+            content: zipResult.content,
+            isError: zipResult.isError,
+            images: zipResult.images,
+            documents: zipResult.documents,
+            metadata: zipResult.metadata,
+          };
+        }
+        if (detected.kind === 'disallowed') {
+          return {
+            content: `Cannot read binary or non-UTF-8 file "${input.path}" (detected ${detected.reason}: ${detected.label}).`,
+            isError: true,
+          };
+        }
+      } catch {
+        // Fall through to generic binary rejection.
+      }
       return {
         content: `Cannot read binary or non-UTF-8 file "${input.path}".`,
         isError: true,
@@ -226,5 +282,6 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
 };
 
 export * from './pdfReader.js';
+export * from './zipReader.js';
 export { READ_TOOL_NAME, READ_TOOL_PROMPT, readToolSchema };
 export type { ReadToolInput };

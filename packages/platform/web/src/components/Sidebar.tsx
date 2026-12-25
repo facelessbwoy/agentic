@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, Check, Loader2, Moon, Puzzle, Search, Settings, SquarePen, Sun, Terminal, Trash2 } from 'lucide-react';
+import { BookOpen, Check, Loader2, Moon, PlugZap, Puzzle, Search, Settings, SquarePen, Sun, Terminal, Trash2 } from 'lucide-react';
 import type { Session } from '../lib/types.ts';
 
 interface Props {
@@ -95,6 +95,7 @@ export function Sidebar(props: Props) {
       </div>
 
       <div className="side-links">
+        <a href="/apps"><PlugZap size={14} /> Apps &amp; plugins</a>
         <button type="button" onClick={props.onExtensions}><Puzzle size={14} /> Skills and plugins</button>
         <a href="/docs"><BookOpen size={14} /> API docs</a>
         <button type="button" onClick={props.onSettings}><Settings size={14} /> Settings</button>

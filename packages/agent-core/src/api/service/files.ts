@@ -5,8 +5,6 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import * as path from 'node:path';
-import { inflateRawSync } from 'node:zlib';
 import {
   formatNotebookCellsPreview,
   normalizeAttachmentToBlocks,
@@ -17,6 +15,12 @@ import {
   inspectPdfBuffer,
   readPdfFromBuffer,
 } from '../../tools/primitives/read/pdfReader.js';
+import {
+  inspectZipArchive,
+  readZipEntryBuffer,
+  sanitizeZipEntryPath,
+  type ZipCentralEntry,
+} from '../../tools/primitives/read/zipReader.js';
 import type { ContentBlock, ImageMediaType } from '../../types/messages.js';
 import type { ExecutionEnvironment } from '../../types/tools.js';
 import {
@@ -35,7 +39,8 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
 export const MAX_TEXT_INLINE_CHARS = 16_000;
 export const MAX_TEXT_LINE_CHARS = 2_000;
-export const MAX_ARCHIVE_FILES = 100;
+export const MAX_ARCHIVE_FILES = 1_000;
+export const MAX_ARCHIVE_CD_ENTRIES = 5_000;
 export const MAX_EXTRACTED_BYTES = 25 * 1024 * 1024;
 export const MAX_UPLOAD_REQUEST_BYTES = 24 * 1024 * 1024;
 
@@ -201,47 +206,12 @@ export function hasZipMagicHeader(buf: Buffer): boolean {
   return detectMagicSignature(buf).kind === 'zip';
 }
 
-export function sanitizeZipEntryPath(rawEntry: string): string | null {
-  if (!rawEntry || rawEntry.includes('\0')) return null;
-  const posix = rawEntry.replace(/\\/g, '/');
-  if (posix.startsWith('/') || /^[a-zA-Z]:/.test(posix)) {
-    return null;
-  }
-  const parts = posix.split('/');
-  if (parts.some((seg) => seg === '..')) {
-    return null;
-  }
-  const normalized = path.posix.normalize(posix).replace(/^\.\//, '');
-  if (
-    normalized.length === 0 ||
-    normalized === '.' ||
-    normalized.startsWith('..') ||
-    normalized.startsWith('/')
-  ) {
-    return null;
-  }
-  return normalized;
-}
+export { sanitizeZipEntryPath };
 
 export interface ZipExtractionResult {
   readonly extractedDir: string;
   readonly files: readonly string[];
   readonly totalBytes: number;
-}
-
-function findEocdOffset(buf: Buffer): number {
-  const minOffset = Math.max(0, buf.byteLength - 65_557);
-  for (let i = buf.byteLength - 22; i >= minOffset; i--) {
-    if (
-      buf[i] === 0x50 &&
-      buf[i + 1] === 0x4b &&
-      buf[i + 2] === 0x05 &&
-      buf[i + 3] === 0x06
-    ) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 async function writeBytesToEnv(
@@ -359,192 +329,130 @@ export async function extractZipSafely(
   if (topMagic.kind === 'disallowed') {
     rejectDisallowedMagic(slug, topMagic);
   }
-  if (topMagic.kind !== 'zip') {
-    throw new ApiHttpError(400, 'Invalid ZIP archive (missing PK local header signature).', {
-      code: 'invalid_zip',
+  const inspection = inspectZipArchive(buf);
+  if (!inspection.valid) {
+    throw new ApiHttpError(400, inspection.error, {
+      code: inspection.code,
       param: 'file',
     });
   }
 
-  const eocdOffset = findEocdOffset(buf);
-  if (eocdOffset === -1) {
-    throw new ApiHttpError(400, 'Malformed ZIP archive (missing central directory).', {
-      code: 'invalid_zip',
-      param: 'file',
-    });
+  // Upload-only stricter ZIP verification:
+  // 1. Reject multi-disk or ZIP64 archives that could hide >1,000 files past standard 16-bit EOCD counts.
+  if (inspection.isZip64OrMultiDisk) {
+    throw new ApiHttpError(
+      400,
+      'ZIP archive rejected: ZIP64 and multi-disk archives are not supported for uploads.',
+      { code: 'zip_unsupported_format', param: 'file' },
+    );
   }
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const cdSize = buf.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-
-  if (cdOffset + cdSize > buf.byteLength) {
-    throw new ApiHttpError(400, 'Malformed ZIP archive (truncated central directory).', {
-      code: 'invalid_zip',
-      param: 'file',
-    });
+  // 2. Require EOCD central directory counts and bounds to match strictly.
+  if (
+    inspection.totalEntriesOnDisk !== inspection.totalEntriesDeclared ||
+    inspection.cdEndOffset !== inspection.cdOffset + inspection.cdSize
+  ) {
+    throw new ApiHttpError(
+      400,
+      'ZIP archive rejected: malformed or inconsistent central directory header.',
+      { code: 'invalid_zip', param: 'file' },
+    );
+  }
+  // 3. Guard against directory-entry flooding attacks in the central directory.
+  if (inspection.entries.length > MAX_ARCHIVE_CD_ENTRIES) {
+    throw new ApiHttpError(
+      400,
+      `ZIP archive rejected: total central directory entries (${inspection.entries.length}) exceed the maximum upload limit (${MAX_ARCHIVE_CD_ENTRIES}).`,
+      { code: 'zip_too_many_entries', param: 'file' },
+    );
+  }
+  // 4. Strictly enforce maximum 1,000 files per uploaded ZIP archive before any decompression.
+  if (inspection.fileEntries.length > MAX_ARCHIVE_FILES) {
+    throw new ApiHttpError(
+      400,
+      `ZIP archive rejected: archive contains ${inspection.fileEntries.length} files, exceeding the maximum allowed file count of ${MAX_ARCHIVE_FILES} files for uploaded archives.`,
+      { code: 'zip_too_many_files', param: 'file' },
+    );
   }
 
   const safeSlug = sanitizeFilename(slug).replace(/\.zip$/i, '') || 'archive';
   const extractedDir = `${EXTRACTED_DIR}/${safeSlug}`;
 
-  // Validate ALL entries in memory first (structure, flags, path safety, magic bytes, UTF-8)
-  // before writing a single file to disk.
-  interface ParsedEntry {
-    readonly relPath: string;
-    readonly method: number;
-    readonly flags: number;
-    readonly compressedSize: number;
-    readonly uncompressedSize: number;
-    readonly localHeaderOffset: number;
-  }
-  const planned: ParsedEntry[] = [];
-  let cursor = cdOffset;
-
-  for (let i = 0; i < totalEntries; i++) {
-    if (cursor + 46 > buf.byteLength) {
-      throw new ApiHttpError(400, 'Malformed ZIP central directory entry.', {
-        code: 'invalid_zip',
-      });
-    }
-    const sig = buf.readUInt32LE(cursor);
-    if (sig !== 0x02014b50) {
-      throw new ApiHttpError(400, 'Malformed ZIP central directory signature.', {
-        code: 'invalid_zip',
-      });
-    }
-    const flags = buf.readUInt16LE(cursor + 8);
-    const method = buf.readUInt16LE(cursor + 10);
-    const compressedSize = buf.readUInt32LE(cursor + 20);
-    const uncompressedSize = buf.readUInt32LE(cursor + 24);
-    const nameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
-    const externalAttrs = buf.readUInt32LE(cursor + 38);
-    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
-    const rawName = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
-    cursor += 46 + nameLen + extraLen + commentLen;
-
-    // Reject encrypted entries (cannot be safely content-scanned).
-    if ((flags & 0x0001) !== 0) {
+  const seenPaths = new Set<string>();
+  const planned: Array<ZipCentralEntry & { readonly relPath: string }> = [];
+  for (const entry of inspection.entries) {
+    if (entry.isEncrypted) {
       throw new ApiHttpError(
         400,
-        `ZIP archive rejected: encrypted entry "${rawName}" cannot be scanned.`,
+        `ZIP archive rejected: encrypted entry "${entry.rawName}" cannot be scanned.`,
         { code: 'zip_encrypted_rejected', param: 'file' },
       );
     }
-
-    // Reject symlinks and Unix special files (FIFOs, sockets, device nodes).
-    const unixMode = (externalAttrs >>> 16) & 0o170000;
-    if (unixMode !== 0 && unixMode !== 0o100000 && unixMode !== 0o040000) {
+    if (entry.isSpecialFile) {
       throw new ApiHttpError(
         400,
-        `ZIP archive rejected: symlink or special file entry "${rawName}" is not allowed.`,
-        { code: 'zip_symlink_rejected' },
+        `ZIP archive rejected: symlink or special file entry "${entry.rawName}" is not allowed.`,
+        { code: 'zip_symlink_rejected', param: 'file' },
       );
     }
-
-    const sanitized = sanitizeZipEntryPath(rawName);
-    if (!sanitized) {
+    if (!entry.relPath) {
       throw new ApiHttpError(
         400,
-        `ZIP archive rejected: unsafe path traversal entry "${rawName}".`,
-        { code: 'zip_slip_rejected' },
+        `ZIP archive rejected: unsafe path traversal entry "${entry.rawName}".`,
+        { code: 'zip_slip_rejected', param: 'file' },
       );
     }
+    if (entry.isDirectory) continue;
 
-    const isDir = rawName.endsWith('/') || rawName.endsWith('\\') || unixMode === 0o040000;
-    if (isDir) continue;
+    if (seenPaths.has(entry.relPath)) {
+      throw new ApiHttpError(
+        400,
+        `ZIP archive rejected: duplicate entry path "${entry.relPath}" is not allowed.`,
+        { code: 'zip_duplicate_entry', param: 'file' },
+      );
+    }
+    seenPaths.add(entry.relPath);
 
     if (planned.length >= MAX_ARCHIVE_FILES) {
       throw new ApiHttpError(
         400,
-        `ZIP archive exceeds maximum allowed file count (${MAX_ARCHIVE_FILES}).`,
-        { code: 'zip_too_many_files' },
+        `ZIP archive rejected: exceeds maximum allowed file count (${MAX_ARCHIVE_FILES}).`,
+        { code: 'zip_too_many_files', param: 'file' },
       );
     }
-    if (uncompressedSize > MAX_EXTRACTED_BYTES) {
+    if (entry.uncompressedSize > MAX_EXTRACTED_BYTES) {
       throw new ApiHttpError(
         400,
         `ZIP archive exceeds maximum extracted size (${MAX_EXTRACTED_BYTES / (1024 * 1024)} MB).`,
-        { code: 'zip_too_large' },
+        { code: 'zip_too_large', param: 'file' },
       );
     }
 
-    planned.push({
-      relPath: sanitized,
-      method,
-      flags,
-      compressedSize,
-      uncompressedSize,
-      localHeaderOffset,
-    });
+    planned.push({ ...entry, relPath: entry.relPath });
   }
 
   let actualTotalBytes = 0;
   const validatedEntries: Array<{ readonly relPath: string; readonly output: Buffer }> = [];
 
   for (const entry of planned) {
-    if (entry.localHeaderOffset + 30 > buf.byteLength) {
-      throw new ApiHttpError(400, `Malformed ZIP local header for "${entry.relPath}".`, {
-        code: 'invalid_zip',
+    const remainingBudget = Math.max(1, MAX_EXTRACTED_BYTES - actualTotalBytes);
+    const decoded = readZipEntryBuffer(buf, entry, remainingBudget);
+    if (!decoded.ok) {
+      throw new ApiHttpError(decoded.status, decoded.error, {
+        code: decoded.code,
+        param: 'file',
       });
     }
-    const localSig = buf.readUInt32LE(entry.localHeaderOffset);
-    if (localSig !== 0x04034b50) {
-      throw new ApiHttpError(400, `Invalid local file header signature for "${entry.relPath}".`, {
-        code: 'invalid_zip',
-      });
-    }
-    const localFlags = buf.readUInt16LE(entry.localHeaderOffset + 6);
-    if ((localFlags & 0x0001) !== 0) {
+
+    const output = decoded.data;
+    if (
+      output.byteLength > 1024 * 1024 &&
+      entry.compressedSize > 0 &&
+      output.byteLength / entry.compressedSize > MAX_ZIP_COMPRESSION_RATIO
+    ) {
       throw new ApiHttpError(
         400,
-        `ZIP archive rejected: encrypted entry "${entry.relPath}" cannot be scanned.`,
-        { code: 'zip_encrypted_rejected', param: 'file' },
-      );
-    }
-    const localNameLen = buf.readUInt16LE(entry.localHeaderOffset + 26);
-    const localExtraLen = buf.readUInt16LE(entry.localHeaderOffset + 28);
-    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + entry.compressedSize;
-    if (dataEnd > buf.byteLength) {
-      throw new ApiHttpError(400, `Truncated ZIP entry data for "${entry.relPath}".`, {
-        code: 'invalid_zip',
-      });
-    }
-    const compressedSlice = buf.subarray(dataStart, dataEnd);
-    let output: Buffer;
-    if (entry.method === 0) {
-      output = Buffer.from(compressedSlice);
-    } else if (entry.method === 8) {
-      const remainingBudget = Math.max(1, MAX_EXTRACTED_BYTES - actualTotalBytes);
-      try {
-        output = inflateRawSync(compressedSlice, { maxOutputLength: remainingBudget });
-      } catch {
-        throw new ApiHttpError(
-          400,
-          `Failed to decompress ZIP entry "${entry.relPath}" (corrupt stream or exceeds 25 MB limit).`,
-          { code: 'zip_extract_failed' },
-        );
-      }
-      // Guard against compression-ratio bombs even below the 25 MB cap.
-      if (
-        output.byteLength > 1024 * 1024 &&
-        entry.compressedSize > 0 &&
-        output.byteLength / entry.compressedSize > MAX_ZIP_COMPRESSION_RATIO
-      ) {
-        throw new ApiHttpError(
-          400,
-          `ZIP archive rejected: suspicious compression ratio in "${entry.relPath}".`,
-          { code: 'zip_bomb_detected', param: 'file' },
-        );
-      }
-    } else {
-      throw new ApiHttpError(
-        400,
-        `Unsupported ZIP compression method ${entry.method} in "${entry.relPath}".`,
-        { code: 'zip_unsupported_method' },
+        `ZIP archive rejected: suspicious compression ratio in "${entry.relPath}".`,
+        { code: 'zip_bomb_detected', param: 'file' },
       );
     }
 
@@ -1029,14 +937,66 @@ export async function buildAttachmentContext(params: {
     }
 
     if (ref.category === 'zip') {
+      const targetDir = ref.extractedDir ?? EXTRACTED_DIR;
+      let entries: string[] = [];
+      let totalUncompressedBytes: number | undefined;
+      let extracted = Boolean(ref.extractedDir);
+
+      if (ref.extractedDir) {
+        try {
+          const listed = await env.listFiles(ref.extractedDir, true);
+          const fileEntries = listed.filter((item) => !item.isDirectory);
+          if (fileEntries.length > 0) {
+            entries = fileEntries.map((item) => item.path);
+            let sum = 0;
+            let hasAnySize = false;
+            for (const item of fileEntries) {
+              if (typeof item.sizeBytes === 'number') {
+                sum += item.sizeBytes;
+                hasAnySize = true;
+              }
+            }
+            if (hasAnySize) totalUncompressedBytes = sum;
+          }
+        } catch {
+          // Directory may not exist on disk yet; fall through to metadata or central-directory inspection.
+        }
+      }
+
+      if (entries.length === 0 && Array.isArray(ref.extractedFiles) && ref.extractedFiles.length > 0) {
+        entries = [...ref.extractedFiles];
+      }
+
+      if (entries.length === 0) {
+        try {
+          const zipB64 = await env.readFile(ref.path, 'base64');
+          const inspection = inspectZipArchive(Buffer.from(zipB64, 'base64'));
+          if (inspection.valid) {
+            entries = inspection.fileEntries
+              .map((entry) => entry.relPath)
+              .filter((p): p is string => Boolean(p))
+              .sort((a, b) => a.localeCompare(b));
+            totalUncompressedBytes = inspection.totalUncompressedBytes;
+            extracted = false;
+          }
+        } catch {
+          // If neither extractedDir nor staged archive is readable, keep empty directory listing.
+        }
+      }
+
       blocks.push(
         ...normalizeAttachmentToBlocks({
           type: 'directory',
-          path: ref.extractedDir ?? EXTRACTED_DIR,
+          path: targetDir,
           archivePath: ref.path,
           displayName,
           sizeBytes: ref.sizeBytes,
-          entries: ref.extractedFiles ?? [],
+          totalUncompressedBytes,
+          extracted,
+          entries,
+          hint: extracted
+            ? `Use read, glob, or grep against these paths under ${targetDir}/, or call read({ path: "${ref.path}", entry: "<relative-entry>" }) to inspect an entry directly.`
+            : `Call read({ path: "${ref.path}" }) for archive details or read({ path: "${ref.path}", entry: "<entry>" }) to read individual files inside this archive.`,
         }),
       );
       continue;

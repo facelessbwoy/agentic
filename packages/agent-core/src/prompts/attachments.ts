@@ -22,7 +22,7 @@ export const SYSTEM_REMINDER_CLOSE = '</system-reminder>';
 /** API safety-net limit checked against base64 string length (not decoded bytes). */
 export const API_IMAGE_MAX_BASE64_SIZE = 5 * 1024 * 1024;
 export const DEFAULT_MAX_PDF_PAGES_PER_REQUEST = 10;
-export const DEFAULT_MAX_DIR_ENTRIES = 100;
+export const DEFAULT_MAX_DIR_ENTRIES = 1_000;
 
 export const FILE_UNCHANGED_STUB =
   'File unchanged since last read. The content from the earlier read tool_result in this conversation is still current — refer to that instead of re-reading.';
@@ -356,6 +356,8 @@ export type HarnessAttachment =
       readonly archivePath?: string;
       readonly displayName: string;
       readonly sizeBytes?: number;
+      readonly totalUncompressedBytes?: number;
+      readonly extracted?: boolean;
       readonly entries: readonly string[];
       readonly maxEntries?: number;
       readonly hint?: string;
@@ -574,14 +576,28 @@ export function normalizeAttachmentToBlocks(
               ...(truncated ? [`… and ${attachment.entries.length - maxEntries} more entries`] : []),
             ].join('\n')
           : '(directory is empty)';
+      const sizeParts = [
+        attachment.sizeBytes !== undefined ? `${formatFileSize(attachment.sizeBytes)} archive` : undefined,
+        attachment.totalUncompressedBytes !== undefined
+          ? `${formatFileSize(attachment.totalUncompressedBytes)} uncompressed`
+          : undefined,
+      ].filter(Boolean);
+      const sizeSummary = sizeParts.length > 0 ? ` (${sizeParts.join(', ')})` : '';
+      const archiveAction =
+        attachment.extracted === false
+          ? `ZIP archive attached: ${attachment.displayName}${sizeSummary} (${attachment.entries.length} file${attachment.entries.length === 1 ? '' : 's'}, staged at ${attachment.archivePath ?? attachment.path})`
+          : `Archive extracted: ${attachment.displayName}${sizeSummary} -> ${attachment.path} (${attachment.entries.length} file${attachment.entries.length === 1 ? '' : 's'}, staged at ${attachment.archivePath})`;
       const headerLines = [
         attachment.archivePath
-          ? `Archive extracted: ${attachment.displayName}${attachment.sizeBytes !== undefined ? ` (${formatFileSize(attachment.sizeBytes)})` : ''} -> ${attachment.path} (${attachment.entries.length} file${attachment.entries.length === 1 ? '' : 's'}, staged at ${attachment.archivePath})`
+          ? archiveAction
           : `Directory listing for ${attachment.path} (${attachment.entries.length} entries):`,
         '',
         list,
         '',
-        attachment.hint ?? 'Use read, glob, or grep against these paths to inspect their contents.',
+        attachment.hint ??
+          (attachment.archivePath && attachment.extracted === false
+            ? `Use read({ path: "${attachment.archivePath}", entry: "<entry>" }) to inspect individual files inside this archive.`
+            : 'Use read, glob, or grep against these paths to inspect their contents.'),
       ];
       return [
         {

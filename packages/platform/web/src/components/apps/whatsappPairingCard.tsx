@@ -1,0 +1,299 @@
+import { type FormEvent, useEffect, useState } from 'react';
+import { Check, Copy, Loader2, Phone, PowerOff, QrCode, RefreshCw } from 'lucide-react';
+import { disconnectGatewayChannel, pairWhatsapp } from '../../lib/api.ts';
+import type { ChannelStatusSnapshot, DmPolicy } from '../../lib/types.ts';
+
+interface Props {
+  readonly channel: ChannelStatusSnapshot;
+  readonly onRefresh: () => Promise<void>;
+}
+
+export function WhatsappPairingCard({ channel, onRefresh }: Props) {
+  const [linkMode, setLinkMode] = useState<'code' | 'qr'>('code');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [dmPolicy, setDmPolicy] = useState<DmPolicy>(channel.dmPolicy);
+  const [pairingCode, setPairingCode] = useState<string>(channel.pairingCode ?? '');
+  const [qrDataUrl, setQrDataUrl] = useState<string>(channel.qrDataUrl ?? '');
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setDmPolicy(channel.dmPolicy);
+    if (channel.pairingCode) {
+      setPairingCode(channel.pairingCode);
+    } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
+      setPairingCode('');
+    }
+    if (channel.qrDataUrl) {
+      setQrDataUrl(channel.qrDataUrl);
+    } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
+      setQrDataUrl('');
+    }
+  }, [channel.dmPolicy, channel.pairingCode, channel.qrDataUrl, channel.status]);
+
+  // Poll status smoothly while awaiting phone-side pairing / QR scan / 515 handshake completion.
+  useEffect(() => {
+    if (channel.status !== 'pairing' && !pairingCode && !qrDataUrl) return;
+    if (channel.status === 'connected') return;
+    const timer = setInterval(() => {
+      void onRefresh();
+    }, 2_000);
+    return () => clearInterval(timer);
+  }, [channel.status, pairingCode, qrDataUrl, onRefresh]);
+
+  const handlePhonePairing = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!phoneNumber.trim()) {
+      setError('Enter your WhatsApp phone number with country code and no leading 0 (e.g. +256760997092).');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await pairWhatsapp({ mode: 'code', phoneNumber: phoneNumber.trim(), dmPolicy });
+      setPairingCode(res.pairingCode ?? '');
+      setQrDataUrl(res.qrDataUrl ?? '');
+      await onRefresh();
+    } catch (err) {
+      setPairingCode('');
+      setQrDataUrl('');
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartQr = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await pairWhatsapp({ mode: 'qr', dmPolicy });
+      setPairingCode('');
+      setQrDataUrl(res.qrDataUrl ?? '');
+      await onRefresh();
+    } catch (err) {
+      setQrDataUrl('');
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisconnect = async (clearCredentials = false) => {
+    setBusy(true);
+    setError('');
+    try {
+      await disconnectGatewayChannel('whatsapp', clearCredentials);
+      setPairingCode('');
+      setQrDataUrl('');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!pairingCode) return;
+    await navigator.clipboard?.writeText(pairingCode).catch(() => undefined);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1_600);
+  };
+
+  const displayError = error || (channel.status === 'error' ? channel.lastError ?? '' : '');
+
+  return (
+    <div className="apps-card-panel">
+      <div className="apps-panel-head">
+        <div>
+          <h3>WhatsApp Linked Device Pairing</h3>
+          <p className="hint">
+            Pair via 8-character phone number code or scan a live OpenClaw-style QR code — no terminal required.
+          </p>
+        </div>
+        {channel.status === 'connected' ? (
+          <div className="apps-pairing-actions">
+            <button type="button" className="btn" disabled={busy} onClick={() => void handleDisconnect(false)}>
+              <PowerOff size={14} /> Disconnect
+            </button>
+            <button type="button" className="btn danger" disabled={busy} onClick={() => void handleDisconnect(true)}>
+              Unlink Device
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {channel.status === 'connected' ? (
+        <div className="apps-connected-summary">
+          <div>
+            <strong>Connected</strong>
+            <span className="hint">
+              {channel.phoneNumber ? `Linked number: ${channel.phoneNumber}` : 'Linked via WhatsApp Web'}
+            </span>
+          </div>
+          <p className="hint">
+            Message the agent directly from your WhatsApp &ldquo;Message Yourself&rdquo; chat, or allow incoming messages via your DM security policy below.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="apps-source-tabs" role="tablist" aria-label="WhatsApp pairing method">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={linkMode === 'code'}
+              className={linkMode === 'code' ? 'apps-subtab active' : 'apps-subtab'}
+              onClick={() => {
+                setLinkMode('code');
+                setError('');
+              }}
+            >
+              Phone Pairing Code
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={linkMode === 'qr'}
+              className={linkMode === 'qr' ? 'apps-subtab active' : 'apps-subtab'}
+              onClick={() => {
+                setLinkMode('qr');
+                setError('');
+              }}
+            >
+              Scan QR Code
+            </button>
+          </div>
+
+          {linkMode === 'code' ? (
+            <form className="apps-form" onSubmit={(e) => void handlePhonePairing(e)}>
+              <div className="apps-field-grid">
+                <label className="apps-field">
+                  <span>Phone number (international format)</span>
+                  <input
+                    type="tel"
+                    placeholder="+256760997092"
+                    value={phoneNumber}
+                    onChange={(e) => setPhoneNumber(e.target.value)}
+                    disabled={busy}
+                  />
+                  <span className="hint">
+                    Include country code without a trunk 0 (e.g. +256760997092, not +256076...).
+                  </span>
+                </label>
+                <label className="apps-field">
+                  <span>DM access policy</span>
+                  <select
+                    value={dmPolicy}
+                    onChange={(e) => setDmPolicy(e.target.value as DmPolicy)}
+                    disabled={busy}
+                  >
+                    <option value="pairing">Pairing approval required (recommended)</option>
+                    <option value="allowlist">Explicit allowlist only</option>
+                    <option value="open">Open to anyone</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="apps-form-actions">
+                <button type="submit" className="btn primary" disabled={busy}>
+                  {busy ? <Loader2 size={14} className="spin" /> : <Phone size={14} />}
+                  <span>{pairingCode ? 'Regenerate Pairing Code' : 'Generate Pairing Code'}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="apps-form">
+              <label className="apps-field">
+                <span>DM access policy</span>
+                <select
+                  value={dmPolicy}
+                  onChange={(e) => setDmPolicy(e.target.value as DmPolicy)}
+                  disabled={busy}
+                >
+                  <option value="pairing">Pairing approval required (recommended)</option>
+                  <option value="allowlist">Explicit allowlist only</option>
+                  <option value="open">Open to anyone</option>
+                </select>
+              </label>
+              <div className="apps-form-actions">
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy}
+                  onClick={() => void handleStartQr()}
+                >
+                  {busy ? <Loader2 size={14} className="spin" /> : qrDataUrl ? <RefreshCw size={14} /> : <QrCode size={14} />}
+                  <span>{qrDataUrl ? 'Refresh QR Code' : 'Generate QR Code'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {displayError ? (
+        <div className="banner bad" role="alert">
+          <span>{displayError}</span>
+          {linkMode === 'code' ? (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                setLinkMode('qr');
+                void handleStartQr();
+              }}
+            >
+              <QrCode size={14} /> Use QR Code Instead
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {(pairingCode || qrDataUrl) && channel.status !== 'connected' ? (
+        <div className="apps-pairing-code-box" role="status" aria-live="polite">
+          {pairingCode ? (
+            <div className="apps-pairing-code-row">
+              <span className="apps-pairing-code mono">{pairingCode}</span>
+              <button type="button" className="btn" onClick={() => void handleCopyCode()}>
+                {copied ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+          ) : null}
+
+          {qrDataUrl ? (
+            <div className="apps-qr-box">
+              <img
+                src={qrDataUrl}
+                alt="WhatsApp Linked Devices QR code"
+                className="apps-qr-img"
+                width={216}
+                height={216}
+              />
+            </div>
+          ) : null}
+
+          <ol className="apps-steps-list">
+            <li>Open <strong>WhatsApp</strong> on your phone and go to <strong>Settings &rarr; Linked Devices</strong>.</li>
+            {pairingCode ? (
+              <li>Tap <strong>Link a Device &rarr; Link with phone number instead</strong> and enter <strong>{pairingCode}</strong>.</li>
+            ) : (
+              <li>Tap <strong>Link a Device</strong> and point your phone camera at the QR code above.</li>
+            )}
+            <li>{channel.detail || 'Status updates here automatically once linked.'}</li>
+          </ol>
+        </div>
+      ) : channel.status === 'pairing' ? (
+        <div className="apps-connected-summary" role="status" aria-live="polite">
+          <div>
+            <Loader2 size={14} className="spin" />
+            <strong>{channel.detail || 'Completing WhatsApp handshake...'}</strong>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

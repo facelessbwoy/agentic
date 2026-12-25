@@ -165,3 +165,81 @@ export interface Checkpoint {
   turnCount: number;
   messageCount: number;
 }
+
+export type ChannelId = 'whatsapp' | 'telegram' | 'discord' | 'webhook' | (string & {});
+export type ChannelConnectionState = 'disconnected' | 'pairing' | 'connecting' | 'connected' | 'error';
+export type DmPolicy = 'pairing' | 'allowlist' | 'open';
+
+export interface ChannelStatusSnapshot {
+  channelId: ChannelId;
+  name: string;
+  status: ChannelConnectionState;
+  detail?: string;
+  pairingCode?: string;
+  qrDataUrl?: string;
+  phoneNumber?: string;
+  botUsername?: string;
+  webhookPath?: string;
+  connectedAt?: number;
+  lastError?: string;
+  dmPolicy: DmPolicy;
+  configured: boolean;
+  maskedConfig?: Record<string, string>;
+}
+
+export interface PairingRequest {
+  id: string;
+  channelId: ChannelId;
+  senderId: string;
+  chatId: string;
+  senderName?: string;
+  code: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export interface ChannelPairingSummary {
+  channelId: ChannelId;
+  dmPolicy: DmPolicy;
+  allowFrom: string[];
+  pendingCount: number;
+}
+
+export interface GatewayStatusResponse {
+  object: 'gateway.status';
+  channels: ChannelStatusSnapshot[];
+  activeQueues: number;
+  pendingPairingCount: number;
+  connectedConnectorsCount: number;
+}
+
+export interface GatewayPairingSnapshot {
+  object: 'gateway.pairing';
+  policies: ChannelPairingSummary[];
+  pending: PairingRequest[];
+}
+
+export type AppConnectorType = 'openapi' | 'github' | 'notion' | 'mcp';
+
+export interface AppConnectorSummary {
+  id: string;
+  type: AppConnectorType;
+  name: string;
+  description: string;
+  connected: boolean;
+  tools: string[];
+  maskedConfig?: Record<string, string>;
+  connectedAt?: number;
+  lastError?: string;
+}
+
+export interface ConnectConnectorInput {
+  id?: string;
+  type: AppConnectorType;
+  name?: string;
+  token?: string;
+  url?: string;
+  headerName?: string;
+  headerPrefix?: string;
+}
+

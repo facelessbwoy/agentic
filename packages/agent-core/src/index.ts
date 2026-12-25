@@ -8,6 +8,7 @@ export * from './types/tools.js';
 export * from './types/providers.js';
 export * from './types/skills.js';
 export * from './types/state.js';
+export * from './utils/generators.js';
 
 // Phase 5A modular multi-provider layer, registry, SSE parser & live ModelCatalog
 export * from './providers/index.js';
@@ -31,3 +32,5 @@ export * from './coordinator/index.js';
 // Phase 6C OpenAI-compatible HTTP/SSE API service & docs routes
 export * from './api/service/index.js';
 
+// Phase 9B OpenClaw-inspired Agent Gateway, multi-channel adapters & connectors
+export * from './gateway/index.js';

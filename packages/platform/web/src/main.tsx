@@ -5,7 +5,9 @@ import { createRoot } from 'react-dom/client';
 // navigation between them is a full page load.
 const Route = window.location.pathname.startsWith('/docs')
   ? lazy(() => import('./docs/DocsRoute.tsx'))
-  : lazy(() => import('./App.tsx'));
+  : window.location.pathname.startsWith('/apps')
+    ? lazy(() => import('./pages/AppsPage.tsx'))
+    : lazy(() => import('./App.tsx'));
 
 const rootEl = document.getElementById('root');
 if (rootEl) {

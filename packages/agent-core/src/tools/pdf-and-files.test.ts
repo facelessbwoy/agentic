@@ -22,6 +22,7 @@ import {
   readPdfFromBuffer,
   resolvePageSlice,
 } from './primitives/read/pdfReader.js';
+import { readTool } from './primitives/read/index.js';
 
 function makeSyntheticPdf(pages: readonly string[]): Buffer {
   const objects: string[] = [];
@@ -57,7 +58,7 @@ function makeSyntheticPdf(pages: readonly string[]): Buffer {
 }
 
 function makeZipBuffer(
-  entries: readonly { name: string; content: string; deflate?: boolean }[],
+  entries: readonly { name: string; content: string | Buffer; deflate?: boolean; flags?: number }[],
 ): Buffer {
   const localParts: Buffer[] = [];
   const cdParts: Buffer[] = [];
@@ -65,14 +66,15 @@ function makeZipBuffer(
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
-    const raw = Buffer.from(entry.content, 'utf8');
+    const raw = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, 'utf8');
     const method = entry.deflate ? 8 : 0;
+    const flags = entry.flags ?? 0;
     const payload = entry.deflate ? deflateRawSync(raw) : raw;
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt32LE(payload.byteLength, 18);
     local.writeUInt32LE(raw.byteLength, 22);
@@ -84,7 +86,7 @@ function makeZipBuffer(
     cd.writeUInt32LE(0x02014b50, 0);
     cd.writeUInt16LE(20, 4);
     cd.writeUInt16LE(20, 6);
-    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(flags, 8);
     cd.writeUInt16LE(method, 10);
     cd.writeUInt32LE(payload.byteLength, 20);
     cd.writeUInt32LE(raw.byteLength, 24);
@@ -442,5 +444,171 @@ describe('Phase 9A: Provider multimodal translation & token estimation', () => {
       pageCount: 2,
     });
     assert.ok(docTokens < 1_000);
+  });
+});
+
+describe('Phase 9A: Blueprint ZIP context builder & readTool ZIP inspection', () => {
+  it('builds live extracted directory context and falls back to central directory when extractedFiles omitted', async () => {
+    const env = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const stateEnv = new InMemoryExecutionEnvironment({ cwd: '/state' });
+    const zipBuf = makeZipBuffer([
+      { name: 'README.md', content: '# Project\n' },
+      { name: 'src/app.ts', content: 'export const x = 42;\n', deflate: true },
+    ]);
+
+    const ref = await processAndStageUpload({
+      filename: 'project.zip',
+      mimeType: 'application/zip',
+      data: zipBuf,
+      env,
+      stateEnv,
+    });
+
+    // Extracted directory present -> live listFiles + uncompressed total in <system-reminder>
+    const extractedBlocks = await buildAttachmentContext({
+      attachments: [ref],
+      env,
+      stateEnv,
+    });
+    assert.equal(extractedBlocks.length, 1);
+    const extractedText = (extractedBlocks[0] as { type: 'text'; text: string }).text;
+    assert.match(extractedText, /Archive extracted: project\.zip/);
+    assert.match(extractedText, /uncompressed/);
+    assert.match(extractedText, /src\/app\.ts/);
+
+    // Minimal ref without extractedFiles and without extractedDir on disk -> inspects central directory
+    const unextractedEnv = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const unextractedState = new InMemoryExecutionEnvironment({ cwd: '/state' });
+    await unextractedEnv.writeBinaryFile('uploads/standalone.zip', zipBuf);
+    const minimalBlocks = await buildAttachmentContext({
+      attachments: [
+        {
+          id: 'file_minzip',
+          filename: 'standalone.zip',
+          originalName: 'standalone.zip',
+          path: 'uploads/standalone.zip',
+          mimeType: 'application/zip',
+          category: 'zip',
+          formatLabel: 'ZIP',
+          sizeBytes: zipBuf.byteLength,
+          uploadedAt: Date.now(),
+        },
+      ],
+      env: unextractedEnv,
+      stateEnv: unextractedState,
+    });
+    assert.equal(minimalBlocks.length, 1);
+    const minimalText = (minimalBlocks[0] as { type: 'text'; text: string }).text;
+    assert.match(minimalText, /ZIP archive attached: standalone\.zip/);
+    assert.match(minimalText, /README\.md/);
+    assert.match(minimalText, /src\/app\.ts/);
+    assert.match(minimalText, /read\(\{ path: "uploads\/standalone\.zip", entry: "<entry>" \}\)/);
+  });
+
+  it('readTool lists ZIP manifest, reads text/notebook/image/PDF entries safely, and blocks unsafe entries', async () => {
+    const env = new InMemoryExecutionEnvironment({ cwd: '/ws' });
+    const stateEnv = new InMemoryExecutionEnvironment({ cwd: '/state' });
+
+    const pdfBuf = makeSyntheticPdf(['Embedded PDF inside ZIP archive with searchable text.']);
+    const nbJson = JSON.stringify({
+      cells: [{ id: 'c1', cell_type: 'code', execution_count: 1, source: ['print("zip-nb")'], outputs: [] }],
+    });
+    const zipBuf = makeZipBuffer([
+      { name: 'src/index.ts', content: 'line1\nline2\nline3', deflate: true },
+      { name: 'assets/logo.png', content: VALID_PNG },
+      { name: 'docs/manual.pdf', content: pdfBuf },
+      { name: 'analysis.ipynb', content: nbJson },
+    ]);
+
+    const uploaded = await processAndStageUpload({
+      filename: 'repo.zip',
+      mimeType: 'application/zip',
+      data: zipBuf,
+      env,
+      stateEnv,
+    });
+
+    const ctx = {
+      env,
+      stateEnv,
+      readFileState: new Map(),
+      sessionId: 'zip-read-sess',
+      activeModelTarget: 'gemini/gemini-2.5-flash',
+    } as any;
+
+    // 1. Archive manifest listing links extractedDir
+    const manifest = await readTool.execute({ path: uploaded.path }, ctx);
+    assert.equal(manifest.isError, undefined);
+    assert.match(manifest.content, /ZIP archive: uploads\/repo\.zip \(4 files/);
+    assert.ok(manifest.content.includes(`Extracted directory: ${uploaded.extractedDir}/`));
+    assert.match(manifest.content, /src\/index\.ts/);
+
+    // 2. Read text entry with offset/limit -> cat -n output
+    const textEntry = await readTool.execute(
+      { path: uploaded.path, entry: 'src/index.ts', offset: 2, limit: 1 },
+      ctx,
+    );
+    assert.equal(textEntry.isError, undefined);
+    assert.ok(textEntry.content.includes('2\tline2'));
+    assert.equal(textEntry.content.includes('1\tline1'), false);
+
+    // 3. Read image entry -> ImageContentBlock
+    const imgEntry = await readTool.execute(
+      { path: uploaded.path, entry: 'assets/logo.png' },
+      ctx,
+    );
+    assert.equal(imgEntry.isError, undefined);
+    assert.equal(imgEntry.images?.length, 1);
+    assert.equal(imgEntry.images![0]!.mimeType, 'image/png');
+
+    // 4. Read PDF entry -> native DocumentContentBlock on Gemini
+    const pdfEntry = await readTool.execute(
+      { path: uploaded.path, entry: 'docs/manual.pdf' },
+      ctx,
+    );
+    assert.equal(pdfEntry.isError, undefined);
+    assert.equal(pdfEntry.documents?.length, 1);
+    assert.equal(pdfEntry.documents![0]!.mimeType, 'application/pdf');
+
+    // 5. Read notebook entry -> formatted cell block
+    const nbEntry = await readTool.execute(
+      { path: uploaded.path, entry: 'analysis.ipynb' },
+      ctx,
+    );
+    assert.equal(nbEntry.isError, undefined);
+    assert.match(nbEntry.content, /<cell id="c1" type="code">/);
+
+    // 6. Security: block MZ disguised as .txt, Zip-Slip path traversal, encrypted entry, and fake .zip
+    const maliciousZip = makeZipBuffer([
+      { name: 'evil.txt', content: Buffer.from([0x4d, 0x5a, 0x90, 0x00]) },
+      { name: 'secret.txt', content: 'hidden', flags: 0x0001 },
+    ]);
+    await env.writeBinaryFile('archives/bad.zip', maliciousZip);
+    await env.writeBinaryFile('archives/fake.zip', Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+
+    const badTextEntry = await readTool.execute(
+      { path: 'archives/bad.zip', entry: 'evil.txt' },
+      ctx,
+    );
+    assert.equal(badTextEntry.isError, true);
+    assert.match(badTextEntry.content, /PE\/DOS executable/);
+
+    const encryptedEntry = await readTool.execute(
+      { path: 'archives/bad.zip', entry: 'secret.txt' },
+      ctx,
+    );
+    assert.equal(encryptedEntry.isError, true);
+    assert.match(encryptedEntry.content, /encrypted/i);
+
+    const slipEntry = await readTool.execute(
+      { path: 'archives/bad.zip', entry: '../../etc/passwd' },
+      ctx,
+    );
+    assert.equal(slipEntry.isError, true);
+    assert.match(slipEntry.content, /unsafe/i);
+
+    const fakeZip = await readTool.execute({ path: 'archives/fake.zip' }, ctx);
+    assert.equal(fakeZip.isError, true);
+    assert.match(fakeZip.content, /PE\/DOS executable/);
   });
 });

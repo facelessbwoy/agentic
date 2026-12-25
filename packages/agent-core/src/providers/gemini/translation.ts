@@ -457,6 +457,14 @@ export class GeminiStreamAccumulator {
           argumentsDelta: JSON.stringify(args),
           index: idx,
         });
+        emitted.push({
+          type: 'tool_call_end',
+          toolCallId: id,
+          toolName: name,
+          input: args,
+          index: idx,
+          ...(partSig ? { signature: partSig } : {}),
+        });
       }
     }
 

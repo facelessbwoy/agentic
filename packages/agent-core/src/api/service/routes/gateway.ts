@@ -1,0 +1,564 @@
+/**
+ * Agent Gateway & Apps/Connectors HTTP Routes:
+ * - `GET    /v1/gateway/status`
+ * - `POST   /v1/gateway/whatsapp/pair`
+ * - `POST   /v1/gateway/channels/:channelId/connect`
+ * - `POST   /v1/gateway/channels/:channelId/disconnect`
+ * - `GET    /v1/gateway/pairing`
+ * - `POST   /v1/gateway/pairing/approve`
+ * - `GET    /v1/gateway/connectors`
+ * - `POST   /v1/gateway/connectors/connect`
+ * - `DELETE /v1/gateway/connectors/:connectorId`
+ * - `POST   /v1/gateway/webhooks/:channelId`
+ */
+
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { TelegramUpdateLike } from '../../../gateway/channels/telegram/index.js';
+import type { GenericWebhookPayload } from '../../../gateway/channels/webhook/index.js';
+import { createDefaultGateway, type DefaultGatewayBundle } from '../../../gateway/index.js';
+import type {
+  AppConnectorType,
+  ConnectConnectorInput,
+  DmPolicy,
+} from '../../../gateway/types.js';
+import {
+  ApiHttpError,
+  DEFAULT_MAX_BODY_BYTES,
+  readJsonBody,
+  sendJson,
+} from '../middleware.js';
+import type { AgentApiServiceContext } from '../types.js';
+
+const VALID_DM_POLICIES: readonly DmPolicy[] = ['pairing', 'allowlist', 'open'];
+const VALID_CONNECTOR_TYPES: readonly AppConnectorType[] = ['openapi', 'github', 'notion', 'mcp'];
+
+function ensureGateway(ctx: AgentApiServiceContext): DefaultGatewayBundle {
+  if (!ctx.gateway) {
+    ctx.gateway = createDefaultGateway({
+      engine: ctx.engine,
+      allowPrivateExtensionUrls: ctx.allowPrivateExtensionUrls,
+    });
+  }
+  return ctx.gateway;
+}
+
+function parseDmPolicy(raw: unknown): DmPolicy | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !VALID_DM_POLICIES.includes(raw as DmPolicy)) {
+    throw new ApiHttpError(
+      400,
+      `Invalid dmPolicy "${String(raw)}". Expected one of: pairing, allowlist, open.`,
+      { param: 'dmPolicy', code: 'invalid_dm_policy' },
+    );
+  }
+  return raw as DmPolicy;
+}
+
+async function readRawBody(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        chunks.length = 0;
+        req.pause();
+        reject(
+          new ApiHttpError(413, `Webhook payload exceeded ${maxBytes} bytes.`, {
+            code: 'payload_too_large',
+          }),
+        );
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('error', (err) => {
+      reject(new ApiHttpError(400, `Failed reading request stream: ${err.message}`));
+    });
+    req.on('end', () => {
+      resolve(Buffer.concat(chunks));
+    });
+  });
+}
+
+export async function handleGatewayStatusRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const [channels, pending, connectors] = await Promise.all([
+    Promise.resolve(gw.gateway.listStatuses()),
+    gw.pairing.listPending(),
+    gw.connectors.listConnectors(),
+  ]);
+
+  sendJson(
+    res,
+    200,
+    {
+      object: 'gateway.status',
+      channels,
+      activeQueues: gw.gateway.getActiveQueueCount(),
+      pendingPairingCount: pending.length,
+      connectedConnectorsCount: connectors.filter((c) => c.connected).length,
+    },
+    corsHeaders,
+  );
+}
+
+export async function handleWhatsappPairRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<{
+    phoneNumber?: string;
+    mode?: 'code' | 'qr';
+    dmPolicy?: DmPolicy;
+  }>(req, ctx.maxBodyBytes);
+  const mode = body.mode === 'qr' ? 'qr' : 'code';
+  const phoneNumber = body.phoneNumber?.trim();
+  const policy = parseDmPolicy(body.dmPolicy);
+
+  if (mode === 'qr') {
+    try {
+      const qrResult = await gw.whatsapp.startQrLogin(policy);
+      sendJson(
+        res,
+        200,
+        {
+          channelId: 'whatsapp',
+          status: gw.whatsapp.getStatus(),
+          qrDataUrl: qrResult.qrDataUrl,
+          connected: qrResult.connected,
+        },
+        corsHeaders,
+      );
+      return;
+    } catch (err) {
+      throw new ApiHttpError(
+        400,
+        err instanceof Error ? err.message : String(err),
+        { code: 'whatsapp_qr_failed' },
+      );
+    }
+  }
+
+  if (!phoneNumber) {
+    throw new ApiHttpError(400, 'WhatsApp pairing requires a "phoneNumber" (or mode: "qr").', {
+      param: 'phoneNumber',
+      code: 'missing_phone_number',
+    });
+  }
+
+  try {
+    const result = await gw.whatsapp.startPairing(phoneNumber, policy);
+    sendJson(
+      res,
+      200,
+      {
+        channelId: 'whatsapp',
+        status: gw.whatsapp.getStatus(),
+        pairingCode: result.pairingCode,
+        qrDataUrl: result.qrDataUrl,
+        phoneNumber: result.phoneNumber,
+      },
+      corsHeaders,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const statusCode = /rate-limited|rate-overlimit|429/i.test(msg) ? 429 : 400;
+    throw new ApiHttpError(
+      statusCode,
+      msg,
+      {
+        code: statusCode === 429 ? 'whatsapp_rate_limited' : 'whatsapp_pairing_failed',
+        param: 'phoneNumber',
+      },
+    );
+  }
+}
+
+export async function handleChannelConnectRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  channelId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<Record<string, unknown>>(req, ctx.maxBodyBytes);
+  const policy = parseDmPolicy(body.dmPolicy);
+
+  try {
+    if (channelId === 'whatsapp') {
+      const phone = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
+      if (phone) {
+        const resPair = await gw.whatsapp.startPairing(phone, policy);
+        sendJson(
+          res,
+          200,
+          { channel: gw.whatsapp.getStatus(), pairingCode: resPair.pairingCode },
+          corsHeaders,
+        );
+        return;
+      }
+      if (policy) {
+        await gw.pairing.setDmPolicy('whatsapp', policy);
+      }
+      await gw.whatsapp.start();
+      sendJson(res, 200, { channel: gw.whatsapp.getStatus() }, corsHeaders);
+      return;
+    }
+
+    if (channelId === 'telegram') {
+      const botToken = typeof body.botToken === 'string' ? body.botToken : '';
+      const mode = body.mode === 'webhook' ? 'webhook' : 'polling';
+      const webhookSecret =
+        typeof body.webhookSecret === 'string' ? body.webhookSecret : undefined;
+      const status = await gw.telegram.configureAndStart({
+        botToken,
+        mode,
+        webhookSecret,
+        dmPolicy: policy,
+      });
+      sendJson(res, 200, { channel: status }, corsHeaders);
+      return;
+    }
+
+    if (channelId === 'discord') {
+      const botToken = typeof body.botToken === 'string' ? body.botToken : '';
+      const status = await gw.discord.configureAndStart({
+        botToken,
+        dmPolicy: policy,
+      });
+      sendJson(res, 200, { channel: status }, corsHeaders);
+      return;
+    }
+
+    if (channelId === 'webhook') {
+      const secret = typeof body.secret === 'string' ? body.secret : '';
+      const callbackUrl =
+        typeof body.callbackUrl === 'string' ? body.callbackUrl : undefined;
+      const status = await gw.webhook.configureAndStart({
+        secret,
+        callbackUrl,
+        dmPolicy: policy,
+        allowPrivateUrls: ctx.allowPrivateExtensionUrls,
+      });
+      sendJson(res, 200, { channel: status }, corsHeaders);
+      return;
+    }
+
+    throw new ApiHttpError(404, `Unknown channel "${channelId}".`, {
+      param: 'channelId',
+      code: 'channel_not_found',
+    });
+  } catch (err) {
+    if (err instanceof ApiHttpError) throw err;
+    throw new ApiHttpError(
+      400,
+      err instanceof Error ? err.message : String(err),
+      { code: 'channel_connect_failed' },
+    );
+  }
+}
+
+export async function handleChannelDisconnectRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  channelId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<{ clearCredentials?: boolean }>(req, ctx.maxBodyBytes).catch(
+    () => ({ clearCredentials: false }),
+  );
+  const clear = Boolean(body.clearCredentials);
+
+  if (channelId === 'whatsapp') {
+    if (clear) await gw.whatsapp.clearConfigAndStop();
+    else await gw.whatsapp.stop();
+    sendJson(res, 200, { channel: gw.whatsapp.getStatus() }, corsHeaders);
+    return;
+  }
+  if (channelId === 'telegram') {
+    if (clear) await gw.telegram.clearConfigAndStop();
+    else await gw.telegram.stop();
+    sendJson(res, 200, { channel: gw.telegram.getStatus() }, corsHeaders);
+    return;
+  }
+  if (channelId === 'discord') {
+    if (clear) await gw.discord.clearConfigAndStop();
+    else await gw.discord.stop();
+    sendJson(res, 200, { channel: gw.discord.getStatus() }, corsHeaders);
+    return;
+  }
+  if (channelId === 'webhook') {
+    if (clear) await gw.webhook.clearConfigAndStop();
+    else await gw.webhook.stop();
+    sendJson(res, 200, { channel: gw.webhook.getStatus() }, corsHeaders);
+    return;
+  }
+
+  throw new ApiHttpError(404, `Unknown channel "${channelId}".`, {
+    param: 'channelId',
+    code: 'channel_not_found',
+  });
+}
+
+export async function handleGatewayPairingListRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const channelIds = gw.gateway.listAdapters().map((a) => a.id);
+  const [policies, pending] = await Promise.all([
+    gw.pairing.getSummary(channelIds),
+    gw.pairing.listPending(),
+  ]);
+
+  sendJson(
+    res,
+    200,
+    {
+      object: 'gateway.pairing',
+      policies,
+      pending,
+    },
+    corsHeaders,
+  );
+}
+
+export async function handleGatewayPairingApproveRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<{
+    channelId?: string;
+    code?: string;
+    senderId?: string;
+    action?: 'approve' | 'reject' | 'policy' | 'allow' | 'remove_allow';
+    dmPolicy?: DmPolicy;
+  }>(req, ctx.maxBodyBytes);
+
+  const channelId = body.channelId?.trim();
+  if (!channelId) {
+    throw new ApiHttpError(400, 'Pairing action requires "channelId".', {
+      param: 'channelId',
+    });
+  }
+
+  const action = body.action ?? 'approve';
+
+  if (action === 'policy') {
+    const policy = parseDmPolicy(body.dmPolicy);
+    if (!policy) {
+      throw new ApiHttpError(400, 'Policy update requires "dmPolicy".', { param: 'dmPolicy' });
+    }
+    await gw.pairing.setDmPolicy(channelId, policy);
+    sendJson(res, 200, { updated: true, channelId, dmPolicy: policy }, corsHeaders);
+    return;
+  }
+
+  if (action === 'allow') {
+    const senderId = body.senderId?.trim();
+    if (!senderId) {
+      throw new ApiHttpError(400, 'Allowlist add requires "senderId".', { param: 'senderId' });
+    }
+    const added = await gw.pairing.addToAllowlist(channelId, senderId);
+    sendJson(res, 200, { added, channelId, senderId }, corsHeaders);
+    return;
+  }
+
+  if (action === 'remove_allow') {
+    const senderId = body.senderId?.trim();
+    if (!senderId) {
+      throw new ApiHttpError(400, 'Allowlist remove requires "senderId".', { param: 'senderId' });
+    }
+    const removed = await gw.pairing.removeFromAllowlist(channelId, senderId);
+    sendJson(res, 200, { removed, channelId, senderId }, corsHeaders);
+    return;
+  }
+
+  const codeOrSender = body.code?.trim() || body.senderId?.trim();
+  if (!codeOrSender) {
+    throw new ApiHttpError(400, 'Pairing request action requires "code" or "senderId".', {
+      param: 'code',
+    });
+  }
+
+  if (action === 'reject') {
+    const rejected = await gw.pairing.rejectPairing(channelId, codeOrSender);
+    if (!rejected) {
+      throw new ApiHttpError(404, `No pending pairing request matching "${codeOrSender}".`, {
+        code: 'pairing_request_not_found',
+      });
+    }
+    sendJson(res, 200, { rejected: true, channelId, code: codeOrSender }, corsHeaders);
+    return;
+  }
+
+  const result = await gw.pairing.approvePairing(channelId, codeOrSender);
+  if (!result.approved) {
+    throw new ApiHttpError(404, `No pending pairing request matching "${codeOrSender}".`, {
+      code: 'pairing_request_not_found',
+    });
+  }
+
+  sendJson(
+    res,
+    200,
+    {
+      approved: true,
+      channelId,
+      request: result.request,
+    },
+    corsHeaders,
+  );
+}
+
+export async function handleListConnectorsRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const connectors = await gw.connectors.listConnectors();
+  sendJson(res, 200, { object: 'list', data: connectors }, corsHeaders);
+}
+
+export async function handleConnectConnectorRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<ConnectConnectorInput>(req, ctx.maxBodyBytes);
+  if (!body.type || !VALID_CONNECTOR_TYPES.includes(body.type)) {
+    throw new ApiHttpError(
+      400,
+      `Invalid connector type "${String(body.type ?? '')}". Expected openapi, github, notion, or mcp.`,
+      { param: 'type', code: 'invalid_connector_type' },
+    );
+  }
+
+  try {
+    const connector = await gw.connectors.connect({
+      ...body,
+      allowPrivateUrls: body.allowPrivateUrls ?? ctx.allowPrivateExtensionUrls,
+    });
+    sendJson(res, 201, { connector }, corsHeaders);
+  } catch (err) {
+    if (err instanceof ApiHttpError) throw err;
+    throw new ApiHttpError(
+      400,
+      err instanceof Error ? err.message : String(err),
+      { code: 'connector_connect_failed' },
+    );
+  }
+}
+
+export async function handleDeleteConnectorRoute(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  connectorId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const deleted = await gw.connectors.disconnect(connectorId);
+  if (!deleted) {
+    throw new ApiHttpError(404, `Connector "${connectorId}" not found.`, {
+      param: 'connectorId',
+      code: 'connector_not_found',
+    });
+  }
+  sendJson(res, 200, { deleted: true, id: connectorId }, corsHeaders);
+}
+
+export async function handleGatewayWebhookRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  channelId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const rawBuf = await readRawBody(req, ctx.maxBodyBytes);
+
+  let parsed: unknown;
+  try {
+    parsed = rawBuf.byteLength > 0 ? JSON.parse(rawBuf.toString('utf8')) : {};
+  } catch {
+    throw new ApiHttpError(400, 'Malformed JSON webhook payload.', { code: 'invalid_json' });
+  }
+
+  if (channelId === 'telegram') {
+    const secretHeader =
+      typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
+        ? req.headers['x-telegram-bot-api-secret-token']
+        : undefined;
+    try {
+      await gw.telegram.handleWebhookUpdate(parsed as TelegramUpdateLike, secretHeader);
+      sendJson(res, 200, { ok: true }, corsHeaders);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /secret/i.test(msg) ? 401 : 400;
+      throw new ApiHttpError(status, msg, { code: 'webhook_rejected' });
+    }
+    return;
+  }
+
+  if (channelId === 'webhook') {
+    const sigHeader =
+      typeof req.headers['x-webhook-signature'] === 'string'
+        ? req.headers['x-webhook-signature']
+        : undefined;
+    try {
+      const reply = await gw.webhook.handleInboundWebhook({
+        rawBody: rawBuf,
+        signatureHeader: sigHeader,
+        payload: parsed as GenericWebhookPayload,
+      });
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          reply: reply
+            ? {
+                chatId: reply.chatId,
+                text: reply.text,
+                attachmentsCount: reply.attachments?.length ?? 0,
+              }
+            : null,
+        },
+        corsHeaders,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /signature/i.test(msg) ? 401 : 400;
+      throw new ApiHttpError(status, msg, { code: 'webhook_rejected' });
+    }
+    return;
+  }
+
+  throw new ApiHttpError(404, `Webhook receiver is not supported for channel "${channelId}".`, {
+    param: 'channelId',
+    code: 'webhook_not_supported',
+  });
+}
