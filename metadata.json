@@ -1,0 +1,6 @@
+{
+  "name": "Agent Harness Core",
+  "description": "Clean-room, multi-provider TypeScript agent harness foundation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

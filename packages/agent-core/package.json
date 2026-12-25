@@ -1,0 +1,24 @@
+{
+  "name": "@harness/agent-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clean-room, provider-agnostic TypeScript agent harness core contracts and adapters.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/**/*.test.ts",
+    "clean": "rm -rf dist"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

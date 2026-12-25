@@ -1,0 +1,136 @@
+:root {
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Surfaces (Strictly flat - ZERO gradients) */
+  --bg-page: #ffffff;
+  --bg-surface: #f8f9fa;
+  --bg-elevated: #ffffff;
+  --bg-card: #ffffff;
+  --bg-hover: #f1f3f4;
+  --bg-active: #e8eaed;
+  --bg-code: #f1f3f4;
+  --bg-code-header: #e8eaed;
+
+  /* Hairline Borders */
+  --border-subtle: #dadce0;
+  --border-strong: #bdc1c6;
+  --border-card: #dadce0;
+
+  /* Typography Colors */
+  --text-primary: #202124;
+  --text-secondary: #5f6368;
+  --text-muted: #70757a;
+  --text-inverse: #ffffff;
+
+  /* Google Blue Accents */
+  --accent: #1a73e8;
+  --accent-hover: #1557b0;
+  --accent-soft: #e8f0fe;
+  --accent-on-soft: #174ea6;
+
+  /* Semantic Status Colors */
+  --status-running-bg: #e8f0fe;
+  --status-running-fg: #1a73e8;
+  --status-running-border: #d2e3fc;
+
+  --status-done-bg: #e6f4ea;
+  --status-done-fg: #137333;
+  --status-done-border: #ceead6;
+
+  --status-error-bg: #fce8e6;
+  --status-error-fg: #c5221f;
+  --status-error-border: #fad2cf;
+
+  --status-spill-bg: #fef7e0;
+  --status-spill-fg: #b06000;
+  --status-spill-border: #feefc3;
+
+  /* Syntax Highlighting */
+  --tok-kw: #1967d2;
+  --tok-str: #137333;
+  --tok-num: #b06000;
+  --tok-com: #70757a;
+  --tok-fn: #7627bb;
+  --tok-op: #5f6368;
+  --tok-plain: #202124;
+
+  /* Diff colors */
+  --diff-del-bg: #fce8e6;
+  --diff-del-fg: #c5221f;
+  --diff-add-bg: #e6f4ea;
+  --diff-add-fg: #137333;
+
+  /* Sizing tokens */
+  --header-height: 56px;
+  --sidebar-desktop-width: 260px;
+  --inspector-desktop-width: 320px;
+  --timeline-max-width: 860px;
+
+  /* Flat Modal and Drawer shadow */
+  --shadow-overlay: 0 8px 24px rgba(32, 33, 36, 0.16);
+}
+
+:root[data-theme='dark'] {
+  /* Surfaces */
+  --bg-page: #131314;
+  --bg-surface: #1e1f20;
+  --bg-elevated: #282a2c;
+  --bg-card: #1e1f20;
+  --bg-hover: #2d2f31;
+  --bg-active: #37393b;
+  --bg-code: #18191a;
+  --bg-code-header: #242628;
+
+  /* Hairline Borders */
+  --border-subtle: #3c4043;
+  --border-strong: #5f6368;
+  --border-card: #3c4043;
+
+  /* Typography Colors */
+  --text-primary: #e8eaed;
+  --text-secondary: #9aa0a6;
+  --text-muted: #80868b;
+  --text-inverse: #131314;
+
+  /* Google Blue Accents */
+  --accent: #8ab4f8;
+  --accent-hover: #aecbfa;
+  --accent-soft: rgba(138, 180, 248, 0.15);
+  --accent-on-soft: #8ab4f8;
+
+  /* Semantic Status Colors */
+  --status-running-bg: rgba(138, 180, 248, 0.12);
+  --status-running-fg: #8ab4f8;
+  --status-running-border: rgba(138, 180, 248, 0.28);
+
+  --status-done-bg: rgba(129, 201, 149, 0.12);
+  --status-done-fg: #81c995;
+  --status-done-border: rgba(129, 201, 149, 0.28);
+
+  --status-error-bg: rgba(242, 139, 130, 0.12);
+  --status-error-fg: #f28b82;
+  --status-error-border: rgba(242, 139, 130, 0.28);
+
+  --status-spill-bg: rgba(253, 214, 99, 0.12);
+  --status-spill-fg: #fdd663;
+  --status-spill-border: rgba(253, 214, 99, 0.28);
+
+  /* Syntax Highlighting */
+  --tok-kw: #8ab4f8;
+  --tok-str: #81c995;
+  --tok-num: #fdd663;
+  --tok-com: #9aa0a6;
+  --tok-fn: #c58af9;
+  --tok-op: #9aa0a6;
+  --tok-plain: #e8eaed;
+
+  /* Diff colors */
+  --diff-del-bg: rgba(242, 139, 130, 0.16);
+  --diff-del-fg: #f28b82;
+  --diff-add-bg: rgba(129, 201, 149, 0.16);
+  --diff-add-fg: #81c995;
+
+  /* Flat Modal and Drawer shadow */
+  --shadow-overlay: 0 10px 30px rgba(0, 0, 0, 0.55);
+}

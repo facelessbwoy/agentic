@@ -1,0 +1,679 @@
+/**
+ * Core async-generator TAOR (Think, Act, Observe, Repeat) execution loop.
+ *
+ * Completely provider-blind: routes every call through `ProviderRegistry` /
+ * `LoopDeps.providerCall`, reads context limits from `ModelCatalog`, enforces
+ * canonical three-role history (`user`, `assistant`, `tool`), and implements
+ * bounded recovery for `max_tokens`, `context_length_exceeded`, transient
+ * retryable errors, and fallback model switching.
+ */
+
+import type { HookRunner } from '../extensions/hooks/runner.js';
+import type { AutoCompactResult } from '../memory/compaction/autoCompact.js';
+import type { MicroCompactOptions } from '../memory/compaction/microCompact.js';
+import type { MemoryManager } from '../memory/index.js';
+import {
+  DEFAULT_MAX_RETRIES,
+  accumulateUsage,
+  normalizeProviderError,
+  type ModelCatalog,
+  type ProviderRegistry,
+} from '../providers/index.js';
+import {
+  createTextMessage,
+  extractToolCalls,
+  type ContentBlock,
+  type Message,
+  type ToolCall,
+} from '../types/messages.js';
+import type {
+  NormalizedProviderError,
+  ReasoningEffort,
+  StreamChunk,
+  UsageMetrics,
+} from '../types/providers.js';
+import type { CheckpointStore, LoopState } from '../types/state.js';
+import type { ExecutionEnvironment, ReadFileStateMap } from '../types/tools.js';
+import { dispatchToolCalls, partitionToolCalls } from '../tools/orchestrator.js';
+import type { OutputSpillOptions } from '../tools/outputSpill.js';
+import type { ToolRegistry } from '../tools/registry.js';
+import { createProductionLoopDeps, type LoopDeps } from './deps.js';
+
+export const DEFAULT_MAX_TURNS = 25;
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
+export const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3;
+export const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+export const MAX_TOKENS_CONTINUATION_NUDGE =
+  'Your previous response was cut off at the maximum output length. Continue directly from where you stopped without repeating prior text.';
+
+export type LoopTerminalReason =
+  | 'completed'
+  | 'max_turns'
+  | 'budget_exceeded'
+  | 'aborted'
+  | 'error';
+
+export type LoopEvent =
+  | {
+      readonly type: 'turn_start';
+      readonly turnCount: number;
+      readonly modelTarget: string;
+    }
+  | {
+      readonly type: 'model_chunk';
+      readonly turnCount: number;
+      readonly chunk: StreamChunk;
+    }
+  | {
+      readonly type: 'compaction';
+      readonly tier: 'micro' | 'auto';
+      readonly tokensSaved: number;
+      readonly status: string;
+      readonly summaryText?: string;
+      readonly error?: string;
+    }
+  | {
+      readonly type: 'tool_batch_start';
+      readonly turnCount: number;
+      readonly callCount: number;
+      readonly batchCount: number;
+    }
+  | {
+      readonly type: 'tool_result';
+      readonly turnCount: number;
+      readonly call: ToolCall;
+      readonly message: Message;
+      readonly durationMs: number;
+      readonly spilled: boolean;
+      readonly spilledPath?: string;
+    }
+  | {
+      readonly type: 'recovery';
+      readonly kind: 'max_tokens' | 'reactive_compact' | 'model_fallback';
+      readonly attempt: number;
+      readonly detail?: string;
+    }
+  | {
+      readonly type: 'checkpoint_saved';
+      readonly sessionId: string;
+      readonly turnCount: number;
+    }
+  | {
+      readonly type: 'subagent_start';
+      readonly subagentId: string;
+      readonly parentToolCallId: string;
+      readonly agentType: string;
+      readonly description: string;
+      readonly modelTarget: string;
+    }
+  | {
+      readonly type: 'subagent_event';
+      readonly subagentId: string;
+      readonly parentToolCallId: string;
+      readonly event: LoopEvent;
+    }
+  | {
+      readonly type: 'subagent_complete';
+      readonly subagentId: string;
+      readonly parentToolCallId: string;
+      readonly agentType: string;
+      readonly status: LoopTerminalReason;
+      readonly turnsUsed: number;
+      readonly usage: UsageMetrics;
+      readonly outputPreview: string;
+    }
+  | {
+      readonly type: 'loop_complete';
+      readonly reason: LoopTerminalReason;
+      readonly state: LoopState;
+      readonly error?: string;
+    };
+
+export interface LoopTerminalResult {
+  readonly reason: LoopTerminalReason;
+  readonly state: LoopState;
+  readonly finalText: string;
+  readonly error?: string;
+}
+
+export interface QueryLoopParams {
+  readonly initialState: LoopState;
+  readonly modelTarget: string;
+  readonly fallbackModelTarget?: string;
+  readonly systemPrompt?: string;
+  readonly cacheableSystemPrompt?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly temperature?: number;
+  readonly maxOutputTokens?: number;
+  readonly maxTurns?: number;
+  readonly maxTotalTokens?: number;
+  readonly maxOutputTokensRecoveries?: number;
+  readonly maxTransientRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly keepRecentMessages?: number;
+  readonly microCompact?: MicroCompactOptions;
+  readonly spill?: OutputSpillOptions;
+  readonly defaultContextWindowTokens?: number;
+  /** Explicit context window override taking precedence over ModelCatalog metadata. */
+  readonly contextWindowOverride?: number;
+  readonly providerRegistry: ProviderRegistry;
+  readonly catalog?: ModelCatalog;
+  readonly toolRegistry: ToolRegistry;
+  readonly env: ExecutionEnvironment;
+  /** Optional separate execution environment for runtime state and spilled tool outputs. */
+  readonly stateEnv?: ExecutionEnvironment;
+  readonly hookRunner?: HookRunner;
+  readonly memoryManager?: MemoryManager;
+  readonly checkpointStore?: CheckpointStore;
+  readonly now?: () => number;
+  readonly signal?: AbortSignal;
+  readonly deps?: Partial<LoopDeps>;
+}
+
+function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
+  return blocks
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+}
+
+function getLastAssistantText(messages: readonly Message[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg && msg.role === 'assistant') {
+      return extractTextFromBlocks(msg.content);
+    }
+  }
+  return '';
+}
+
+function totalTokensFromUsage(usage: UsageMetrics): number {
+  return usage.totalTokens ?? usage.inputTokens + usage.outputTokens;
+}
+
+export async function* queryLoop(
+  params: QueryLoopParams,
+): AsyncGenerator<LoopEvent, LoopTerminalResult> {
+  const deps = createProductionLoopDeps(params.providerRegistry, params.deps);
+  const catalog = params.catalog ?? params.providerRegistry.catalog;
+  const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
+  const maxOutputRecoveries = params.maxOutputTokensRecoveries ?? MAX_OUTPUT_TOKENS_RECOVERY_LIMIT;
+  const maxTransientRetries = Math.max(0, params.maxTransientRetries ?? DEFAULT_MAX_RETRIES);
+  const retryBaseDelayMs = params.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const defaultContextWindow = params.defaultContextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+
+  let activeTarget = params.modelTarget;
+  let hasSwitchedToFallback = false;
+  let maxOutputTokensRecoveryCount = 0;
+  let hasAttemptedReactiveCompact = false;
+  let transientRetryCount = 0;
+  // Isolated per loop / sub-agent run so concurrent sessions never share read/mtime state.
+  const readFileState: ReadFileStateMap = new Map();
+
+  let state: LoopState = {
+    ...params.initialState,
+    messages: [...params.initialState.messages],
+    metadata: {
+      ...params.initialState.metadata,
+      modelTarget: activeTarget,
+    },
+  };
+
+  const saveCheckpoint = async (): Promise<LoopEvent | null> => {
+    if (!params.checkpointStore) return null;
+    await params.checkpointStore.save(state.sessionId, state);
+    return {
+      type: 'checkpoint_saved',
+      sessionId: state.sessionId,
+      turnCount: state.turnCount,
+    };
+  };
+
+  const finish = async (
+    reason: LoopTerminalReason,
+    error?: string,
+  ): Promise<LoopTerminalResult> => {
+    state = {
+      ...state,
+      metadata: {
+        ...state.metadata,
+        modelTarget: activeTarget,
+        lastTerminalReason: reason,
+      },
+    };
+    await saveCheckpoint();
+    return {
+      reason,
+      state,
+      finalText: getLastAssistantText(state.messages),
+      error,
+    };
+  };
+
+  const resolveModelLimits = (target: string): {
+    readonly providerId: string;
+    readonly modelId: string;
+    readonly contextWindowTokens: number;
+    readonly maxOutputTokens: number;
+  } => {
+    const resolved = params.providerRegistry.resolveTarget(target);
+    const info = resolved.modelInfo ?? catalog.getModel(resolved.providerId, resolved.modelId);
+    return {
+      providerId: resolved.providerId,
+      modelId: resolved.modelId,
+      contextWindowTokens:
+        params.contextWindowOverride ?? info?.contextWindow ?? defaultContextWindow,
+      maxOutputTokens:
+        params.maxOutputTokens ?? info?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    };
+  };
+
+  const combinedSystemPrompt = [params.cacheableSystemPrompt, params.systemPrompt]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .join('\n\n');
+
+  const toolSchemas = params.toolRegistry.listSchemas();
+
+  while (true) {
+    if (params.signal?.aborted) {
+      const done = await finish('aborted', 'Execution aborted.');
+      yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+      return done;
+    }
+
+    if (state.turnCount >= maxTurns) {
+      const done = await finish('max_turns', `Reached maximum turns (${maxTurns}).`);
+      yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+      return done;
+    }
+
+    if (
+      params.maxTotalTokens !== undefined &&
+      totalTokensFromUsage(state.tokenUsage) >= params.maxTotalTokens
+    ) {
+      const done = await finish(
+        'budget_exceeded',
+        `Token budget exceeded (${totalTokensFromUsage(state.tokenUsage)} >= ${params.maxTotalTokens}).`,
+      );
+      yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+      return done;
+    }
+
+    let limits;
+    try {
+      limits = resolveModelLimits(activeTarget);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const done = await finish('error', message);
+      yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+      return done;
+    }
+
+    // Pre-flight compaction: single-pass Tier 1 microCompact -> Tier 2 autoCompact.
+    if (params.memoryManager) {
+      const resolvedProvider = params.providerRegistry.resolveTarget(activeTarget).provider;
+      const pipeline = await params.memoryManager.compactIfNeeded({
+        sessionId: state.sessionId,
+        messages: state.messages,
+        compactionState: state.compaction,
+        contextWindowTokens: limits.contextWindowTokens,
+        maxOutputTokens: limits.maxOutputTokens,
+        provider: resolvedProvider,
+        modelConfig: {
+          provider: limits.providerId,
+          model: limits.modelId,
+          maxOutputTokens: limits.maxOutputTokens,
+        },
+        systemPrompt: combinedSystemPrompt || undefined,
+        tools: toolSchemas,
+        microCompact: params.microCompact,
+        keepRecentMessages: params.keepRecentMessages,
+        lastReportedInputTokens: state.lastReportedInputTokens,
+        hookRunner: params.hookRunner,
+        turnCount: state.turnCount,
+        now: deps.now(),
+        signal: params.signal,
+      });
+
+      if (pipeline.micro.clearedCount > 0) {
+        state = { ...state, messages: pipeline.micro.messages };
+        yield {
+          type: 'compaction',
+          tier: 'micro',
+          tokensSaved: pipeline.micro.tokensSaved,
+          status: 'cleared',
+        };
+      }
+
+      const autoResult: AutoCompactResult = pipeline.auto;
+      if (
+        autoResult.status === 'compacted' ||
+        autoResult.status === 'circuit_open' ||
+        autoResult.status === 'failed'
+      ) {
+        state = {
+          ...state,
+          messages: autoResult.messages,
+          lastReportedInputTokens:
+            autoResult.status === 'compacted' ? undefined : state.lastReportedInputTokens,
+          compaction: autoResult.compactionState,
+          compactionFailures: autoResult.compactionState.consecutiveFailures,
+        };
+        yield {
+          type: 'compaction',
+          tier: 'auto',
+          tokensSaved: Math.max(0, autoResult.estimatedTokensBefore - autoResult.estimatedTokensAfter),
+          status: autoResult.status,
+          summaryText: autoResult.summaryText,
+          error: autoResult.error,
+        };
+      }
+    }
+
+    const currentTurn = state.turnCount + 1;
+    yield {
+      type: 'turn_start',
+      turnCount: currentTurn,
+      modelTarget: activeTarget,
+    };
+
+    // Call provider via injectable LoopDeps seam.
+    let assistantBlocks: ContentBlock[] = [];
+    let stopReason: StreamChunk extends never ? never : string = 'end_turn';
+    let turnUsage: UsageMetrics = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    let providerError: NormalizedProviderError | undefined;
+    let streamedText = '';
+
+    try {
+      const stream = deps.providerCall(activeTarget, {
+        messages: state.messages,
+        systemPrompt: params.systemPrompt,
+        cacheableSystemPrompt: params.cacheableSystemPrompt,
+        tools: toolSchemas,
+        signal: params.signal,
+        config: {
+          maxOutputTokens: limits.maxOutputTokens,
+          temperature: params.temperature,
+          reasoningEffort: params.reasoningEffort,
+        },
+      });
+
+      for await (const chunk of stream) {
+        yield { type: 'model_chunk', turnCount: currentTurn, chunk };
+
+        if (chunk.type === 'text_delta') {
+          streamedText += chunk.delta;
+        } else if (chunk.type === 'message_complete') {
+          assistantBlocks = [...chunk.content];
+          stopReason = chunk.stopReason;
+          turnUsage = chunk.usage;
+        } else if (chunk.type === 'error') {
+          providerError = chunk.error;
+        }
+      }
+    } catch (err) {
+      providerError = normalizeProviderError(limits.providerId, err);
+    }
+
+    // Handle provider errors (abort, reactive compaction, transient retry, fallback).
+    if (providerError) {
+      if (providerError.code === 'aborted' || params.signal?.aborted) {
+        const done = await finish('aborted', providerError.message);
+        yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+        return done;
+      }
+
+      if (providerError.code === 'context_length_exceeded') {
+        if (!hasAttemptedReactiveCompact && params.memoryManager) {
+          hasAttemptedReactiveCompact = true;
+          yield {
+            type: 'recovery',
+            kind: 'reactive_compact',
+            attempt: state.compactionFailures + 1,
+            detail: providerError.message,
+          };
+
+          const resolvedProvider = params.providerRegistry.resolveTarget(activeTarget).provider;
+          const reactiveRes = await params.memoryManager.compactIfNeeded({
+            sessionId: state.sessionId,
+            messages: state.messages,
+            compactionState: state.compaction,
+            contextWindowTokens: limits.contextWindowTokens,
+            maxOutputTokens: limits.maxOutputTokens,
+            provider: resolvedProvider,
+            modelConfig: {
+              provider: limits.providerId,
+              model: limits.modelId,
+              maxOutputTokens: limits.maxOutputTokens,
+            },
+            systemPrompt: combinedSystemPrompt || undefined,
+            tools: toolSchemas,
+            keepRecentMessages: params.keepRecentMessages,
+            hookRunner: params.hookRunner,
+            turnCount: state.turnCount,
+            now: deps.now(),
+            force: true,
+            signal: params.signal,
+          });
+
+          state = {
+            ...state,
+            messages: reactiveRes.messages,
+            lastReportedInputTokens:
+              reactiveRes.auto.status === 'compacted' ? undefined : state.lastReportedInputTokens,
+            compaction: reactiveRes.compactionState,
+            compactionFailures: reactiveRes.compactionState.consecutiveFailures,
+          };
+
+          yield {
+            type: 'compaction',
+            tier: 'auto',
+            tokensSaved: Math.max(
+              0,
+              reactiveRes.auto.estimatedTokensBefore - reactiveRes.auto.estimatedTokensAfter,
+            ),
+            status: reactiveRes.auto.status,
+            summaryText: reactiveRes.auto.summaryText,
+            error: reactiveRes.auto.error,
+          };
+
+          if (reactiveRes.auto.status === 'compacted') {
+            continue;
+          }
+
+          const done = await finish(
+            'error',
+            reactiveRes.auto.error ?? providerError.message,
+          );
+          yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+          return done;
+        }
+
+        const done = await finish('error', providerError.message);
+        yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+        return done;
+      }
+
+      if (providerError.retryable && transientRetryCount < maxTransientRetries) {
+        const delayMs = Math.min(30_000, retryBaseDelayMs * 2 ** transientRetryCount);
+        transientRetryCount++;
+        deps.logger.warn?.('Retrying transient provider error', {
+          provider: providerError.provider,
+          code: providerError.code,
+          attempt: transientRetryCount,
+          delayMs,
+        });
+        await deps.sleep(delayMs, params.signal);
+        continue;
+      }
+
+      if (params.fallbackModelTarget && !hasSwitchedToFallback) {
+        hasSwitchedToFallback = true;
+        transientRetryCount = 0;
+        const previousTarget = activeTarget;
+        activeTarget = params.fallbackModelTarget;
+        yield {
+          type: 'recovery',
+          kind: 'model_fallback',
+          attempt: 1,
+          detail: `${previousTarget} -> ${activeTarget}: ${providerError.message}`,
+        };
+        continue;
+      }
+
+      const done = await finish('error', providerError.message);
+      yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
+      return done;
+    }
+
+    // Successful model call resets transient retry counter.
+    transientRetryCount = 0;
+
+    if (assistantBlocks.length === 0 && streamedText.length > 0) {
+      assistantBlocks = [{ type: 'text', text: streamedText }];
+    }
+
+    const assistantMessage: Message = {
+      id: deps.uuid(),
+      role: 'assistant',
+      content: assistantBlocks,
+      timestamp: deps.now(),
+    };
+
+    state = {
+      ...state,
+      turnCount: currentTurn,
+      messages: [...state.messages, assistantMessage],
+      tokenUsage: accumulateUsage(state.tokenUsage, turnUsage),
+      lastReportedInputTokens:
+        turnUsage.inputTokens > 0 ? turnUsage.inputTokens : state.lastReportedInputTokens,
+    };
+
+    // Inspect actual tool_use blocks (do not trust provider stop_reason alone).
+    const toolCalls = extractToolCalls(assistantMessage);
+    if (toolCalls.length > 0) {
+      maxOutputTokensRecoveryCount = 0;
+      hasAttemptedReactiveCompact = false;
+
+      const batches = partitionToolCalls(toolCalls, params.toolRegistry);
+      yield {
+        type: 'tool_batch_start',
+        turnCount: currentTurn,
+        callCount: toolCalls.length,
+        batchCount: batches.length,
+      };
+
+      // Merge live nested subagent events with parallel Promise.all tool execution.
+      const queuedSubagentEvents: LoopEvent[] = [];
+      let notifyQueue: (() => void) | null = null;
+      let dispatchFinished = false;
+
+      const pushNestedEvent = (rawEvent: unknown): void => {
+        if (rawEvent && typeof rawEvent === 'object' && 'type' in rawEvent) {
+          queuedSubagentEvents.push(rawEvent as LoopEvent);
+          const wakeup = notifyQueue;
+          notifyQueue = null;
+          wakeup?.();
+        }
+      };
+
+      const dispatchPromise = dispatchToolCalls(
+        toolCalls,
+        params.toolRegistry,
+        {
+          sessionId: state.sessionId,
+          env: params.env,
+          stateEnv: params.stateEnv,
+          readFileState,
+          activeModelTarget: activeTarget,
+          providerRegistry: params.providerRegistry,
+          now: params.now,
+          signal: params.signal,
+          metadata: {
+            modelTarget: activeTarget,
+            subagentDepth:
+              typeof state.metadata.subagentDepth === 'number'
+                ? state.metadata.subagentDepth
+                : 0,
+          },
+          emitEvent: pushNestedEvent,
+        },
+        {
+          hookRunner: params.hookRunner,
+          spill: params.spill,
+        },
+      ).finally(() => {
+        dispatchFinished = true;
+        const wakeup = notifyQueue;
+        notifyQueue = null;
+        wakeup?.();
+      });
+
+      while (!dispatchFinished || queuedSubagentEvents.length > 0) {
+        if (queuedSubagentEvents.length > 0) {
+          const nextNested = queuedSubagentEvents.shift()!;
+          yield nextNested;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          notifyQueue = resolve;
+        });
+      }
+
+      const dispatchRecords = await dispatchPromise;
+
+      const toolMessages: Message[] = [];
+      for (const record of dispatchRecords) {
+        toolMessages.push(record.message);
+        yield {
+          type: 'tool_result',
+          turnCount: currentTurn,
+          call: record.call,
+          message: record.message,
+          durationMs: record.durationMs,
+          spilled: record.spilled,
+          spilledPath: record.spilledPath,
+        };
+      }
+
+      state = {
+        ...state,
+        messages: [...state.messages, ...toolMessages],
+      };
+
+      const cpEvent = await saveCheckpoint();
+      if (cpEvent) yield cpEvent;
+      continue;
+    }
+
+    // max_tokens truncation auto-continuation recovery.
+    if (stopReason === 'max_tokens' && maxOutputTokensRecoveryCount < maxOutputRecoveries) {
+      maxOutputTokensRecoveryCount++;
+      yield {
+        type: 'recovery',
+        kind: 'max_tokens',
+        attempt: maxOutputTokensRecoveryCount,
+        detail: `Continuing truncated response (${maxOutputTokensRecoveryCount}/${maxOutputRecoveries}).`,
+      };
+      state = {
+        ...state,
+        messages: [
+          ...state.messages,
+          createTextMessage('user', MAX_TOKENS_CONTINUATION_NUDGE, {
+            id: deps.uuid(),
+            timestamp: deps.now(),
+            metadata: { recovery: 'max_tokens', attempt: maxOutputTokensRecoveryCount },
+          }),
+        ],
+      };
+      const cpEvent = await saveCheckpoint();
+      if (cpEvent) yield cpEvent;
+      continue;
+    }
+
+    const done = await finish('completed');
+    yield { type: 'loop_complete', reason: done.reason, state: done.state };
+    return done;
+  }
+}

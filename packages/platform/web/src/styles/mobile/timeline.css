@@ -1,0 +1,124 @@
+@media (max-width: 767px) {
+  /* Scrollable Timeline Stream */
+  .timeline-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 10px 8px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .timeline-container {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* User Prompt Turn Bubble */
+  .user-turn-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 2px;
+  }
+
+  .user-turn-bubble {
+    max-width: 90%;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Compact Turn Card */
+  .turn-card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .turn-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+
+  .turn-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .turn-header-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .turn-body {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Final Answer Message Block */
+  .final-answer-card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 6px;
+    padding: 12px 14px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-primary);
+  }
+
+  /* Mobile Safe-Area Bottom Composer */
+  .composer-wrapper {
+    width: 100%;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    flex-shrink: 0;
+    background-color: var(--bg-page);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .composer-box {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .composer-textarea {
+    width: 100%;
+    min-height: 44px;
+    max-height: 120px;
+    resize: none;
+    border: none;
+    padding: 2px;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
+  .composer-bottom-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 2px;
+  }
+}

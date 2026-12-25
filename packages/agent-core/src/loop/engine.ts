@@ -1,0 +1,444 @@
+/**
+ * High-level `AgentEngine` facade tying together all `@harness/agent-core`
+ * subsystems:
+ * - `ProviderRegistry` & `ModelCatalog` (Phase 5A)
+ * - `ToolRegistry` & `ExecutionEnvironment` (Phase 2)
+ * - `SystemPromptBuilder`, `ExtensionRegistry`, `HookRunner` (Phase 3)
+ * - `MemoryManager` & `autoDream` (Phase 4)
+ * - `CheckpointStore` & `queryLoop` (Phase 5B)
+ */
+
+import { ExtensionRegistry } from '../extensions/index.js';
+import type { HookRunner } from '../extensions/hooks/runner.js';
+import type { AutoDreamResult } from '../memory/dream/autoDream.js';
+import { EnvMemoryStore, MemoryManager } from '../memory/index.js';
+import {
+  DEFAULT_WORKSPACE_INSTRUCTIONS_PATH,
+  SystemPromptBuilder,
+} from '../prompts/builder.js';
+import type { RuntimeEnvironmentMeta } from '../prompts/defaults.js';
+import type { ModelCatalog, ProviderRegistry } from '../providers/index.js';
+import {
+  createTextMessage,
+  extractTextContent,
+  type Message,
+} from '../types/messages.js';
+import type { ReasoningEffort } from '../types/providers.js';
+import {
+  createInitialLoopState,
+  type CheckpointStore,
+  type LoopState,
+} from '../types/state.js';
+import type { ExecutionEnvironment } from '../types/tools.js';
+import { InMemoryExecutionEnvironment } from '../tools/environments/memory.js';
+import type { ToolRegistry } from '../tools/registry.js';
+import { EnvCheckpointStore } from './checkpoint.js';
+import type { LoopDeps } from './deps.js';
+import {
+  queryLoop,
+  type LoopEvent,
+  type LoopTerminalReason,
+  type LoopTerminalResult,
+  type QueryLoopParams,
+} from './queryLoop.js';
+
+export interface AgentEngineOptions {
+  readonly providerRegistry: ProviderRegistry;
+  readonly catalog?: ModelCatalog;
+  readonly toolRegistry: ToolRegistry;
+  readonly extensions?: ExtensionRegistry;
+  readonly hookRunner?: HookRunner;
+  readonly memoryManager?: MemoryManager;
+  readonly env: ExecutionEnvironment;
+  /** Separate execution environment for runtime checkpoints, memory, and spilled tool outputs. */
+  readonly stateEnv?: ExecutionEnvironment;
+  readonly checkpointStore?: CheckpointStore;
+  /** Auto-load `.agent/AGENTS.md`, `.agent/skills/`, and `.agent/plugins/` on first run (default: true). */
+  readonly autoLoadWorkspace?: boolean;
+  readonly workspaceInstructionsPath?: string;
+  readonly workspaceInstructionsOverride?: string;
+  readonly runtimeMeta?: RuntimeEnvironmentMeta;
+  readonly defaultModelTarget?: string;
+  readonly defaultFallbackModelTarget?: string;
+  /** Await gated `autoDream` consolidation after session end (default: false / non-blocking). */
+  readonly awaitAutoDream?: boolean;
+  /** Run gated `autoDream` consolidation on session completion (default: true when memoryManager is present). */
+  readonly enableAutoDream?: boolean;
+  readonly deps?: Partial<LoopDeps>;
+  readonly onAutoDreamComplete?: (result: AutoDreamResult) => void;
+}
+
+export interface AgentRunParams {
+  readonly sessionId: string;
+  readonly input: string;
+  readonly model?: string;
+  readonly fallbackModel?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly temperature?: number;
+  readonly maxOutputTokens?: number;
+  readonly maxTurns?: number;
+  readonly maxTotalTokens?: number;
+  readonly maxOutputTokensRecoveries?: number;
+  readonly maxTransientRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly keepRecentMessages?: number;
+  readonly defaultContextWindowTokens?: number;
+  /** Explicit context window override taking precedence over ModelCatalog metadata. */
+  readonly contextWindowOverride?: number;
+  readonly workspaceInstructionsOverride?: string;
+  readonly additionalSystemPrompt?: string;
+  readonly initialMessages?: readonly Message[];
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface AgentResumeParams extends Omit<AgentRunParams, 'sessionId' | 'input'> {
+  readonly overrideInput?: string;
+}
+
+function mapSessionEndReason(
+  reason: LoopTerminalReason,
+): 'completed' | 'aborted' | 'error' | 'max_turns' {
+  switch (reason) {
+    case 'completed':
+      return 'completed';
+    case 'aborted':
+      return 'aborted';
+    case 'max_turns':
+      return 'max_turns';
+    case 'budget_exceeded':
+    case 'error':
+      return 'error';
+  }
+}
+
+export class AgentEngine {
+  public readonly providerRegistry: ProviderRegistry;
+  public readonly catalog: ModelCatalog;
+  public readonly toolRegistry: ToolRegistry;
+  public readonly extensions: ExtensionRegistry;
+  public readonly hookRunner: HookRunner;
+  public readonly memoryManager: MemoryManager;
+  public readonly env: ExecutionEnvironment;
+  public readonly stateEnv: ExecutionEnvironment;
+  public readonly checkpointStore: CheckpointStore;
+  private readonly options: AgentEngineOptions;
+  private workspaceLoaded = false;
+
+  public constructor(options: AgentEngineOptions) {
+    this.options = options;
+    this.providerRegistry = options.providerRegistry;
+    this.catalog = options.catalog ?? options.providerRegistry.catalog;
+    this.toolRegistry = options.toolRegistry;
+    this.extensions =
+      options.extensions ??
+      new ExtensionRegistry({
+        toolRegistry: options.toolRegistry,
+        hookRunner: options.hookRunner,
+      });
+    this.hookRunner = options.hookRunner ?? this.extensions.hooks;
+    this.env = options.env;
+    this.stateEnv = options.stateEnv ?? new InMemoryExecutionEnvironment({ cwd: '/harness-state' });
+    this.memoryManager =
+      options.memoryManager ?? new MemoryManager({ store: new EnvMemoryStore(this.stateEnv) });
+    this.checkpointStore = options.checkpointStore ?? new EnvCheckpointStore(this.stateEnv);
+  }
+
+  public async initializeWorkspace(force = false): Promise<void> {
+    if (this.workspaceLoaded && !force) return;
+    if (this.options.autoLoadWorkspace !== false) {
+      await this.extensions.loadSkillsFromEnvironment(this.env);
+      await this.extensions.loadPluginsFromEnvironment(this.env);
+    }
+    if (this.extensions.listSkills().length > 0 && !this.toolRegistry.has('skill')) {
+      this.extensions.registerSkillTool(this.toolRegistry);
+    }
+    this.workspaceLoaded = true;
+  }
+
+  private async assemblePrompts(
+    overrideInstructions?: string,
+    additionalSystemPrompt?: string,
+  ): Promise<{
+    readonly cacheableSystemPrompt: string;
+    readonly dynamicSystemPrompt: string;
+  }> {
+    const builder = SystemPromptBuilder.withDefaults();
+
+    if (this.options.runtimeMeta) {
+      builder.setRuntimeContext({
+        cwd: this.env.cwd,
+        ...this.options.runtimeMeta,
+      });
+    } else {
+      builder.setRuntimeContext({
+        cwd: this.env.cwd,
+        currentDate: new Date().toISOString().slice(0, 10),
+      });
+    }
+
+    const instructionsOverride =
+      overrideInstructions ?? this.options.workspaceInstructionsOverride;
+    if (instructionsOverride !== undefined) {
+      builder.setWorkspaceInstructions(instructionsOverride, 'programmatic');
+    } else if (this.options.autoLoadWorkspace !== false) {
+      await builder.loadWorkspaceInstructions(
+        this.env,
+        this.options.workspaceInstructionsPath ?? DEFAULT_WORKSPACE_INSTRUCTIONS_PATH,
+      );
+    }
+
+    if (this.memoryManager) {
+      const memSection = await this.memoryManager.getPromptSection();
+      if (memSection) {
+        builder.addSection(memSection);
+      }
+    }
+
+    const skillCatalog = this.extensions.getSkillCatalog();
+    if (skillCatalog.length > 0) {
+      builder.setSkillsCatalog(skillCatalog);
+    }
+
+    if (additionalSystemPrompt && additionalSystemPrompt.trim().length > 0) {
+      builder.addSection({
+        id: 'api_request_system_instructions',
+        title: 'Request Instructions',
+        content: additionalSystemPrompt.trim(),
+        cacheable: false,
+      });
+    }
+
+    const built = builder.build();
+    return {
+      cacheableSystemPrompt: built.staticPart,
+      dynamicSystemPrompt: built.dynamicPart,
+    };
+  }
+
+  private buildSessionNote(result: LoopTerminalResult): string {
+    const lastUser = [...result.state.messages]
+      .reverse()
+      .find((m) => m.role === 'user');
+    const userText = lastUser ? extractTextContent(lastUser).slice(0, 400) : '';
+    const finalSummary = result.finalText.slice(0, 600);
+    return [
+      `Session: ${result.state.sessionId} (${result.reason}, ${result.state.turnCount} turns)`,
+      userText ? `Request: ${userText}` : '',
+      finalSummary ? `Outcome: ${finalSummary}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private async runPostSessionHooks(
+    result: LoopTerminalResult,
+    modelTarget: string,
+    reasoningEffort?: ReasoningEffort,
+  ): Promise<void> {
+    await this.hookRunner.run('session_end', {
+      sessionId: result.state.sessionId,
+      payload: {
+        sessionId: result.state.sessionId,
+        turnCount: result.state.turnCount,
+        reason: mapSessionEndReason(result.reason),
+      },
+    });
+
+    if (!this.memoryManager) return;
+
+    await this.memoryManager.recordSessionCompleted();
+
+    if (this.options.enableAutoDream === false) return;
+
+    const resolved = this.providerRegistry.resolveTarget(modelTarget);
+    const dreamPromise = this.memoryManager
+      .maybeRunAutoDream({
+        provider: resolved.provider,
+        modelConfig: {
+          provider: resolved.providerId,
+          model: resolved.modelId,
+          reasoningEffort,
+        },
+        sessionNotes: [this.buildSessionNote(result)],
+        now: this.options.deps?.now?.(),
+      })
+      .then((res) => {
+        this.options.onAutoDreamComplete?.(res);
+        return res;
+      })
+      .catch(() => undefined);
+
+    if (this.options.awaitAutoDream) {
+      await dreamPromise;
+    }
+  }
+
+  private async *executeState(
+    initialState: LoopState,
+    params: {
+      readonly modelTarget: string;
+      readonly fallbackModelTarget?: string;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly temperature?: number;
+      readonly maxOutputTokens?: number;
+      readonly maxTurns?: number;
+      readonly maxTotalTokens?: number;
+      readonly maxOutputTokensRecoveries?: number;
+      readonly maxTransientRetries?: number;
+      readonly retryBaseDelayMs?: number;
+      readonly keepRecentMessages?: number;
+      readonly defaultContextWindowTokens?: number;
+      readonly contextWindowOverride?: number;
+      readonly workspaceInstructionsOverride?: string;
+      readonly additionalSystemPrompt?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
+    await this.initializeWorkspace();
+
+    const prompts = await this.assemblePrompts(
+      params.workspaceInstructionsOverride,
+      params.additionalSystemPrompt,
+    );
+
+    const loopParams: QueryLoopParams = {
+      initialState,
+      modelTarget: params.modelTarget,
+      fallbackModelTarget: params.fallbackModelTarget,
+      cacheableSystemPrompt: prompts.cacheableSystemPrompt,
+      systemPrompt: prompts.dynamicSystemPrompt,
+      reasoningEffort: params.reasoningEffort,
+      temperature: params.temperature,
+      maxOutputTokens: params.maxOutputTokens,
+      maxTurns: params.maxTurns,
+      maxTotalTokens: params.maxTotalTokens,
+      maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
+      maxTransientRetries: params.maxTransientRetries,
+      retryBaseDelayMs: params.retryBaseDelayMs,
+      keepRecentMessages: params.keepRecentMessages,
+      defaultContextWindowTokens: params.defaultContextWindowTokens,
+      contextWindowOverride: params.contextWindowOverride,
+      providerRegistry: this.providerRegistry,
+      catalog: this.catalog,
+      toolRegistry: this.toolRegistry,
+      env: this.env,
+      stateEnv: this.stateEnv,
+      hookRunner: this.hookRunner,
+      memoryManager: this.memoryManager,
+      checkpointStore: this.checkpointStore,
+      signal: params.signal,
+      deps: this.options.deps,
+    };
+
+    const generator = queryLoop(loopParams);
+    let result: LoopTerminalResult;
+    while (true) {
+      const next = await generator.next();
+      if (next.done) {
+        result = next.value;
+        break;
+      }
+      yield next.value;
+    }
+
+    await this.runPostSessionHooks(result, params.modelTarget, params.reasoningEffort);
+    return result;
+  }
+
+  public async *run(
+    params: AgentRunParams,
+  ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
+    const modelTarget = params.model ?? this.options.defaultModelTarget;
+    if (!modelTarget) {
+      throw new Error('AgentEngine.run() requires a model target or defaultModelTarget.');
+    }
+
+    const baseState = createInitialLoopState(params.sessionId, {
+      ...params.metadata,
+      modelTarget,
+    });
+    const initialState: LoopState = {
+      ...baseState,
+      messages:
+        params.initialMessages && params.initialMessages.length > 0
+          ? [...params.initialMessages]
+          : [
+              createTextMessage('user', params.input, {
+                timestamp: this.options.deps?.now?.() ?? Date.now(),
+              }),
+            ],
+    };
+
+    return yield* this.executeState(initialState, {
+      modelTarget,
+      fallbackModelTarget: params.fallbackModel ?? this.options.defaultFallbackModelTarget,
+      reasoningEffort: params.reasoningEffort,
+      temperature: params.temperature,
+      maxOutputTokens: params.maxOutputTokens,
+      maxTurns: params.maxTurns,
+      maxTotalTokens: params.maxTotalTokens,
+      maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
+      maxTransientRetries: params.maxTransientRetries,
+      retryBaseDelayMs: params.retryBaseDelayMs,
+      keepRecentMessages: params.keepRecentMessages,
+      defaultContextWindowTokens: params.defaultContextWindowTokens,
+      contextWindowOverride: params.contextWindowOverride,
+      workspaceInstructionsOverride: params.workspaceInstructionsOverride,
+      additionalSystemPrompt: params.additionalSystemPrompt,
+      signal: params.signal,
+    });
+  }
+
+  public async *resume(
+    sessionId: string,
+    overrideInput?: string,
+    params: AgentResumeParams = {},
+  ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
+    const saved = await this.checkpointStore.load(sessionId);
+    if (!saved) {
+      throw new Error(`No checkpoint found for session "${sessionId}".`);
+    }
+
+    const savedTarget =
+      typeof saved.metadata.modelTarget === 'string'
+        ? saved.metadata.modelTarget
+        : undefined;
+    const modelTarget = params.model ?? savedTarget ?? this.options.defaultModelTarget;
+    if (!modelTarget) {
+      throw new Error(
+        `Cannot resume session "${sessionId}": no model target saved or provided.`,
+      );
+    }
+
+    const resumedState: LoopState = overrideInput
+      ? {
+          ...saved,
+          messages: [
+            ...saved.messages,
+            createTextMessage('user', overrideInput, {
+              timestamp: this.options.deps?.now?.() ?? Date.now(),
+            }),
+          ],
+        }
+      : saved;
+
+    return yield* this.executeState(resumedState, {
+      modelTarget,
+      fallbackModelTarget: params.fallbackModel ?? this.options.defaultFallbackModelTarget,
+      reasoningEffort: params.reasoningEffort,
+      temperature: params.temperature,
+      maxOutputTokens: params.maxOutputTokens,
+      maxTurns: params.maxTurns,
+      maxTotalTokens: params.maxTotalTokens,
+      maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
+      maxTransientRetries: params.maxTransientRetries,
+      retryBaseDelayMs: params.retryBaseDelayMs,
+      keepRecentMessages: params.keepRecentMessages,
+      defaultContextWindowTokens: params.defaultContextWindowTokens,
+      contextWindowOverride: params.contextWindowOverride,
+      workspaceInstructionsOverride: params.workspaceInstructionsOverride,
+      signal: params.signal,
+    });
+  }
+}

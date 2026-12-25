@@ -1,0 +1,105 @@
+@media (max-width: 767px) {
+  /* Tool Card Base */
+  .tool-card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .tool-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .tool-card-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .tool-card-header-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+  }
+
+  .tool-card-body {
+    padding: 8px 10px;
+    font-size: 12.5px;
+  }
+
+  /* Stacked edit diff view on mobile */
+  .edit-diff-container {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .diff-pane {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .diff-pane-header {
+    padding: 3px 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .diff-pane-content {
+    margin: 0;
+    padding: 6px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .diff-pane-del {
+    background-color: var(--diff-del-bg);
+    color: var(--diff-del-fg);
+  }
+
+  .diff-pane-add {
+    background-color: var(--diff-add-bg);
+    color: var(--diff-add-fg);
+  }
+
+  /* Code and output previews with horizontal scroll */
+  .tool-code-preview {
+    margin: 4px 0 0;
+    padding: 6px 8px;
+    background-color: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 180px;
+    overflow-x: auto;
+    overflow-y: auto;
+  }
+}

@@ -1,0 +1,101 @@
+@media (min-width: 768px) {
+  /* Tool Card Base */
+  .tool-card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .tool-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+  }
+
+  .tool-card-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+
+  .tool-card-header-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tool-card-body {
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+
+  /* Side-by-side edit diff view */
+  .edit-diff-container {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .diff-pane {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .diff-pane-header {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .diff-pane-content {
+    margin: 0;
+    padding: 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+
+  .diff-pane-del {
+    background-color: var(--diff-del-bg);
+    color: var(--diff-del-fg);
+  }
+
+  .diff-pane-add {
+    background-color: var(--diff-add-bg);
+    color: var(--diff-add-fg);
+  }
+
+  /* Code and output previews */
+  .tool-code-preview {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    background-color: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+}
