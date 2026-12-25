@@ -36,6 +36,8 @@ export function formatToolResult(
     name: toolName,
     content,
     isError,
+    ...(execution.images && execution.images.length > 0 ? { images: execution.images } : {}),
+    ...(execution.documents && execution.documents.length > 0 ? { documents: execution.documents } : {}),
     metadata: execution.metadata,
   };
 }
@@ -50,6 +52,8 @@ export function createToolMessage(
     name: result.name,
     content: result.content,
     isError: result.isError,
+    ...(result.images && result.images.length > 0 ? { images: result.images } : {}),
+    ...(result.documents && result.documents.length > 0 ? { documents: result.documents } : {}),
   };
 
   return {

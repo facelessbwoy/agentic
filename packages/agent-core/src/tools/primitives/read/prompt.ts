@@ -1,12 +1,15 @@
 export const READ_TOOL_NAME = 'read' as const;
 
 export const READ_TOOL_PROMPT = [
-  'Read a UTF-8 text file from the execution environment with 1-based `cat -n` line numbers.',
+  'Read a file from the execution environment (UTF-8 text, PDFs, Jupyter notebooks, and images).',
   '',
   'Usage guidelines:',
-  '- Output lines are formatted as `<lineNumber>\\t<content>`.',
-  '- Defaults to reading up to 2000 lines starting at `offset` 1; long lines are truncated at 2000 characters.',
-  '- Use `offset` (1-based start line) and `limit` (maximum line count) to inspect large files in slices.',
-  '- Rejects directories and binary / non-UTF-8 files.',
+  '- Text files return 1-based `cat -n` output (`<lineNumber>\\t<content>`), defaulting to 2000 lines starting at `offset` 1; long lines are truncated at 2000 characters.',
+  '- Use `offset` and `limit` to inspect large text files in slices.',
+  '- PDF files (including scanned PDFs): for large PDFs (more than 5 pages), you MUST provide `pages` (e.g. `"1-5"`, `"3"`, `"10-15"`, max 10 pages per request). Small born-digital PDFs (`<= 5` pages and `<= 5 MB`) attach natively on Anthropic/Gemini; scanned PDFs, explicit ranges, and OpenAI-compatible vision models rasterize pages to PNG images when `pdftoppm` is installed, or fall back to extracted text.',
+  '- Jupyter notebooks (`.ipynb`) are rendered as structured cells with outputs and stripped binary media.',
+  '- Supported images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) are presented visually as image blocks when the active model supports vision.',
+  '- If a file exists but is empty, or `offset` exceeds total lines, you will receive a `<system-reminder>` warning in place of contents.',
+  '- Rejects directories and unsupported binary files. To list a directory, use `ls` via `bash`.',
   '- Read an existing file before modifying it with `edit` or overwriting it with `write`.',
 ].join('\n');

@@ -4,6 +4,7 @@ export interface ReadToolInput extends Record<string, unknown> {
   readonly path: string;
   readonly offset?: number;
   readonly limit?: number;
+  readonly pages?: string;
 }
 
 export const readToolSchema: JsonSchemaObject = {
@@ -17,12 +18,17 @@ export const readToolSchema: JsonSchemaObject = {
     offset: {
       type: 'integer',
       minimum: 1,
-      description: 'Optional 1-based line number to start reading from.',
+      description: 'Optional 1-based line number to start reading from (text files).',
     },
     limit: {
       type: 'integer',
       minimum: 1,
-      description: 'Optional maximum number of lines to return.',
+      description: 'Optional maximum number of lines to return (text files).',
+    },
+    pages: {
+      type: 'string',
+      minLength: 1,
+      description: 'Optional 1-based PDF page range to read (e.g. "1-5", "3", "10-15"). Maximum 10 pages per call.',
     },
   },
   required: ['path'],

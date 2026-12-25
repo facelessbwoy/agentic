@@ -89,7 +89,11 @@ export class AnthropicProvider implements CatalogCapableProvider {
 
     const modelInfo = this.config.resolveModelInfo?.(this.id, params.config.model);
     const reasoningEnabled = resolveReasoningSupport(params.config, modelInfo);
-    const body = buildAnthropicRequestBody(params, reasoningEnabled);
+    const visionEnabled = modelInfo?.capabilities.vision !== false;
+    const body = buildAnthropicRequestBody(params, reasoningEnabled, {
+      visionEnabled,
+      pdfEnabled: true,
+    });
     const url = `${this.getBaseUrl(params.config.baseUrl)}/v1/messages`;
 
     let response: Response;

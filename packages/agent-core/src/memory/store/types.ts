@@ -129,12 +129,22 @@ export function truncateMemoryIndex(
 export function formatMemoryPromptSection(
   indexContent: string,
   options: { readonly maxLines?: number; readonly maxBytes?: number } = {},
-): PromptSection | null {
+): PromptSection {
   const maxLines = options.maxLines ?? MAX_INDEX_LINES;
   const maxBytes = options.maxBytes ?? MAX_INDEX_BYTES;
   const truncated = truncateMemoryIndex(indexContent, maxLines, maxBytes);
   if (!truncated.content) {
-    return null;
+    return {
+      id: 'durable_memory',
+      title: 'Persistent Memory System',
+      cacheable: false,
+      order: 25,
+      content: [
+        'Persistent memory status: Active (no saved cross-session entries recorded yet for this workspace).',
+        'Durable memories are organized into categories (`user`, `feedback`, `project`, `reference`) in `MEMORY.md` and topic files (capped at 200 lines / 25 KB), automatically consolidated after sessions via `autoDream`.',
+        'There are no manual `remember` or `recall` tools — relevant cross-session facts are surfaced here automatically.',
+      ].join('\n'),
+    };
   }
 
   const notes: string[] = [];
@@ -152,11 +162,12 @@ export function formatMemoryPromptSection(
 
   return {
     id: 'durable_memory',
-    title: 'Persistent Memory Index',
+    title: 'Persistent Memory System',
     cacheable: false,
     order: 25,
     content: [
-      'Durable memory index (categories: `user`, `feedback`, `project`, `reference` — non-derivable context only):',
+      'Persistent memory status: Active (consolidated automatically via `autoDream`; categories: `user`, `feedback`, `project`, `reference` — non-derivable context only).',
+      'Persistent Memory Index (`MEMORY.md`, capped at 200 lines / 25 KB):',
       '',
       truncated.content + warning,
     ].join('\n'),

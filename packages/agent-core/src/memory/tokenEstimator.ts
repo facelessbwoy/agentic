@@ -42,18 +42,38 @@ export function estimateContentBlockTokens(block: ContentBlock): number {
       return estimateTextTokens(block.text);
     case 'thinking':
       return estimateTextTokens(block.thinking);
+    case 'image':
+      return IMAGE_PLACEHOLDER_TOKENS + (block.label ? estimateTextTokens(block.label) : 0);
+    case 'document': {
+      const meta = [block.filename, block.path, block.mimeType].filter(Boolean).join(' ');
+      const pageAllowance = Math.max(1, block.pageCount ?? 1) * 300;
+      return estimateTextTokens(meta) + Math.min(pageAllowance, 6_000);
+    }
     case 'tool_use':
       return 6 + estimateTextTokens(block.name) + estimateJsonTokens(block.input);
     case 'tool_result': {
       const base = 6 + estimateTextTokens(block.toolUseId) + (block.name ? estimateTextTokens(block.name) : 0);
+      let textTokens = 0;
       if (typeof block.content === 'string') {
-        return base + estimateTextTokens(block.content);
+        textTokens = estimateTextTokens(block.content);
+      } else {
+        for (const item of block.content) {
+          textTokens += estimateTextTokens(item.text);
+        }
       }
-      let nested = 0;
-      for (const item of block.content) {
-        nested += estimateTextTokens(item.text);
+      let mediaTokens = 0;
+      if (block.images && block.images.length > 0) {
+        for (const img of block.images) {
+          mediaTokens += IMAGE_PLACEHOLDER_TOKENS + (img.label ? estimateTextTokens(img.label) : 0);
+        }
       }
-      return base + nested;
+      if (block.documents && block.documents.length > 0) {
+        for (const doc of block.documents) {
+          const meta = [doc.filename, doc.path, doc.mimeType].filter(Boolean).join(' ');
+          mediaTokens += estimateTextTokens(meta) + Math.min(Math.max(1, doc.pageCount ?? 1) * 300, 6_000);
+        }
+      }
+      return base + textTokens + mediaTokens;
     }
   }
 }

@@ -3,7 +3,7 @@ import { ApiError, request } from './api.ts';
 import { applyFrame, settle } from './reducer.ts';
 import { readFrames, type Frame } from './sse.ts';
 import { loadActiveId, loadSessions, saveActiveId, saveSessions } from './storage.ts';
-import type { AssistantMessage, Message, Session, Settings } from './types.ts';
+import type { AssistantMessage, Message, Session, Settings, UploadedFileRef } from './types.ts';
 
 const uid = (prefix: string) =>
   `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -36,7 +36,7 @@ export function useChat(settings: Settings) {
     return sessions.some((s) => s.id === saved) ? saved : sessions[0]!.id;
   });
   const [running, setRunning] = useState<ReadonlySet<string>>(new Set());
-  const [queue, setQueue] = useState<{ id: string; sessionId: string; text: string }[]>([]);
+  const [queue, setQueue] = useState<{ id: string; sessionId: string; text: string; attachments?: UploadedFileRef[] }[]>([]);
   const controllers = useRef(new Map<string, AbortController>());
 
   const active = sessions.find((s) => s.id === activeId) ?? sessions[0]!;
@@ -54,7 +54,14 @@ export function useChat(settings: Settings) {
   }, []);
 
   const stream = useCallback(
-    async (sessionId: string, path: string, body: object, model: string, userText?: string) => {
+    async (
+      sessionId: string,
+      path: string,
+      body: object,
+      model: string,
+      userText?: string,
+      attachments?: UploadedFileRef[],
+    ) => {
       const reply: AssistantMessage = {
         id: uid('msg'),
         role: 'assistant',
@@ -63,13 +70,23 @@ export function useChat(settings: Settings) {
         status: 'streaming',
         startedAt: Date.now(),
       };
+      const titleSeed = userText || attachments?.[0]?.originalName || '';
       update(sessionId, (s) => ({
         ...s,
-        title: s.messages.length || !userText ? s.title : userText.slice(0, 60),
+        title: s.messages.length || !titleSeed ? s.title : titleSeed.slice(0, 60),
         updatedAt: Date.now(),
         messages: [
           ...s.messages,
-          ...(userText ? [{ id: uid('usr'), role: 'user' as const, text: userText }] : []),
+          ...(userText || (attachments && attachments.length > 0)
+            ? [
+                {
+                  id: uid('usr'),
+                  role: 'user' as const,
+                  text: userText ?? '',
+                  ...(attachments && attachments.length > 0 ? { attachments } : {}),
+                },
+              ]
+            : []),
           reply,
         ],
       }));
@@ -151,32 +168,40 @@ export function useChat(settings: Settings) {
     reasoning_effort: settings.effort === 'auto' ? undefined : settings.effort,
   });
 
-  const run = (session: Session, text: string) => {
+  const run = (session: Session, text: string, attachments?: UploadedFileRef[]) => {
     const model = settings.model;
     const system = settings.instructions.trim();
+    const cleanAttachments = attachments?.map(({ previewUrl: _omit, ...rest }) => rest);
+    const promptText =
+      text.trim() ||
+      (cleanAttachments && cleanAttachments.length > 0
+        ? `Please inspect the attached file${cleanAttachments.length === 1 ? '' : 's'}.`
+        : '');
     void stream(
       session.id,
       '/v1/chat/completions',
       {
         ...options(model),
         session_id: session.id,
+        ...(cleanAttachments && cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
         messages: [
           ...(system ? [{ role: 'system', content: system }] : []),
           ...toApiMessages(session.messages),
-          { role: 'user', content: text },
+          { role: 'user', content: promptText },
         ],
       },
       model,
       text,
+      attachments,
     );
   };
 
   /** Sends now, or queues if this chat is already working. */
-  const send = (text: string) => {
+  const send = (text: string, attachments?: UploadedFileRef[]) => {
     if (running.has(active.id)) {
-      setQueue((q) => [...q, { id: uid('q'), sessionId: active.id, text }]);
+      setQueue((q) => [...q, { id: uid('q'), sessionId: active.id, text, attachments }]);
     } else {
-      run(active, text);
+      run(active, text, attachments);
     }
   };
 
@@ -186,7 +211,7 @@ export function useChat(settings: Settings) {
     if (!next) return;
     setQueue((q) => q.filter((item) => item.id !== next.id));
     const session = sessions.find((s) => s.id === next.sessionId);
-    if (session) run(session, next.text);
+    if (session) run(session, next.text, next.attachments);
   }, [queue, running]);
 
   /** Carries on from the server checkpoint after the turn limit. */

@@ -13,6 +13,8 @@ import {
   type LoopEvent,
   type LoopTerminalResult,
 } from '../../../loop/queryLoop.js';
+import type { ContentBlock, Message } from '../../../types/messages.js';
+import { buildAttachmentContext } from '../files.js';
 import {
   ApiHttpError,
   applyHeaders,
@@ -110,6 +112,7 @@ export async function executeChatRun(params: {
   readonly sessionId: string;
   readonly resumeFromCheckpoint: boolean;
   readonly inputText: string;
+  readonly overrideContent?: readonly ContentBlock[];
   readonly initialMessages?: ReturnType<typeof mapOpenAiMessagesToHarness>['messages'];
   readonly additionalSystemPrompt?: string;
   readonly body: Partial<OpenAIChatCompletionRequest>;
@@ -156,6 +159,7 @@ export async function executeChatRun(params: {
 
     const generator = resumeFromCheckpoint
       ? ctx.engine.resume(sessionId, inputText || undefined, {
+          overrideContent: params.overrideContent,
           model: modelTarget,
           fallbackModel: body.fallback_model,
           reasoningEffort: body.reasoning_effort,
@@ -308,6 +312,50 @@ export async function handleChatCompletionsRoute(
   const stream = body.stream === true;
 
   const mapped = mapOpenAiMessagesToHarness(body.messages);
+  let initialMessages: readonly Message[] = mapped.messages;
+  let overrideContent: ContentBlock[] | undefined;
+
+  if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+    const slash = modelTarget.indexOf('/');
+    const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
+    const modelId = slash === -1 ? modelTarget : modelTarget.slice(slash + 1);
+    const modelInfo =
+      providerId && ctx.engine.catalog
+        ? await ctx.engine.catalog.resolveModel(providerId as never, modelId).catch(() => undefined)
+        : undefined;
+    const visionEnabled = modelInfo?.capabilities.vision !== false;
+    const attachmentBlocks = await buildAttachmentContext({
+      attachments: body.attachments,
+      env: ctx.engine.env,
+      stateEnv: ctx.engine.stateEnv,
+      activeModelTarget: modelTarget,
+      visionEnabled,
+    });
+    if (attachmentBlocks.length > 0) {
+      const nextMessages = [...mapped.messages];
+      const lastIdx = nextMessages.length - 1;
+      const lastMsg = nextMessages[lastIdx];
+      if (lastMsg && lastMsg.role === 'user') {
+        const combined: ContentBlock[] = [...attachmentBlocks, ...lastMsg.content];
+        nextMessages[lastIdx] = { ...lastMsg, content: combined };
+        overrideContent = combined;
+      } else {
+        const combined: ContentBlock[] = [
+          ...attachmentBlocks,
+          ...(mapped.lastUserText ? [{ type: 'text' as const, text: mapped.lastUserText }] : []),
+        ];
+        nextMessages.push({
+          id: `msg_att_${Date.now()}`,
+          role: 'user',
+          content: combined,
+          timestamp: Date.now(),
+        });
+        overrideContent = combined;
+      }
+      initialMessages = nextMessages;
+    }
+  }
+
   const existingCheckpoint =
     body.session_id || headerSessionId
       ? await ctx.engine.checkpointStore.load(sessionId)
@@ -322,9 +370,10 @@ export async function handleChatCompletionsRoute(
     corsHeaders,
     modelTarget,
     sessionId,
-    resumeFromCheckpoint: Boolean(existingCheckpoint && mapped.lastUserText),
+    resumeFromCheckpoint: Boolean(existingCheckpoint && (mapped.lastUserText || overrideContent)),
     inputText: mapped.lastUserText,
-    initialMessages: mapped.messages,
+    overrideContent,
+    initialMessages,
     additionalSystemPrompt: mapped.systemPrompt,
     body,
     stream,

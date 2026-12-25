@@ -4,6 +4,7 @@
  * `NvidiaNimProvider`.
  */
 
+import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
   LLMStreamParams,
@@ -13,9 +14,13 @@ import type {
 } from '../../types/providers.js';
 import type { ToolDefinition } from '../../types/tools.js';
 
+export type OpenAIWireContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image_url'; readonly image_url: { readonly url: string } };
+
 export interface OpenAIMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool';
-  readonly content: string | null;
+  readonly content: string | readonly OpenAIWireContentPart[] | null;
   readonly name?: string;
   readonly tool_calls?: readonly {
     readonly id: string;
@@ -26,6 +31,10 @@ export interface OpenAIMessage {
     };
   }[];
   readonly tool_call_id?: string;
+}
+
+export interface OpenAITranslationOptions {
+  readonly visionEnabled?: boolean;
 }
 
 export interface OpenAIToolSchema {
@@ -85,7 +94,9 @@ export interface OpenAIStreamChunkPayload {
 export function translateMessagesToOpenAI(
   messages: readonly Message[],
   systemPrompt?: string,
+  options: OpenAITranslationOptions = {},
 ): OpenAIMessage[] {
+  const visionEnabled = options.visionEnabled !== false;
   const out: OpenAIMessage[] = [];
 
   if (systemPrompt && systemPrompt.trim().length > 0) {
@@ -105,18 +116,51 @@ export function translateMessagesToOpenAI(
     }
 
     if (msg.role === 'tool') {
+      const followUpParts: OpenAIWireContentPart[] = [];
       for (const block of msg.content) {
         if (block.type !== 'tool_result') continue;
-        const text =
+        let text =
           typeof block.content === 'string'
             ? block.content
             : block.content.map((b) => b.text).join('');
+        const notices: string[] = [];
+        for (const doc of block.documents ?? []) {
+          notices.push(
+            `[PDF document "${doc.filename ?? doc.path ?? 'document.pdf'}"${doc.pageCount ? ` (${doc.pageCount} pages)` : ''}: this OpenAI-compatible provider does not accept raw application/pdf blocks; use read({ path, pages }) to inspect rasterized pages or extracted text.]`,
+          );
+        }
+        if (block.images && block.images.length > 0) {
+          if (visionEnabled) {
+            followUpParts.push({
+              type: 'text',
+              text: `Rendered image(s) returned by tool "${block.name ?? block.toolUseId}":`,
+            });
+            for (const img of block.images) {
+              followUpParts.push({
+                type: 'image_url',
+                image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+              });
+            }
+          } else {
+            for (const img of block.images) {
+              notices.push(
+                formatImageUnsupportedModelReminder(img.label ?? img.path ?? img.mimeType),
+              );
+            }
+          }
+        }
+        if (notices.length > 0) {
+          text = text ? `${text}\n\n${notices.join('\n')}` : notices.join('\n');
+        }
         out.push({
           role: 'tool',
           tool_call_id: block.toolUseId,
           ...(block.name ? { name: block.name } : {}),
           content: text,
         });
+      }
+      if (followUpParts.length > 0) {
+        out.push({ role: 'user', content: followUpParts });
       }
       continue;
     }
@@ -149,13 +193,49 @@ export function translateMessagesToOpenAI(
     }
 
     // role === 'user'
-    const text = msg.content
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-      .map((b) => b.text)
-      .join('');
+    const hasVisionImage = visionEnabled && msg.content.some((b) => b.type === 'image');
+    if (!hasVisionImage) {
+      const textParts: string[] = [];
+      for (const b of msg.content) {
+        if (b.type === 'text') {
+          textParts.push(b.text);
+        } else if (b.type === 'image') {
+          textParts.push(
+            formatImageUnsupportedModelReminder(b.label ?? b.path ?? b.mimeType),
+          );
+        } else if (b.type === 'document') {
+          textParts.push(
+            `[PDF document "${b.filename ?? b.path ?? 'document.pdf'}"${b.pageCount ? ` (${b.pageCount} pages)` : ''} — use read({ path, pages }) to inspect contents on OpenAI-compatible providers.]`,
+          );
+        }
+      }
+      out.push({
+        role: 'user',
+        content: textParts.join('\n'),
+        ...(msg.name ? { name: msg.name } : {}),
+      });
+      continue;
+    }
+
+    const parts: OpenAIWireContentPart[] = [];
+    for (const b of msg.content) {
+      if (b.type === 'text') {
+        parts.push({ type: 'text', text: b.text });
+      } else if (b.type === 'image') {
+        parts.push({
+          type: 'image_url',
+          image_url: { url: `data:${b.mimeType};base64,${b.data}` },
+        });
+      } else if (b.type === 'document') {
+        parts.push({
+          type: 'text',
+          text: `[PDF document "${b.filename ?? b.path ?? 'document.pdf'}"${b.pageCount ? ` (${b.pageCount} pages)` : ''} — use read({ path, pages }) to inspect contents on OpenAI-compatible providers.]`,
+        });
+      }
+    }
     out.push({
       role: 'user',
-      content: text,
+      content: parts,
       ...(msg.name ? { name: msg.name } : {}),
     });
   }
@@ -177,14 +257,17 @@ export function translateToolsToOpenAI(
   }));
 }
 
-export function buildBaseOpenAIRequestBody(params: LLMStreamParams): OpenAIChatRequestBody {
+export function buildBaseOpenAIRequestBody(
+  params: LLMStreamParams,
+  translationOptions?: OpenAITranslationOptions,
+): OpenAIChatRequestBody {
   const combinedSystem = [params.cacheableSystemPrompt, params.systemPrompt]
     .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     .join('\n\n');
 
   const body: OpenAIChatRequestBody = {
     model: params.config.model,
-    messages: translateMessagesToOpenAI(params.messages, combinedSystem || undefined),
+    messages: translateMessagesToOpenAI(params.messages, combinedSystem || undefined, translationOptions),
     stream: true,
     stream_options: { include_usage: true },
   };

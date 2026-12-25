@@ -28,6 +28,7 @@ export async function handleModelsListRoute(
     owned_by: m.provider,
     provider: m.provider,
     display_name: m.displayName ?? m.id,
+    ...(m.description ? { description: m.description } : {}),
     context_window: m.contextWindow,
     max_output_tokens: m.maxOutputTokens,
     capabilities: {

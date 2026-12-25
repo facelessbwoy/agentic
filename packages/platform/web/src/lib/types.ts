@@ -3,9 +3,13 @@ export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high';
 export interface Model {
   id: string;
   name: string;
+  description?: string;
   provider: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
   reasoning: boolean;
+  vision?: boolean;
+  tools?: boolean;
 }
 
 export interface Subagent {
@@ -17,6 +21,15 @@ export interface Subagent {
   steps: number;
   turns?: number;
   preview?: string;
+}
+
+export interface ToolMediaSummary {
+  imageCount: number;
+  documentCount: number;
+  pageCount?: number;
+  renderedPages?: number;
+  pathway?: string;
+  isScanned?: boolean;
 }
 
 export interface ToolBlock {
@@ -32,6 +45,7 @@ export interface ToolBlock {
   truncated?: boolean;
   spilledPath?: string;
   durationMs?: number;
+  media?: ToolMediaSummary;
   subagents: Subagent[];
 }
 
@@ -43,10 +57,30 @@ export type Block =
 
 export type RunStatus = 'streaming' | 'done' | 'stopped' | 'error' | 'max_turns';
 
+export type UploadedFileCategory = 'image' | 'pdf' | 'text' | 'zip';
+
+export interface UploadedFileRef {
+  id: string;
+  filename: string;
+  originalName: string;
+  path: string;
+  mimeType: string;
+  category: UploadedFileCategory;
+  formatLabel: string;
+  sizeBytes: number;
+  uploadedAt: number;
+  pageCount?: number;
+  isScanned?: boolean;
+  extractedDir?: string;
+  extractedFiles?: string[];
+  previewUrl?: string;
+}
+
 export interface UserMessage {
   id: string;
   role: 'user';
   text: string;
+  attachments?: UploadedFileRef[];
 }
 
 export interface AssistantMessage {
@@ -86,12 +120,28 @@ export interface Settings {
   effort: ReasoningEffort;
 }
 
+export type MarketplaceSourceId = 'product' | 'claude' | 'openai';
+
 export interface Skill {
   id: string;
   trigger: string;
   name: string;
   description: string;
+  argumentHint?: string;
   source?: string;
+  baseDir?: string;
+}
+
+export interface MarketplaceSkill {
+  id: string;
+  name: string;
+  description: string;
+  source: MarketplaceSourceId;
+  argumentHint?: string;
+  tags?: string[];
+  version?: string;
+  repository?: string;
+  installed?: boolean;
 }
 
 export interface Plugin {

@@ -15,6 +15,12 @@ export interface LoadSkillsResult {
   readonly errors: readonly { readonly path: string; readonly error: string }[];
 }
 
+function computeBaseDir(skillPath: string): string {
+  const normalized = skillPath.replace(/\\/g, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx > 0 ? normalized.slice(0, slashIdx) : '.';
+}
+
 function fallbackNameFromPath(skillPath: string): string {
   const parts = skillPath.replace(/\\/g, '/').split('/').filter(Boolean);
   if (parts.length >= 2) {
@@ -47,6 +53,7 @@ export async function loadSkillsFromEnvironment(
       skills.push(
         parseSkillMarkdown(markdown, {
           source: file.path,
+          baseDir: computeBaseDir(file.path),
           fallbackName: fallbackNameFromPath(file.path),
         }),
       );

@@ -18,6 +18,8 @@ Clean-room, provider-agnostic TypeScript agent harness architecture and phase en
 | [Phase 6B: Web & Sandbox](./phase-6b-web-and-sandbox.md) | SSRF-guarded `web_fetch`, date-aware `web_search`, remote `E2BExecutionEnvironment` |
 | [Phase 6C: API Service & Docs Portal](./phase-6c-api-service.md) | Blueprint 200-turn sub-agent ceiling, OpenAI-compatible HTTP/SSE service, Google-styled `.md` docs UI & AI Studio root mounting |
 | [Phase 7: Visual Agent Web UI](./phase-7-platform-web.md) | Visual agent workspace (`packages/platform/web/`), live TAOR SSE streaming, dedicated tool cards, decoupled responsive styles, mounted docs portal |
+| [Phase 8: Memory/Plugin Awareness & Multi-Marketplace Skills](./phase-8-skills-marketplace.md) | Always-present memory/plugins prompt blocks, dynamic zero-hallucination `SkillTool`, `product`/`claude`/`openai` skill marketplaces, `find_skills`/`install_skill` tools, web UI Marketplace tab |
+| [Phase 9A: Multimodal File Uploads & PDF Pipeline](./phase-9a-file-uploads.md) | Blueprint-aligned 3-pathway PDF/scanned reader (`pdftoppm` + fallback), format-specific `/v1/files` upload pipeline, safe ZIP extraction, multimodal provider mappers, token estimator, Web UI chips & dropzone |
 | [Live Stress Test Log Notes](./live-test-nemotron-120b.md) | End-to-end live verification against NVIDIA NIM + Tavily |
 
 ## User-Facing API Reference Pages

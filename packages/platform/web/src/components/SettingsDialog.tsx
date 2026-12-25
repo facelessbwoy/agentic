@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { consolidateMemory } from '../lib/api.ts';
+import { DEFAULT_MAX_TURNS } from '../lib/storage.ts';
 import type { Health, Model, Settings } from '../lib/types.ts';
 import { Dialog } from './Dialog.tsx';
 
@@ -48,7 +49,8 @@ export function SettingsDialog({ settings, models, health, onSave, onClose }: Pr
         </label>
         <label>
           Turn limit per message
-          <input type="number" min={1} max={200} value={draft.maxTurns} onChange={(e) => set('maxTurns', Math.max(1, Number(e.target.value) || 25))} />
+          <input type="number" min={1} max={1000} value={draft.maxTurns} onChange={(e) => set('maxTurns', Math.max(1, Number(e.target.value) || DEFAULT_MAX_TURNS))} />
+          <small>Default: {DEFAULT_MAX_TURNS} turns per message (matches blueprint ceiling).</small>
         </label>
         <label>
           Fallback model

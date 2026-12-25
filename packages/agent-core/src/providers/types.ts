@@ -27,6 +27,7 @@ export interface ModelInfo {
   readonly id: string;
   readonly provider: ProviderId;
   readonly displayName: string;
+  readonly description?: string;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
   readonly capabilities: ModelCapabilities;
@@ -56,11 +57,18 @@ export interface CatalogCapableProvider extends LLMProvider {
 export interface ModelsDevModelEntry {
   readonly id?: string;
   readonly name?: string;
+  readonly description?: string;
   readonly reasoning?: boolean;
   readonly tool_call?: boolean;
   readonly attachment?: boolean;
+  readonly structured_output?: boolean;
+  readonly modalities?: {
+    readonly input?: readonly string[];
+    readonly output?: readonly string[];
+  };
   readonly limit?: {
     readonly context?: number;
+    readonly input?: number;
     readonly output?: number;
   };
 }

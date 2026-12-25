@@ -61,6 +61,7 @@ function applyAgentEvent(msg: AssistantMessage, event: string, d: any): Assistan
           truncated: d.truncated,
           spilledPath: d.spilled ? d.spilledPath : undefined,
           durationMs: d.durationMs,
+          media: d.media ?? t.media,
           status: d.isError ? 'error' : 'done',
         })),
       };
@@ -109,9 +110,11 @@ function applyAgentEvent(msg: AssistantMessage, event: string, d: any): Assistan
       const text =
         d.kind === 'model_fallback'
           ? `Switched to fallback model (${d.detail})`
-          : d.kind === 'max_tokens'
-            ? 'Reply hit the output limit, continuing'
-            : 'Context too long, compacting and retrying';
+          : d.kind === 'image_fallback'
+            ? `Image could not be analyzed — continuing with text (${d.detail ?? 'provider error'})`
+            : d.kind === 'max_tokens'
+              ? 'Reply hit the output limit, continuing'
+              : 'Context too long, compacting and retrying';
       return { ...msg, blocks: [...blocks, { kind: 'notice', text }] };
     }
     case 'agent.run_complete': {

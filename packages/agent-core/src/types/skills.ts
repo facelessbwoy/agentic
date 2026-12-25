@@ -10,6 +10,7 @@ import type { AgentTool } from './tools.js';
 export interface SkillFrontmatter {
   readonly name: string;
   readonly description: string;
+  readonly argumentHint?: string;
   readonly triggers?: readonly string[];
   readonly allowedTools?: readonly string[];
   readonly arguments?: readonly string[];
@@ -28,6 +29,8 @@ export interface SkillDefinition {
   readonly promptTemplate: string;
   /** Optional origin path or URI for debugging and reload support. */
   readonly source?: string;
+  /** Optional base directory containing `SKILL.md` and companion resources/scripts. */
+  readonly baseDir?: string;
 }
 
 export type McpTransportType = 'stdio' | 'sse' | 'streamable-http' | 'in-process';

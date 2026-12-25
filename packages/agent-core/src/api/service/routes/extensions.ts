@@ -5,6 +5,11 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  MARKETPLACE_SOURCE_IDS,
+  installSkillFromMarketplace,
+  type SkillMarketplaceSourceId,
+} from '../../../extensions/skills/marketplace.js';
 import { parseSkillMarkdown } from '../../../extensions/skills/parser.js';
 import type { WebhookHookManifestEntry } from '../../../extensions/plugins/loader.js';
 import type {
@@ -213,13 +218,16 @@ export async function handleListSkillsRoute(
   ctx: AgentApiServiceContext,
   corsHeaders: Readonly<Record<string, string>>,
 ): Promise<void> {
+  await ctx.engine.initializeWorkspace();
   const skills = ctx.engine.extensions.listSkills().map((s) => ({
     id: s.id,
     trigger: s.trigger,
     name: s.frontmatter.name,
     description: s.frontmatter.description,
+    argumentHint: s.frontmatter.argumentHint,
     tags: s.frontmatter.tags ?? [],
     source: s.source,
+    baseDir: s.baseDir,
   }));
 
   sendJson(res, 200, { object: 'list', data: skills }, corsHeaders);
@@ -270,4 +278,130 @@ export async function handleDeleteSkillRoute(
   }
 
   sendJson(res, 200, { deleted: true, id: skillId }, corsHeaders);
+}
+
+interface MarketplaceInstallBody {
+  readonly skillId?: string;
+  readonly source?: string;
+}
+
+function parseMarketplaceSourceParam(
+  raw: string | null | undefined,
+  allowAll: true,
+): 'all' | SkillMarketplaceSourceId;
+function parseMarketplaceSourceParam(
+  raw: string | null | undefined,
+  allowAll: false,
+): SkillMarketplaceSourceId;
+function parseMarketplaceSourceParam(
+  raw: string | null | undefined,
+  allowAll: boolean,
+): 'all' | SkillMarketplaceSourceId {
+  const normalized = (raw ?? (allowAll ? 'all' : '')).trim().toLowerCase();
+  if (allowAll && (!normalized || normalized === 'all')) {
+    return 'all';
+  }
+  if ((MARKETPLACE_SOURCE_IDS as readonly string[]).includes(normalized)) {
+    return normalized as SkillMarketplaceSourceId;
+  }
+  throw new ApiHttpError(
+    400,
+    `Invalid marketplace source "${raw ?? ''}". Expected ${allowAll ? 'all, ' : ''}product, claude, or openai.`,
+    { param: 'source', code: 'invalid_marketplace_source' },
+  );
+}
+
+export async function handleMarketplaceSearchRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  await ctx.engine.initializeWorkspace();
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const query = url.searchParams.get('q') ?? '';
+  const source = parseMarketplaceSourceParam(url.searchParams.get('source'), true);
+  const rawLimit = Number(url.searchParams.get('limit') ?? '12');
+  const limit = Number.isFinite(rawLimit) ? Math.min(30, Math.max(1, Math.floor(rawLimit))) : 12;
+
+  const installedNames = new Set<string>();
+  for (const s of ctx.engine.extensions.listSkills()) {
+    installedNames.add(s.id.toLowerCase());
+    installedNames.add(s.trigger.toLowerCase());
+    installedNames.add(s.frontmatter.name.toLowerCase());
+  }
+
+  const { skills, errors } = await ctx.engine.marketplace.search({
+    query,
+    source,
+    limit,
+    installedNames,
+  });
+
+  sendJson(
+    res,
+    200,
+    {
+      object: 'list',
+      query,
+      source,
+      data: skills,
+      errors,
+    },
+    corsHeaders,
+  );
+}
+
+export async function handleMarketplaceInstallRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  await ctx.engine.initializeWorkspace();
+  const body = await readJsonBody<MarketplaceInstallBody>(req, ctx.maxBodyBytes);
+  const skillId = body.skillId?.trim();
+  if (!skillId) {
+    throw new ApiHttpError(400, 'Marketplace install requires a non-empty "skillId".', {
+      param: 'skillId',
+      code: 'invalid_skill_id',
+    });
+  }
+  const source = parseMarketplaceSourceParam(body.source, false);
+
+  try {
+    const installed = await installSkillFromMarketplace({
+      marketplace: ctx.engine.marketplace,
+      skillId,
+      source,
+      env: ctx.engine.env,
+      extensions: ctx.engine.extensions,
+    });
+
+    sendJson(
+      res,
+      201,
+      {
+        installed: true,
+        source: installed.source,
+        baseDir: installed.installDir,
+        filesWritten: installed.filesWritten,
+        skill: {
+          id: installed.skill.id,
+          trigger: installed.skill.trigger,
+          name: installed.skill.frontmatter.name,
+          description: installed.skill.frontmatter.description,
+          argumentHint: installed.skill.frontmatter.argumentHint,
+          tags: installed.skill.frontmatter.tags ?? [],
+          source: installed.skill.source,
+          baseDir: installed.skill.baseDir,
+        },
+      },
+      corsHeaders,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const status = /not found/i.test(message) ? 404 : 400;
+    throw new ApiHttpError(status, message, { code: 'marketplace_install_failed' });
+  }
 }

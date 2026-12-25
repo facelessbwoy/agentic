@@ -1,0 +1,631 @@
+/**
+ * Blueprint-aligned attachment framing, `<system-reminder>` wrappers,
+ * structured Jupyter notebook rendering, base64 API size validation, and
+ * canonical attachment-to-`ContentBlock[]` normalization.
+ *
+ * Modeled directly on Claude Code's `normalizeAttachmentForAPI()` (`src/utils/messages.ts`),
+ * `generateFileAttachment()` / `tryGetPDFReference()` (`src/utils/attachments.ts`),
+ * `mapNotebookCellsToToolResult()` (`src/utils/notebook.ts`), and
+ * `validateImagesForAPI()` (`src/utils/imageValidation.ts`).
+ */
+
+import type {
+  ContentBlock,
+  DocumentContentBlock,
+  ImageContentBlock,
+  ImageMediaType,
+} from '../types/messages.js';
+
+export const SYSTEM_REMINDER_OPEN = '<system-reminder>';
+export const SYSTEM_REMINDER_CLOSE = '</system-reminder>';
+
+/** API safety-net limit checked against base64 string length (not decoded bytes). */
+export const API_IMAGE_MAX_BASE64_SIZE = 5 * 1024 * 1024;
+export const DEFAULT_MAX_PDF_PAGES_PER_REQUEST = 10;
+export const DEFAULT_MAX_DIR_ENTRIES = 100;
+
+export const FILE_UNCHANGED_STUB =
+  'File unchanged since last read. The content from the earlier read tool_result in this conversation is still current — refer to that instead of re-reading.';
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function isSystemReminderWrapped(text: string): boolean {
+  return text.startsWith(SYSTEM_REMINDER_OPEN);
+}
+
+/** Idempotently wraps system-injected attachment context in `<system-reminder>`. */
+export function wrapInSystemReminder(content: string): string {
+  const trimmed = content.trim();
+  if (!trimmed) return '';
+  if (isSystemReminderWrapped(trimmed)) {
+    return trimmed;
+  }
+  return `${SYSTEM_REMINDER_OPEN}\n${trimmed}\n${SYSTEM_REMINDER_CLOSE}`;
+}
+
+export function validateImageBase64Size(
+  base64Data: string,
+  maxBase64Bytes = API_IMAGE_MAX_BASE64_SIZE,
+): { valid: true } | { valid: false; message: string } {
+  if (base64Data.length <= maxBase64Bytes) {
+    return { valid: true };
+  }
+  return {
+    valid: false,
+    message:
+      `Image base64 size (${formatFileSize(base64Data.length)}) exceeds API limit (${formatFileSize(maxBase64Bytes)}). ` +
+      `Please resize the image before sending.`,
+  };
+}
+
+export function formatReadPdfSummary(params: {
+  readonly path: string;
+  readonly sizeBytes: number;
+  readonly pageCount?: number;
+}): string {
+  const pagePart =
+    params.pageCount !== undefined
+      ? `${params.pageCount} page${params.pageCount === 1 ? '' : 's'}, `
+      : '';
+  return `PDF file read: ${params.path} (${pagePart}${formatFileSize(params.sizeBytes)})`;
+}
+
+export function formatReadPdfPagesSummary(params: {
+  readonly path: string;
+  readonly renderedCount: number;
+  readonly startPage: number;
+  readonly endPage: number;
+  readonly totalPages: number;
+  readonly sizeBytes: number;
+  readonly isScanned?: boolean;
+}): string {
+  const label = params.isScanned ? 'scanned PDF' : 'PDF';
+  return `PDF pages extracted: ${params.renderedCount} page(s) from ${label} ${params.path} (pages ${params.startPage}-${params.endPage} of ${params.totalPages}, ${formatFileSize(params.sizeBytes)})`;
+}
+
+export function formatPdfReferenceNotice(params: {
+  readonly path: string;
+  readonly pageCount: number;
+  readonly sizeBytes: number;
+  readonly maxPagesPerRead?: number;
+  readonly initialEndPage?: number;
+}): string {
+  const maxPages = params.maxPagesPerRead ?? DEFAULT_MAX_PDF_PAGES_PER_REQUEST;
+  const nextStart = (params.initialEndPage ?? 0) + 1;
+  const nextEnd = Math.min(params.pageCount, nextStart + Math.min(4, maxPages - 1));
+  const followUp =
+    params.initialEndPage && params.initialEndPage < params.pageCount
+      ? ` Pages 1-${params.initialEndPage} are provided below; read subsequent ranges such as pages: "${nextStart}-${nextEnd}" as needed.`
+      : ' Start by reading the first few pages to understand the structure, then read more as needed.';
+  return (
+    `PDF file: ${params.path} (${params.pageCount} pages, ${formatFileSize(params.sizeBytes)}). ` +
+    `This PDF is too large to read all at once. You MUST use the read tool with the pages parameter ` +
+    `to read specific page ranges (e.g., pages: "1-5"). Do NOT call read without the pages parameter ` +
+    `or it will fail.${followUp} ` +
+    `Maximum ${maxPages} pages per request.`
+  );
+}
+
+export function formatTruncatedFileNotice(params: {
+  readonly path: string;
+  readonly shownLines?: number;
+  readonly maxChars?: number;
+}): string {
+  const scope =
+    params.shownLines !== undefined
+      ? `the first ${params.shownLines} lines`
+      : params.maxChars !== undefined
+        ? `the first ${params.maxChars.toLocaleString()} characters`
+        : 'a preview';
+  return (
+    `Note: The file ${params.path} was too large and has been truncated to ${scope}. ` +
+    `Don't tell the user about this truncation. Use read to read more of the file if you need.`
+  );
+}
+
+export function formatCompactFileReferenceNotice(path: string): string {
+  return (
+    `Note: ${path} was read before the last conversation was summarized, ` +
+    `but the contents are too large to include. Use read tool if you need to access it.`
+  );
+}
+
+export function formatEditedTextFileNotice(path: string, snippet: string): string {
+  return (
+    `Note: ${path} was modified, either by the user or by a linter. This change was intentional, ` +
+    `so make sure to take it into account as you proceed (ie. don't revert it unless the user asks you to). ` +
+    `Don't tell the user this, since they are already aware. Here are the relevant changes (shown with line numbers):\n${snippet}`
+  );
+}
+
+export function formatEmptyFileWarning(path?: string): string {
+  const prefix = path ? `(File is empty: ${path})\n` : '';
+  return `${prefix}${wrapInSystemReminder('Warning: the file exists but the contents are empty.')}`;
+}
+
+export function formatOffsetBeyondEofWarning(params: {
+  readonly path: string;
+  readonly startLine: number;
+  readonly totalLines: number;
+}): string {
+  return wrapInSystemReminder(
+    `Warning: the file exists but is shorter than the provided offset (${params.startLine}). The file has ${params.totalLines} lines (${params.path}).`,
+  );
+}
+
+export function formatImageUnsupportedModelReminder(label: string): string {
+  return wrapInSystemReminder(
+    `Image attachment "${label}" could not be included because the active model does not support vision input. ` +
+      `Let the user know clearly and suggest switching to a vision-capable model (or describing/pasting any text from the image).`,
+  );
+}
+
+export function formatImageUnavailableReminder(params: {
+  readonly label: string;
+  readonly path?: string;
+  readonly errorMessage: string;
+}): string {
+  const pathLine = params.path ? ` (saved at ${params.path})` : '';
+  return wrapInSystemReminder(
+    `Image attachment "${params.label}"${pathLine} could not be processed by the model provider on this turn.\n` +
+      `Provider error: ${params.errorMessage}\n` +
+      `Respond naturally and helpfully to the user: explain briefly that the image could not be analyzed right now ` +
+      `(mentioning the error clearly), suggest practical next steps (such as retrying shortly, resizing or re-uploading the image, ` +
+      `switching to another vision-capable model, or sharing a text description), and continue helping with the rest of their request.`,
+  );
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map((item) => (typeof item === 'string' ? item : String(item))).join('');
+  return '';
+}
+
+/**
+ * Formats a Jupyter notebook (`.ipynb`) into structured cell text mirroring
+ * Claude Code's `readNotebook` / `mapNotebookCellsToToolResult`, stripping
+ * bulky base64/binary outputs cleanly.
+ */
+export function formatNotebookCellsPreview(rawJson: string): {
+  readonly text: string;
+  readonly cellCount: number;
+  readonly strippedOutputs: number;
+} {
+  let strippedOutputs = 0;
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      metadata?: { language_info?: { name?: string } };
+      cells?: Array<{
+        id?: string;
+        cell_type?: string;
+        execution_count?: number | null;
+        source?: string[] | string;
+        outputs?: Array<{
+          output_type?: string;
+          name?: string;
+          text?: string[] | string;
+          ename?: string;
+          evalue?: string;
+          traceback?: string[];
+          data?: Record<string, unknown>;
+        }>;
+      }>;
+    };
+    if (!Array.isArray(parsed.cells)) {
+      return { text: rawJson, cellCount: 0, strippedOutputs: 0 };
+    }
+
+    const language = parsed.metadata?.language_info?.name ?? 'python';
+    const blocks: string[] = [];
+
+    for (let i = 0; i < parsed.cells.length; i++) {
+      const cell = parsed.cells[i]!;
+      const cellType = cell.cell_type ?? 'code';
+      const cellId = cell.id ?? `cell-${i + 1}`;
+      const execLabel =
+        cellType === 'code' && typeof cell.execution_count === 'number'
+          ? ` [${cell.execution_count}]`
+          : '';
+      const langLabel = cellType === 'code' ? ` (${language})` : '';
+      const source = toText(cell.source).replace(/\r\n/g, '\n').trimEnd();
+
+      const lines: string[] = [`<cell id="${cellId}" type="${cellType}">`];
+      lines.push(`Cell ${i + 1}${execLabel}${langLabel}:`);
+      lines.push(source || '(empty cell)');
+
+      if (Array.isArray(cell.outputs) && cell.outputs.length > 0) {
+        const outLines: string[] = [];
+        for (const out of cell.outputs) {
+          if (!out || typeof out !== 'object') continue;
+          if (out.output_type === 'stream') {
+            const text = toText(out.text).trimEnd();
+            if (text) outLines.push(`[${out.name ?? 'stdout'}] ${text}`);
+          } else if (out.output_type === 'error') {
+            const header = [out.ename, out.evalue].filter(Boolean).join(': ');
+            const tb = Array.isArray(out.traceback) ? `\n${out.traceback.join('\n')}` : '';
+            outLines.push(`[error] ${header}${tb}`);
+          } else if (out.data && typeof out.data === 'object') {
+            for (const [mime, value] of Object.entries(out.data)) {
+              const isBinaryMedia =
+                mime.startsWith('image/') ||
+                mime === 'application/pdf' ||
+                mime === 'application/octet-stream';
+              if (isBinaryMedia) {
+                const rawLen = typeof value === 'string' ? value.length : JSON.stringify(value).length;
+                strippedOutputs++;
+                outLines.push(`[${mime} output omitted — base64 output stripped, ${rawLen} chars]`);
+              } else if (mime === 'text/plain') {
+                const text = toText(value).trimEnd();
+                if (text) outLines.push(text);
+              }
+            }
+          }
+        }
+        if (outLines.length > 0) {
+          lines.push('Outputs:');
+          lines.push(...outLines);
+        }
+      }
+
+      lines.push('</cell>');
+      blocks.push(lines.join('\n'));
+    }
+
+    return {
+      text: blocks.join('\n\n'),
+      cellCount: parsed.cells.length,
+      strippedOutputs,
+    };
+  } catch {
+    return { text: rawJson, cellCount: 0, strippedOutputs: 0 };
+  }
+}
+
+export type HarnessAttachment =
+  | {
+      readonly type: 'file_text';
+      readonly path: string;
+      readonly displayName: string;
+      readonly sizeBytes: number;
+      readonly content?: string;
+      readonly totalLines?: number;
+      readonly truncated?: boolean;
+      readonly shownLines?: number;
+      readonly maxChars?: number;
+      readonly isEmpty?: boolean;
+    }
+  | {
+      readonly type: 'file_notebook';
+      readonly path: string;
+      readonly displayName: string;
+      readonly sizeBytes: number;
+      readonly formattedCells?: string;
+      readonly cellCount: number;
+      readonly strippedOutputs?: number;
+      readonly truncated?: boolean;
+      readonly maxChars?: number;
+    }
+  | {
+      readonly type: 'file_image';
+      readonly path: string;
+      readonly displayName: string;
+      readonly mimeType: ImageMediaType;
+      readonly sizeBytes: number;
+      readonly base64Data?: string;
+    }
+  | {
+      readonly type: 'file_pdf';
+      readonly path: string;
+      readonly displayName: string;
+      readonly sizeBytes: number;
+      readonly pageCount: number;
+      readonly document?: DocumentContentBlock;
+      readonly summary?: string;
+    }
+  | {
+      readonly type: 'pdf_pages';
+      readonly path: string;
+      readonly displayName: string;
+      readonly sizeBytes: number;
+      readonly pageCount: number;
+      readonly startPage: number;
+      readonly endPage: number;
+      readonly isScanned?: boolean;
+      readonly images?: readonly ImageContentBlock[];
+      readonly textFallback?: string;
+      readonly notice?: string;
+      readonly maxPagesPerRead?: number;
+    }
+  | {
+      readonly type: 'pdf_reference';
+      readonly path: string;
+      readonly displayName: string;
+      readonly sizeBytes: number;
+      readonly pageCount: number;
+      readonly initialEndPage?: number;
+      readonly maxPagesPerRead?: number;
+    }
+  | {
+      readonly type: 'directory';
+      readonly path: string;
+      readonly archivePath?: string;
+      readonly displayName: string;
+      readonly sizeBytes?: number;
+      readonly entries: readonly string[];
+      readonly maxEntries?: number;
+      readonly hint?: string;
+    }
+  | {
+      readonly type: 'compact_file_reference';
+      readonly path: string;
+    }
+  | {
+      readonly type: 'edited_text_file';
+      readonly path: string;
+      readonly snippet: string;
+    }
+  | {
+      readonly type: 'already_read_file';
+      readonly path: string;
+    };
+
+export interface NormalizeAttachmentOptions {
+  readonly visionEnabled?: boolean;
+  readonly pdfEnabled?: boolean;
+}
+
+/**
+ * Normalizes a single blueprint-style `HarnessAttachment` into canonical
+ * `ContentBlock[]`, wrapping all system-injected text inside `<system-reminder>`
+ * and preserving multimodal `image` / `document` blocks cleanly.
+ */
+export function normalizeAttachmentToBlocks(
+  attachment: HarnessAttachment,
+  options: NormalizeAttachmentOptions = {},
+): ContentBlock[] {
+  const visionEnabled = options.visionEnabled !== false;
+  const pdfEnabled = options.pdfEnabled !== false;
+
+  switch (attachment.type) {
+    case 'file_image': {
+      if (!visionEnabled || !attachment.base64Data) {
+        const reason = !visionEnabled
+          ? 'Active model does not support vision.'
+          : 'Image data unavailable inline; inspect with read if accessible.';
+        return [
+          {
+            type: 'text',
+            text: wrapInSystemReminder(
+              `Image file attached: ${attachment.displayName} (${attachment.mimeType}, ${formatFileSize(attachment.sizeBytes)}, path: ${attachment.path}). ${reason}`,
+            ),
+          },
+        ];
+      }
+      const sizeCheck = validateImageBase64Size(attachment.base64Data);
+      if (!sizeCheck.valid) {
+        return [
+          {
+            type: 'text',
+            text: wrapInSystemReminder(
+              `Image file attached: ${attachment.displayName} (path: ${attachment.path}). ${sizeCheck.message}`,
+            ),
+          },
+        ];
+      }
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(
+            `Image file read: ${attachment.displayName} (${attachment.mimeType}, ${formatFileSize(attachment.sizeBytes)}, path: ${attachment.path}). The image contents follow visually.`,
+          ),
+        },
+        {
+          type: 'image',
+          mimeType: attachment.mimeType,
+          data: attachment.base64Data,
+          label: attachment.displayName,
+          path: attachment.path,
+        },
+      ];
+    }
+
+    case 'file_pdf': {
+      const blocks: ContentBlock[] = [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(
+            [
+              formatReadPdfSummary({
+                path: attachment.path,
+                sizeBytes: attachment.sizeBytes,
+                pageCount: attachment.pageCount,
+              }),
+              attachment.summary ?? '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          ),
+        },
+      ];
+      if (attachment.document && pdfEnabled) {
+        blocks.push(attachment.document);
+      }
+      return blocks;
+    }
+
+    case 'pdf_pages': {
+      const blocks: ContentBlock[] = [];
+      const headerLines: string[] = [];
+      if (attachment.pageCount > (attachment.endPage - attachment.startPage + 1)) {
+        headerLines.push(
+          formatPdfReferenceNotice({
+            path: attachment.path,
+            pageCount: attachment.pageCount,
+            sizeBytes: attachment.sizeBytes,
+            maxPagesPerRead: attachment.maxPagesPerRead,
+            initialEndPage: attachment.endPage,
+          }),
+        );
+      }
+      if (attachment.images && attachment.images.length > 0 && visionEnabled) {
+        headerLines.push(
+          formatReadPdfPagesSummary({
+            path: attachment.path,
+            renderedCount: attachment.images.length,
+            startPage: attachment.startPage,
+            endPage: attachment.endPage,
+            totalPages: attachment.pageCount,
+            sizeBytes: attachment.sizeBytes,
+            isScanned: attachment.isScanned,
+          }),
+        );
+        blocks.push({ type: 'text', text: wrapInSystemReminder(headerLines.join('\n\n')) });
+        blocks.push(...attachment.images);
+        return blocks;
+      }
+      if (attachment.notice) headerLines.push(attachment.notice);
+      if (attachment.textFallback) headerLines.push(attachment.textFallback);
+      blocks.push({ type: 'text', text: wrapInSystemReminder(headerLines.join('\n\n')) });
+      return blocks;
+    }
+
+    case 'pdf_reference':
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(
+            formatPdfReferenceNotice({
+              path: attachment.path,
+              pageCount: attachment.pageCount,
+              sizeBytes: attachment.sizeBytes,
+              maxPagesPerRead: attachment.maxPagesPerRead,
+              initialEndPage: attachment.initialEndPage,
+            }),
+          ),
+        },
+      ];
+
+    case 'file_notebook': {
+      const header = `Jupyter notebook read: ${attachment.path} (${attachment.cellCount} cell${attachment.cellCount === 1 ? '' : 's'}, ${formatFileSize(attachment.sizeBytes)}${attachment.strippedOutputs ? `, ${attachment.strippedOutputs} binary output(s) stripped` : ''})`;
+      if (!attachment.formattedCells || attachment.truncated) {
+        const note = formatTruncatedFileNotice({
+          path: attachment.path,
+          maxChars: attachment.maxChars,
+        });
+        return [
+          {
+            type: 'text',
+            text: wrapInSystemReminder(`${header}\n\n${note}`),
+          },
+        ];
+      }
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(`${header}\n\n${attachment.formattedCells}`),
+        },
+      ];
+    }
+
+    case 'file_text': {
+      if (attachment.isEmpty) {
+        return [
+          {
+            type: 'text',
+            text: formatEmptyFileWarning(attachment.path),
+          },
+        ];
+      }
+      const header = `File attached: ${attachment.displayName} (${formatFileSize(attachment.sizeBytes)}${attachment.totalLines !== undefined ? `, ${attachment.totalLines} lines` : ''}, path: ${attachment.path})`;
+      if (attachment.truncated || attachment.content === undefined) {
+        const note = formatTruncatedFileNotice({
+          path: attachment.path,
+          shownLines: attachment.shownLines,
+          maxChars: attachment.maxChars,
+        });
+        return [
+          {
+            type: 'text',
+            text: wrapInSystemReminder(`${header}\n\n${note}`),
+          },
+        ];
+      }
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(`${header}\n\n${attachment.content}`),
+        },
+      ];
+    }
+
+    case 'directory': {
+      const maxEntries = attachment.maxEntries ?? DEFAULT_MAX_DIR_ENTRIES;
+      const truncated = attachment.entries.length > maxEntries;
+      const visible = attachment.entries.slice(0, maxEntries);
+      const list =
+        visible.length > 0
+          ? [
+              ...visible,
+              ...(truncated ? [`… and ${attachment.entries.length - maxEntries} more entries`] : []),
+            ].join('\n')
+          : '(directory is empty)';
+      const headerLines = [
+        attachment.archivePath
+          ? `Archive extracted: ${attachment.displayName}${attachment.sizeBytes !== undefined ? ` (${formatFileSize(attachment.sizeBytes)})` : ''} -> ${attachment.path} (${attachment.entries.length} file${attachment.entries.length === 1 ? '' : 's'}, staged at ${attachment.archivePath})`
+          : `Directory listing for ${attachment.path} (${attachment.entries.length} entries):`,
+        '',
+        list,
+        '',
+        attachment.hint ?? 'Use read, glob, or grep against these paths to inspect their contents.',
+      ];
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(headerLines.join('\n')),
+        },
+      ];
+    }
+
+    case 'compact_file_reference':
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(formatCompactFileReferenceNotice(attachment.path)),
+        },
+      ];
+
+    case 'edited_text_file':
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(
+            formatEditedTextFileNotice(attachment.path, attachment.snippet),
+          ),
+        },
+      ];
+
+    case 'already_read_file':
+      return [
+        {
+          type: 'text',
+          text: wrapInSystemReminder(`Note: ${attachment.path} — ${FILE_UNCHANGED_STUB}`),
+        },
+      ];
+  }
+}
+
+export function normalizeAttachmentsToBlocks(
+  attachments: readonly HarnessAttachment[],
+  options: NormalizeAttachmentOptions = {},
+): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+  for (const att of attachments) {
+    blocks.push(...normalizeAttachmentToBlocks(att, options));
+  }
+  return blocks;
+}

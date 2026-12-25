@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import {
-  Bot, Check, ChevronRight, CircleSlash, FilePen, FilePlus2, FileText, FolderSearch,
+  Bot, Check, ChevronRight, CircleSlash, Download, FilePen, FilePlus2, FileText, FolderSearch,
   Globe, Loader2, Plug, Search, Sparkles, Terminal, TextSearch, TriangleAlert, Wrench,
   type LucideIcon,
 } from 'lucide-react';
@@ -28,6 +28,16 @@ function describe({ name, input = {} }: ToolBlock): Meta {
     case 'web_fetch': return { icon: Globe, label: 'Fetch', summary: str(i.url) };
     case 'spawn_agent': return { icon: Bot, label: 'Delegate', summary: str(i.description) };
     case 'skill': return { icon: Sparkles, label: 'Skill', summary: str(i.name) };
+    case 'find_skills': return {
+      icon: Search,
+      label: 'Find skills',
+      summary: `${str(i.query) || 'featured'} (${str(i.source) || 'all'})`,
+    };
+    case 'install_skill': return {
+      icon: Download,
+      label: 'Install skill',
+      summary: `${str(i.skillId)} (${str(i.source)})`,
+    };
     default: {
       const mcp = name.startsWith('mcp');
       return { icon: mcp ? Plug : Wrench, label: name, summary: JSON.stringify(i).slice(0, 120) };
@@ -91,6 +101,17 @@ export const ToolCall = memo(function ToolCall({ tool }: { tool: ToolBlock }) {
         <Icon size={14} />
         <span className="tool-label">{label}</span>
         <span className="tool-summary">{summary}</span>
+        {tool.media?.renderedPages ? (
+          <span className="pill-tag">
+            {tool.media.renderedPages}p img{tool.media.pageCount ? ` / ${tool.media.pageCount}p` : ''}
+          </span>
+        ) : tool.media?.pageCount ? (
+          <span className="pill-tag">
+            {tool.media.pageCount}p{tool.media.pathway === 'native_document' ? ' PDF' : ' text'}
+          </span>
+        ) : tool.media?.imageCount ? (
+          <span className="pill-tag">{tool.media.imageCount} img</span>
+        ) : null}
         {tool.durationMs !== undefined && (
           <span className="tool-time">
             {tool.durationMs < 1000 ? `${tool.durationMs}ms` : `${(tool.durationMs / 1000).toFixed(1)}s`}

@@ -47,6 +47,24 @@ export interface OpenAICustomAgentInput {
   readonly skills?: readonly string[];
 }
 
+export type UploadedFileCategory = 'image' | 'pdf' | 'text' | 'zip';
+
+export interface UploadedFileRef {
+  readonly id: string;
+  readonly filename: string;
+  readonly originalName: string;
+  readonly path: string;
+  readonly mimeType: string;
+  readonly category: UploadedFileCategory;
+  readonly formatLabel: string;
+  readonly sizeBytes: number;
+  readonly uploadedAt: number;
+  readonly pageCount?: number;
+  readonly isScanned?: boolean;
+  readonly extractedDir?: string;
+  readonly extractedFiles?: readonly string[];
+}
+
 export interface OpenAIChatCompletionRequest {
   readonly model: string;
   readonly messages: readonly OpenAIChatMessage[];
@@ -65,6 +83,7 @@ export interface OpenAIChatCompletionRequest {
   readonly custom_agents?: readonly OpenAICustomAgentInput[];
   readonly max_turns?: number;
   readonly fallback_model?: string;
+  readonly attachments?: readonly UploadedFileRef[];
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -132,6 +151,7 @@ export interface OpenAIModelObject {
   readonly owned_by: string;
   readonly provider: string;
   readonly display_name: string;
+  readonly description?: string;
   readonly context_window?: number;
   readonly max_output_tokens?: number;
   readonly capabilities: {

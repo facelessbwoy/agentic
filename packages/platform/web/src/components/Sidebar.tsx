@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { BookOpen, Loader2, Moon, Puzzle, Search, Settings, SquarePen, Sun, Terminal, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { BookOpen, Check, Loader2, Moon, Puzzle, Search, Settings, SquarePen, Sun, Terminal, Trash2 } from 'lucide-react';
 import type { Session } from '../lib/types.ts';
 
 interface Props {
@@ -26,6 +26,12 @@ function group(time: number): string {
 
 export function Sidebar(props: Props) {
   const [query, setQuery] = useState('');
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!confirmId) return;
+    const t = setTimeout(() => setConfirmId(null), 3000);
+    return () => clearTimeout(t);
+  }, [confirmId]);
   const list = props.sessions
     .filter((s) => s.messages.length > 0 && s.title.toLowerCase().includes(query.toLowerCase()))
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -58,8 +64,27 @@ export function Sidebar(props: Props) {
               </button>
               {props.running.has(s.id) ? (
                 <Loader2 size={13} className="spin" aria-label="Running" />
+              ) : confirmId === s.id ? (
+                <button
+                  type="button"
+                  className="icon-btn small bad"
+                  style={{ opacity: 1 }}
+                  aria-label={`Confirm delete ${s.title}`}
+                  title="Click again to delete"
+                  onClick={() => {
+                    setConfirmId(null);
+                    props.onDelete(s.id);
+                  }}
+                >
+                  <Check size={13} />
+                </button>
               ) : (
-                <button type="button" className="icon-btn small" aria-label={`Delete ${s.title}`} onClick={() => confirm(`Delete "${s.title}"?`) && props.onDelete(s.id)}>
+                <button
+                  type="button"
+                  className="icon-btn small"
+                  aria-label={`Delete ${s.title}`}
+                  onClick={() => setConfirmId(s.id)}
+                >
                   <Trash2 size={13} />
                 </button>
               )}

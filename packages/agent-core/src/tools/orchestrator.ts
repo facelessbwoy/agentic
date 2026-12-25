@@ -257,6 +257,8 @@ async function executeSingleCall(
         name: call.name,
         content: rawExecution.content,
         isError: rawExecution.isError === true,
+        images: rawExecution.images,
+        documents: rawExecution.documents,
         metadata: rawExecution.metadata,
       };
       const postOutcome = await options.hookRunner.runPostToolUse({
@@ -305,6 +307,8 @@ async function executeSingleCall(
     const result = formatToolResult(call.id, call.name, {
       content: spillResult.content,
       isError: rawExecution.isError,
+      images: rawExecution.images,
+      documents: rawExecution.documents,
       metadata,
     });
     const message = createToolMessage(result, { metadata });

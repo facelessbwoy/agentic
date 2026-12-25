@@ -8,7 +8,14 @@
  * - `CheckpointStore` & `queryLoop` (Phase 5B)
  */
 
-import { ExtensionRegistry } from '../extensions/index.js';
+import {
+  DEFAULT_PRODUCT_SKILL_IDS,
+  ExtensionRegistry,
+  SkillMarketplaceRegistry,
+  createFindSkillsTool,
+  createInstallSkillTool,
+  getBuiltInProductSkill,
+} from '../extensions/index.js';
 import type { HookRunner } from '../extensions/hooks/runner.js';
 import type { AutoDreamResult } from '../memory/dream/autoDream.js';
 import { EnvMemoryStore, MemoryManager } from '../memory/index.js';
@@ -21,6 +28,7 @@ import type { ModelCatalog, ProviderRegistry } from '../providers/index.js';
 import {
   createTextMessage,
   extractTextContent,
+  type ContentBlock,
   type Message,
 } from '../types/messages.js';
 import type { ReasoningEffort } from '../types/providers.js';
@@ -47,6 +55,9 @@ export interface AgentEngineOptions {
   readonly catalog?: ModelCatalog;
   readonly toolRegistry: ToolRegistry;
   readonly extensions?: ExtensionRegistry;
+  readonly marketplace?: SkillMarketplaceRegistry;
+  /** Pre-install default native product skills (e.g., `platform-guide`) on initializeWorkspace (default: true). */
+  readonly installDefaultProductSkills?: boolean;
   readonly hookRunner?: HookRunner;
   readonly memoryManager?: MemoryManager;
   readonly env: ExecutionEnvironment;
@@ -94,6 +105,7 @@ export interface AgentRunParams {
 
 export interface AgentResumeParams extends Omit<AgentRunParams, 'sessionId' | 'input'> {
   readonly overrideInput?: string;
+  readonly overrideContent?: readonly ContentBlock[];
 }
 
 function mapSessionEndReason(
@@ -117,6 +129,7 @@ export class AgentEngine {
   public readonly catalog: ModelCatalog;
   public readonly toolRegistry: ToolRegistry;
   public readonly extensions: ExtensionRegistry;
+  public readonly marketplace: SkillMarketplaceRegistry;
   public readonly hookRunner: HookRunner;
   public readonly memoryManager: MemoryManager;
   public readonly env: ExecutionEnvironment;
@@ -136,6 +149,7 @@ export class AgentEngine {
         toolRegistry: options.toolRegistry,
         hookRunner: options.hookRunner,
       });
+    this.marketplace = options.marketplace ?? SkillMarketplaceRegistry.createDefault();
     this.hookRunner = options.hookRunner ?? this.extensions.hooks;
     this.env = options.env;
     this.stateEnv = options.stateEnv ?? new InMemoryExecutionEnvironment({ cwd: '/harness-state' });
@@ -150,8 +164,24 @@ export class AgentEngine {
       await this.extensions.loadSkillsFromEnvironment(this.env);
       await this.extensions.loadPluginsFromEnvironment(this.env);
     }
-    if (this.extensions.listSkills().length > 0 && !this.toolRegistry.has('skill')) {
+    if (this.options.installDefaultProductSkills !== false) {
+      for (const id of DEFAULT_PRODUCT_SKILL_IDS) {
+        if (!this.extensions.getSkill(id)) {
+          const entry = getBuiltInProductSkill(id);
+          if (entry) {
+            this.extensions.registerSkill(entry.definition);
+          }
+        }
+      }
+    }
+    if (!this.toolRegistry.has('skill')) {
       this.extensions.registerSkillTool(this.toolRegistry);
+    }
+    if (!this.toolRegistry.has('find_skills')) {
+      this.toolRegistry.register(createFindSkillsTool(this.marketplace, this.extensions));
+    }
+    if (!this.toolRegistry.has('install_skill')) {
+      this.toolRegistry.register(createInstallSkillTool(this.marketplace, this.extensions));
     }
     this.workspaceLoaded = true;
   }
@@ -190,15 +220,22 @@ export class AgentEngine {
 
     if (this.memoryManager) {
       const memSection = await this.memoryManager.getPromptSection();
-      if (memSection) {
-        builder.addSection(memSection);
-      }
+      builder.addSection(memSection);
     }
 
-    const skillCatalog = this.extensions.getSkillCatalog();
-    if (skillCatalog.length > 0) {
-      builder.setSkillsCatalog(skillCatalog);
-    }
+    builder.setPluginsStatus(
+      this.extensions.listPlugins().map((p) => ({
+        id: p.id,
+        name: p.name,
+        version: p.version,
+        description: p.description,
+        mcpServerCount: p.mcpServers?.length ?? 0,
+        skillsCount: p.skills?.length ?? 0,
+        agentsCount: p.agents?.length ?? 0,
+      })),
+    );
+
+    builder.setSkillsCatalog(this.extensions.getSkillCatalog());
 
     if (additionalSystemPrompt && additionalSystemPrompt.trim().length > 0) {
       builder.addSection({
@@ -411,17 +448,29 @@ export class AgentEngine {
       );
     }
 
-    const resumedState: LoopState = overrideInput
-      ? {
-          ...saved,
-          messages: [
-            ...saved.messages,
-            createTextMessage('user', overrideInput, {
-              timestamp: this.options.deps?.now?.() ?? Date.now(),
-            }),
-          ],
-        }
-      : saved;
+    const nowTs = this.options.deps?.now?.() ?? Date.now();
+    const resumedState: LoopState =
+      params.overrideContent && params.overrideContent.length > 0
+        ? {
+            ...saved,
+            messages: [
+              ...saved.messages,
+              {
+                role: 'user',
+                content: [...params.overrideContent],
+                timestamp: nowTs,
+              },
+            ],
+          }
+        : overrideInput
+          ? {
+              ...saved,
+              messages: [
+                ...saved.messages,
+                createTextMessage('user', overrideInput, { timestamp: nowTs }),
+              ],
+            }
+          : saved;
 
     return yield* this.executeState(resumedState, {
       modelTarget,

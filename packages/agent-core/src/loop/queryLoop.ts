@@ -12,6 +12,7 @@ import type { HookRunner } from '../extensions/hooks/runner.js';
 import type { AutoCompactResult } from '../memory/compaction/autoCompact.js';
 import type { MicroCompactOptions } from '../memory/compaction/microCompact.js';
 import type { MemoryManager } from '../memory/index.js';
+import { formatImageUnavailableReminder } from '../prompts/attachments.js';
 import {
   DEFAULT_MAX_RETRIES,
   accumulateUsage,
@@ -39,7 +40,12 @@ import type { OutputSpillOptions } from '../tools/outputSpill.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import { createProductionLoopDeps, type LoopDeps } from './deps.js';
 
-export const DEFAULT_MAX_TURNS = 25;
+/**
+ * Matches the blueprint's 200-turn safety ceiling (`forkSubagent.ts` /
+ * `DEFAULT_SUBAGENT_MAX_TURNS`) so multi-step interactive sessions are not
+ * prematurely cut off at 25 turns while keeping a finite runaway guard.
+ */
+export const DEFAULT_MAX_TURNS = 200;
 export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
 export const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3;
@@ -90,7 +96,7 @@ export type LoopEvent =
     }
   | {
       readonly type: 'recovery';
-      readonly kind: 'max_tokens' | 'reactive_compact' | 'model_fallback';
+      readonly kind: 'max_tokens' | 'reactive_compact' | 'model_fallback' | 'image_fallback';
       readonly attempt: number;
       readonly detail?: string;
     }
@@ -192,6 +198,107 @@ function totalTokensFromUsage(usage: UsageMetrics): number {
   return usage.totalTokens ?? usage.inputTokens + usage.outputTokens;
 }
 
+function hasImageContent(messages: readonly Message[]): boolean {
+  for (const msg of messages) {
+    for (const block of msg.content) {
+      if (block.type === 'image') return true;
+      if (block.type === 'tool_result' && block.images && block.images.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isImageOrSafetyProviderError(err: NormalizedProviderError): boolean {
+  if (err.code === 'authentication' || err.code === 'model_not_found' || err.code === 'aborted') {
+    return false;
+  }
+  const msg = err.message.toLowerCase();
+  if (
+    msg.includes('safety screening') ||
+    msg.includes('content safety') ||
+    msg.includes('safety filter') ||
+    msg.includes('content filter') ||
+    msg.includes('content_filter') ||
+    msg.includes('moderation') ||
+    msg.includes('image_url') ||
+    msg.includes('inlinedata') ||
+    msg.includes('inline_data') ||
+    msg.includes('multimodal') ||
+    /image.*(not support|unsupported|invalid|cannot|unable|disabled|failed|unavailable|rejected|too large|modality)/i.test(
+      err.message,
+    ) ||
+    /vision.*(not support|unsupported|disabled|unavailable)/i.test(err.message)
+  ) {
+    return true;
+  }
+  // When image blocks are present, recover from request/media/upstream failures
+  // so the user still gets a helpful response instead of a dead turn.
+  return (
+    err.code === 'invalid_request' ||
+    err.code === 'server_error' ||
+    err.statusCode === 400 ||
+    err.statusCode === 415 ||
+    err.statusCode === 422 ||
+    err.statusCode === 500 ||
+    err.statusCode === 502 ||
+    err.statusCode === 503
+  );
+}
+
+function replaceImagesWithReminders(
+  messages: readonly Message[],
+  errorMessage: string,
+): { readonly messages: Message[]; readonly strippedCount: number } {
+  let strippedCount = 0;
+  const updated = messages.map((msg): Message => {
+    let changed = false;
+    const nextContent: ContentBlock[] = [];
+    for (const block of msg.content) {
+      if (block.type === 'image') {
+        changed = true;
+        strippedCount++;
+        nextContent.push({
+          type: 'text',
+          text: formatImageUnavailableReminder({
+            label: block.label ?? block.path ?? block.mimeType,
+            path: block.path,
+            errorMessage,
+          }),
+        });
+        continue;
+      }
+      if (block.type === 'tool_result' && block.images && block.images.length > 0) {
+        changed = true;
+        strippedCount += block.images.length;
+        const reminders = block.images.map((img) =>
+          formatImageUnavailableReminder({
+            label: img.label ?? img.path ?? img.mimeType,
+            path: img.path,
+            errorMessage,
+          }),
+        );
+        const existingText =
+          typeof block.content === 'string'
+            ? block.content
+            : block.content.map((b) => b.text).join('');
+        nextContent.push({
+          ...block,
+          content: existingText
+            ? `${existingText}\n\n${reminders.join('\n\n')}`
+            : reminders.join('\n\n'),
+          images: undefined,
+        });
+        continue;
+      }
+      nextContent.push(block);
+    }
+    return changed ? { ...msg, content: nextContent } : msg;
+  });
+  return { messages: updated, strippedCount };
+}
+
 export async function* queryLoop(
   params: QueryLoopParams,
 ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
@@ -205,6 +312,7 @@ export async function* queryLoop(
 
   let activeTarget = params.modelTarget;
   let hasSwitchedToFallback = false;
+  let hasAttemptedImageFallback = false;
   let maxOutputTokensRecoveryCount = 0;
   let hasAttemptedReactiveCompact = false;
   let transientRetryCount = 0;
@@ -520,6 +628,33 @@ export async function* queryLoop(
           detail: `${previousTarget} -> ${activeTarget}: ${providerError.message}`,
         };
         continue;
+      }
+
+      // If this turn contains image attachment(s) and the provider failed (e.g.
+      // content safety screening unavailable, vision unsupported, or media error),
+      // replace image blocks with <system-reminder> guidance once so the LLM can
+      // explain what happened and suggest next steps instead of killing the turn.
+      if (
+        !hasAttemptedImageFallback &&
+        hasImageContent(state.messages) &&
+        isImageOrSafetyProviderError(providerError)
+      ) {
+        hasAttemptedImageFallback = true;
+        transientRetryCount = 0;
+        const replaced = replaceImagesWithReminders(state.messages, providerError.message);
+        if (replaced.strippedCount > 0) {
+          state = {
+            ...state,
+            messages: replaced.messages,
+          };
+          yield {
+            type: 'recovery',
+            kind: 'image_fallback',
+            attempt: 1,
+            detail: `${providerError.message} (${replaced.strippedCount} image${replaced.strippedCount === 1 ? '' : 's'} replaced with reminder)`,
+          };
+          continue;
+        }
       }
 
       const done = await finish('error', providerError.message);

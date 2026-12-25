@@ -34,7 +34,150 @@ import {
 export interface OpenAICompatRawModel {
   readonly id: string;
   readonly owned_by?: string;
+  readonly name?: string;
+  readonly display_name?: string;
+  readonly displayName?: string;
+  readonly description?: string;
+  readonly context_window?: number;
+  readonly context_length?: number;
+  readonly max_context_length?: number;
+  readonly max_model_len?: number;
+  readonly max_output_tokens?: number;
+  readonly max_completion_tokens?: number;
+  readonly input_modalities?: readonly string[];
+  readonly modalities?: { readonly input?: readonly string[]; readonly output?: readonly string[] };
+  readonly architecture?: {
+    readonly input_modalities?: readonly string[];
+    readonly output_modalities?: readonly string[];
+    readonly modality?: string;
+  };
+  readonly supported_parameters?: readonly string[];
+  readonly capabilities?: {
+    readonly reasoning?: boolean;
+    readonly thinking?: boolean;
+    readonly tool_call?: boolean;
+    readonly toolCall?: boolean;
+    readonly function_calling?: boolean;
+    readonly vision?: boolean;
+    readonly image?: boolean;
+    readonly structured_output?: boolean;
+    readonly structuredOutput?: boolean;
+  };
+  readonly top_provider?: {
+    readonly context_length?: number;
+    readonly max_completion_tokens?: number;
+  };
   readonly [key: string]: unknown;
+}
+
+function asPositiveInt(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
+}
+
+function hasImageModality(entry: OpenAICompatRawModel): boolean | undefined {
+  const lists = [
+    entry.input_modalities,
+    entry.modalities?.input,
+    entry.architecture?.input_modalities,
+  ];
+  for (const list of lists) {
+    if (Array.isArray(list) && list.length > 0) {
+      return list.some((m) => typeof m === 'string' && /image|vision|multimodal/i.test(m));
+    }
+  }
+  if (typeof entry.architecture?.modality === 'string' && entry.architecture.modality.includes('->')) {
+    const inputSide = entry.architecture.modality.split('->')[0] ?? '';
+    return /image|vision/i.test(inputSide);
+  }
+  return undefined;
+}
+
+/**
+ * Extracts real provider-reported metadata fields from OpenAI-compatible
+ * `GET /models` entries (NVIDIA NIM, OpenAI, OpenRouter, vLLM, Groq, Ollama).
+ */
+export function extractOpenAICompatModelMetadata(
+  entry: OpenAICompatRawModel,
+  defaults: { readonly reasoning: boolean; readonly toolCall: boolean },
+): Omit<ModelInfo, 'provider'> {
+  const displayName =
+    (typeof entry.display_name === 'string' && entry.display_name.trim()) ||
+    (typeof entry.displayName === 'string' && entry.displayName.trim()) ||
+    (typeof entry.name === 'string' && entry.name.trim()) ||
+    entry.id;
+
+  const description =
+    typeof entry.description === 'string' && entry.description.trim()
+      ? entry.description.trim()
+      : undefined;
+
+  const contextWindow =
+    asPositiveInt(entry.context_window) ??
+    asPositiveInt(entry.context_length) ??
+    asPositiveInt(entry.max_context_length) ??
+    asPositiveInt(entry.max_model_len) ??
+    asPositiveInt(entry.top_provider?.context_length);
+
+  const maxOutputTokens =
+    asPositiveInt(entry.max_output_tokens) ??
+    asPositiveInt(entry.max_completion_tokens) ??
+    asPositiveInt(entry.top_provider?.max_completion_tokens);
+
+  const caps = entry.capabilities;
+  const supportedParams = Array.isArray(entry.supported_parameters)
+    ? entry.supported_parameters.filter((p): p is string => typeof p === 'string')
+    : undefined;
+
+  const reasoning =
+    typeof caps?.reasoning === 'boolean'
+      ? caps.reasoning
+      : typeof caps?.thinking === 'boolean'
+        ? caps.thinking
+        : supportedParams
+          ? supportedParams.some((p) => p === 'reasoning' || p === 'include_reasoning')
+          : defaults.reasoning;
+
+  const toolCall =
+    typeof caps?.tool_call === 'boolean'
+      ? caps.tool_call
+      : typeof caps?.toolCall === 'boolean'
+        ? caps.toolCall
+        : typeof caps?.function_calling === 'boolean'
+          ? caps.function_calling
+          : supportedParams
+            ? supportedParams.includes('tools') || supportedParams.includes('tool_choice')
+            : defaults.toolCall;
+
+  const vision =
+    typeof caps?.vision === 'boolean'
+      ? caps.vision
+      : typeof caps?.image === 'boolean'
+        ? caps.image
+        : hasImageModality(entry);
+
+  const structuredOutput =
+    typeof caps?.structured_output === 'boolean'
+      ? caps.structured_output
+      : typeof caps?.structuredOutput === 'boolean'
+        ? caps.structuredOutput
+        : supportedParams?.includes('structured_outputs')
+          ? true
+          : undefined;
+
+  return {
+    id: entry.id,
+    displayName,
+    ...(description ? { description } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    capabilities: {
+      reasoning,
+      toolCall,
+      ...(vision !== undefined ? { vision } : {}),
+      ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+    },
+    raw: entry,
+  };
 }
 
 export abstract class OpenAICompatBase implements CatalogCapableProvider {
@@ -80,14 +223,8 @@ export abstract class OpenAICompatBase implements CatalogCapableProvider {
   /** Hook overridden by vendors to normalize entries returned by `GET /models`. */
   protected parseModelEntry(entry: OpenAICompatRawModel): ModelInfo {
     return {
-      id: entry.id,
+      ...extractOpenAICompatModelMetadata(entry, { reasoning: false, toolCall: true }),
       provider: this.id,
-      displayName: entry.id,
-      capabilities: {
-        reasoning: false,
-        toolCall: true,
-      },
-      raw: entry,
     };
   }
 
@@ -97,7 +234,9 @@ export abstract class OpenAICompatBase implements CatalogCapableProvider {
   }
 
   public buildRequestBody(params: LLMStreamParams): OpenAIChatRequestBody {
-    const base = buildBaseOpenAIRequestBody(params);
+    const info = this.config.resolveModelInfo?.(this.id, params.config.model);
+    const visionEnabled = info?.capabilities.vision !== false;
+    const base = buildBaseOpenAIRequestBody(params, { visionEnabled });
     const reasoningEnabled = this.resolveReasoningEnabled(params);
     return this.customizeRequestBody(base, params, reasoningEnabled);
   }

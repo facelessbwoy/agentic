@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, Square, X } from 'lucide-react';
-import type { Model, ReasoningEffort, Skill } from '../lib/types.ts';
+import { ArrowUp, ChevronDown, CircleAlert, Loader2, Paperclip, Square, X } from 'lucide-react';
+import type { Model, ReasoningEffort, Skill, UploadedFileRef } from '../lib/types.ts';
+import { AttachmentChip } from './AttachmentChip.tsx';
 
 const EFFORTS: ReasoningEffort[] = ['auto', 'none', 'low', 'medium', 'high'];
 
@@ -74,15 +75,22 @@ interface Props {
   running: boolean;
   queued: { id: string; text: string }[];
   onUnqueue: (id: string) => void;
-  onSend: (text: string) => void;
+  onSend: (text: string, attachments?: UploadedFileRef[]) => void;
   onStop: () => void;
   disabled: boolean;
+  attachments: UploadedFileRef[];
+  uploading: boolean;
+  uploadError: string;
+  onPickFiles: (files: File[]) => void;
+  onRemoveAttachment: (file: UploadedFileRef) => void;
+  onDismissUploadError: () => void;
 }
 
 export function Composer(props: Props) {
   const [text, setText] = useState('');
   const [highlight, setHighlight] = useState(0);
   const area = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   // "/name" at the start of the box suggests registered skills.
   const slash = text.match(/^\/(\S*)$/)?.[1];
@@ -104,10 +112,12 @@ export function Composer(props: Props) {
     area.current?.focus();
   };
 
+  const canSend = Boolean(text.trim() || props.attachments.length > 0) && !props.disabled && !props.uploading;
+
   const submit = () => {
     const value = text.trim();
-    if (!value || props.disabled) return;
-    props.onSend(value);
+    if (!canSend) return;
+    props.onSend(value, props.attachments.length > 0 ? props.attachments : undefined);
     setText('');
   };
 
@@ -153,6 +163,8 @@ export function Composer(props: Props) {
               <li key={s.id}>
                 <button type="button" className={n === highlight ? 'selected' : ''} onClick={() => pick(s)}>
                   <strong>/{s.trigger}</strong>
+                  {s.source && <span className="pill-tag">{s.source}</span>}
+                  {s.argumentHint && <code className="muted">{s.argumentHint}</code>}
                   <span className="tool-summary">{s.description}</span>
                 </button>
               </li>
@@ -160,17 +172,65 @@ export function Composer(props: Props) {
           </ul>
         )}
 
+        {props.uploadError && (
+          <div className="banner bad upload-err" role="alert">
+            <CircleAlert size={14} />
+            <span>{props.uploadError}</span>
+            <button type="button" className="icon-btn small" aria-label="Dismiss error" onClick={props.onDismissUploadError}>
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
         <div className="composer">
+          {(props.attachments.length > 0 || props.uploading) && (
+            <div className="att-row">
+              {props.attachments.map((file) => (
+                <AttachmentChip
+                  key={file.id}
+                  file={file}
+                  onRemove={() => props.onRemoveAttachment(file)}
+                />
+              ))}
+              {props.uploading && (
+                <span className="att-chip muted">
+                  <Loader2 size={12} className="spin" />
+                  <span>Uploading…</span>
+                </span>
+              )}
+            </div>
+          )}
           <textarea
             ref={area}
             rows={1}
             value={text}
             aria-label="Message the agent"
-            placeholder={props.running ? 'Add a follow-up to the queue' : 'Ask the agent to do something, or type / for skills'}
+            placeholder={props.running ? 'Add a follow-up to the queue' : 'Ask the agent to do something, attach files, or type / for skills'}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={onKeyDown}
           />
           <div className="composer-bar">
+            <input
+              ref={fileInput}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                if (picked.length > 0) props.onPickFiles(picked);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Attach files"
+              title="Attach files (images, PDF, code, CSV, notebook, ZIP)"
+              disabled={props.uploading}
+              onClick={() => fileInput.current?.click()}
+            >
+              <Paperclip size={15} />
+            </button>
             <ModelPicker models={props.models} value={props.model} onChange={props.onModel} />
             <label className="chip">
               <span>Reasoning</span>
@@ -186,7 +246,7 @@ export function Composer(props: Props) {
                 <Square size={13} fill="currentColor" />
               </button>
             )}
-            <button type="button" className="send" aria-label={props.running ? 'Queue message' : 'Send'} disabled={!text.trim() || props.disabled} onClick={submit}>
+            <button type="button" className="send" aria-label={props.running ? 'Queue message' : 'Send'} disabled={!canSend} onClick={submit}>
               <ArrowUp size={16} />
             </button>
           </div>

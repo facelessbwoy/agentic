@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ChevronRight, CircleAlert, Info, Play, RotateCcw } from 'lucide-react';
 import type { AssistantMessage, Block, Session } from '../lib/types.ts';
+import { AttachmentChip } from './AttachmentChip.tsx';
 import { CopyButton, Markdown } from './Markdown.tsx';
 import { ToolCall } from './ToolCall.tsx';
 
@@ -150,8 +151,15 @@ export function Thread({ session, onSend, onResume }: Props) {
           session.messages.map((m, n) => {
             if (m.role === 'user') {
               return (
-                <div className="user" key={m.id}>
-                  {m.text}
+                <div className="user-wrap" key={m.id}>
+                  {m.attachments && m.attachments.length > 0 && (
+                    <div className="user-atts">
+                      {m.attachments.map((file) => (
+                        <AttachmentChip key={file.id} file={file} />
+                      ))}
+                    </div>
+                  )}
+                  {m.text && <div className="user">{m.text}</div>}
                 </div>
               );
             }

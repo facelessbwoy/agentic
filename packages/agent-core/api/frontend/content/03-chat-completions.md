@@ -24,7 +24,7 @@ Executes an autonomous Think–Act–Observe–Repeat (`queryLoop`) turn sequenc
 | `session_id` | `string` | No | Enables automatic checkpoint save & continuation across requests |
 | `include_agent_events` | `boolean` | No | Emit named `event: agent.*` SSE frames alongside OpenAI chunks |
 | `custom_agents` | `AgentInput[]` | No | Ephemeral sub-agent definitions scoped to this request |
-| `max_turns` | `number` | No | Upper bound on tool/model iterations for this run |
+| `max_turns` | `number` | No | Upper bound on tool/model iterations for this run (default `200`) |
 
 ## Request & Response Examples
 

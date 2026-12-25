@@ -3,12 +3,13 @@ import { PanelLeft, PanelRight } from 'lucide-react';
 import { Composer } from './components/Composer.tsx';
 import { Details } from './components/Details.tsx';
 import { ExtensionsDialog } from './components/ExtensionsDialog.tsx';
+import { FileDropzone } from './components/FileDropzone.tsx';
 import { SettingsDialog } from './components/SettingsDialog.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { Thread } from './components/Thread.tsx';
-import { getHealth, listModels, listPlugins, listSkills, setApiKey } from './lib/api.ts';
+import { deleteFile, getHealth, listModels, listPlugins, listSkills, setApiKey, uploadFile } from './lib/api.ts';
 import { loadSettings, loadTheme, saveSettings, saveTheme } from './lib/storage.ts';
-import type { Health, Model, Plugin, Settings, Skill } from './lib/types.ts';
+import type { Health, Model, Plugin, Settings, Skill, UploadedFileRef } from './lib/types.ts';
 import { useChat } from './lib/useChat.ts';
 import './styles/app.css';
 
@@ -28,7 +29,50 @@ export default function App() {
   const [dialog, setDialog] = useState<'settings' | 'extensions' | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [attachments, setAttachments] = useState<UploadedFileRef[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
   const chat = useChat(settings);
+
+  const handleUploadFiles = useCallback(async (files: File[]) => {
+    if (files.length === 0) return;
+    setUploadError('');
+    setUploading(true);
+    const errors: string[] = [];
+    const added: UploadedFileRef[] = [];
+    try {
+      for (const file of files) {
+        try {
+          const uploaded = await uploadFile(file);
+          const previewUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
+          added.push(previewUrl ? { ...uploaded, previewUrl } : uploaded);
+        } catch (err) {
+          errors.push(`${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (errors.length > 0) setUploadError(errors.join(' '));
+    } finally {
+      setUploading(false);
+    }
+  }, []);
+
+  const handleRemoveAttachment = useCallback((target: UploadedFileRef) => {
+    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    setAttachments((prev) => prev.filter((item) => item.id !== target.id));
+    void deleteFile(target.filename).catch(() => undefined);
+  }, []);
+
+  const handleSend = useCallback(
+    (text: string, sentAttachments?: UploadedFileRef[]) => {
+      chat.send(text, sentAttachments);
+      if (sentAttachments && sentAttachments.length > 0) {
+        setAttachments([]);
+        setUploadError('');
+      }
+    },
+    [chat],
+  );
 
   const changeSettings = useCallback((next: Settings) => {
     setApiKey(next.apiKey);
@@ -57,7 +101,10 @@ export default function App() {
       setLoadError(list.length ? '' : 'The API reports no models. Check the provider keys on the server.');
       setSettings((current) => {
         if (list.some((m) => m.id === current.model)) return current;
-        const preferred = list.find((m) => /nemotron|gpt-|claude|glm/i.test(m.id)) ?? list[0];
+        const preferred =
+          list.find((m) => /gemini-2\.5-flash$|gemini-flash-latest$|nemotron|gpt-|claude|glm/i.test(m.id)) ??
+          list.find((m) => /gemini/i.test(m.id)) ??
+          list[0];
         return { ...current, model: preferred?.id ?? '' };
       });
     } catch (err) {
@@ -102,40 +149,48 @@ export default function App() {
       {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
 
       <main>
-        <header className="topbar">
-          <button type="button" className="icon-btn menu" aria-label="Open chats" onClick={() => setSidebarOpen(true)}>
-            <PanelLeft size={16} />
-          </button>
-          <h1>{chat.active.title}</h1>
-          <button type="button" className="icon-btn" aria-label="Session details" aria-pressed={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}>
-            <PanelRight size={16} />
-          </button>
-        </header>
+        <FileDropzone onFiles={(files) => void handleUploadFiles(files)} disabled={uploading}>
+          <header className="topbar">
+            <button type="button" className="icon-btn menu" aria-label="Open chats" onClick={() => setSidebarOpen(true)}>
+              <PanelLeft size={16} />
+            </button>
+            <h1>{chat.active.title}</h1>
+            <button type="button" className="icon-btn" aria-label="Session details" aria-pressed={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}>
+              <PanelRight size={16} />
+            </button>
+          </header>
 
-        {loadError && (
-          <div className="banner bad top" role="alert">
-            <span>{loadError}</span>
-            <button type="button" className="btn" onClick={() => void connect()}>Retry</button>
-          </div>
-        )}
+          {loadError && (
+            <div className="banner bad top" role="alert">
+              <span>{loadError}</span>
+              <button type="button" className="btn" onClick={() => void connect()}>Retry</button>
+            </div>
+          )}
 
-        <Thread session={chat.active} onSend={chat.send} onResume={chat.resume} />
+          <Thread session={chat.active} onSend={(text) => handleSend(text)} onResume={chat.resume} />
 
-        <Composer
-          key={chat.active.id}
-          models={models}
-          model={settings.model}
-          onModel={(model) => changeSettings({ ...settings, model })}
-          effort={settings.effort}
-          onEffort={(effort) => changeSettings({ ...settings, effort })}
-          skills={skills}
-          running={chat.running.has(chat.active.id)}
-          queued={chat.queued}
-          onUnqueue={chat.unqueue}
-          onSend={chat.send}
-          onStop={chat.stop}
-          disabled={!settings.model}
-        />
+          <Composer
+            key={chat.active.id}
+            models={models}
+            model={settings.model}
+            onModel={(model) => changeSettings({ ...settings, model })}
+            effort={settings.effort}
+            onEffort={(effort) => changeSettings({ ...settings, effort })}
+            skills={skills}
+            running={chat.running.has(chat.active.id)}
+            queued={chat.queued}
+            onUnqueue={chat.unqueue}
+            onSend={handleSend}
+            onStop={chat.stop}
+            disabled={!settings.model}
+            attachments={attachments}
+            uploading={uploading}
+            uploadError={uploadError}
+            onPickFiles={(files) => void handleUploadFiles(files)}
+            onRemoveAttachment={handleRemoveAttachment}
+            onDismissUploadError={() => setUploadError('')}
+          />
+        </FileDropzone>
       </main>
 
       {detailsOpen && (

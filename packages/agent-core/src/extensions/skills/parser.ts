@@ -174,7 +174,11 @@ function slugify(name: string): string {
 
 export function parseSkillMarkdown(
   markdown: string,
-  options: { readonly source?: string; readonly fallbackName?: string } = {},
+  options: {
+    readonly source?: string;
+    readonly fallbackName?: string;
+    readonly baseDir?: string;
+  } = {},
 ): SkillDefinition {
   const { data, body } = extractFrontmatter(markdown);
 
@@ -187,6 +191,12 @@ export function parseSkillMarkdown(
       ? data.description.trim()
       : extractFirstSentence(body) || `Skill: ${rawName}`;
 
+  const rawArgHint = data.argumentHint ?? data['argument-hint'];
+  const argumentHint =
+    typeof rawArgHint === 'string' && rawArgHint.trim().length > 0
+      ? rawArgHint.trim()
+      : undefined;
+
   const allowedTools = toStringList(data.allowedTools ?? data['allowed-tools']);
   const tags = toStringList(data.tags);
   const argumentNames = toStringList(data.arguments);
@@ -198,6 +208,8 @@ export function parseSkillMarkdown(
   const knownKeys = new Set([
     'name',
     'description',
+    'argumentHint',
+    'argument-hint',
     'allowedTools',
     'allowed-tools',
     'tags',
@@ -217,6 +229,7 @@ export function parseSkillMarkdown(
   const frontmatter: SkillFrontmatter = {
     name: rawName,
     description: rawDescription,
+    argumentHint,
     allowedTools,
     arguments: argumentNames,
     tags,
@@ -232,6 +245,7 @@ export function parseSkillMarkdown(
     frontmatter,
     promptTemplate: body,
     source: options.source,
+    baseDir: options.baseDir,
   };
 }
 

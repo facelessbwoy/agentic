@@ -9,6 +9,9 @@ export const EXTENSIONS_MODULE_PHASE = 3 as const;
 export * from './skills/parser.js';
 export * from './skills/loader.js';
 export * from './skills/skillTool.js';
+export * from './skills/productSkills.js';
+export * from './skills/marketplace.js';
+export * from './skills/marketplaceTools.js';
 export * from './plugins/mcpHttp.js';
 export * from './plugins/loader.js';
 export * from './hooks/runner.js';
@@ -122,6 +125,8 @@ export class ExtensionRegistry {
       name: skill.frontmatter.name,
       description: skill.frontmatter.description,
       tags: skill.frontmatter.tags,
+      argumentHint: skill.frontmatter.argumentHint,
+      source: skill.source,
     }));
   }
 

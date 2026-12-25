@@ -70,8 +70,18 @@ export class GeminiProvider implements CatalogCapableProvider {
 
     const json = (await response.json()) as { models?: GeminiRawModel[] };
     const entries = Array.isArray(json.models) ? json.models : [];
+    const NON_CHAT_MODEL_RE = /-tts$|-embedding$|embedding-|imagen-|veo-|lyria-|^models\/aqa$|^aqa$|-image$|computer-use|robotics|native-audio/i;
     return entries
-      .filter((entry) => typeof entry?.name === 'string' && entry.name.length > 0)
+      .filter((entry) => {
+        if (typeof entry?.name !== 'string' || entry.name.length === 0) return false;
+        if (
+          Array.isArray(entry.supportedGenerationMethods) &&
+          !entry.supportedGenerationMethods.includes('generateContent')
+        ) {
+          return false;
+        }
+        return !NON_CHAT_MODEL_RE.test(entry.name);
+      })
       .map(parseGeminiModelEntry);
   }
 
@@ -91,7 +101,11 @@ export class GeminiProvider implements CatalogCapableProvider {
     const modelId = params.config.model.replace(/^models\//, '');
     const modelInfo = this.config.resolveModelInfo?.(this.id, modelId);
     const reasoningEnabled = resolveReasoningSupport(params.config, modelInfo);
-    const body = buildGeminiRequestBody(params, reasoningEnabled);
+    const visionEnabled = modelInfo?.capabilities.vision !== false;
+    const body = buildGeminiRequestBody(params, reasoningEnabled, {
+      visionEnabled,
+      pdfEnabled: true,
+    });
     const url = `${this.getBaseUrl(params.config.baseUrl)}/${version}/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`;
 
     let response: Response;

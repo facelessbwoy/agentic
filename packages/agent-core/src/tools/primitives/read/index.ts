@@ -1,11 +1,28 @@
+import { detectMagicSignature } from '../../../api/service/fileMagic.js';
+import {
+  formatEmptyFileWarning,
+  formatNotebookCellsPreview,
+  formatOffsetBeyondEofWarning,
+} from '../../../prompts/attachments.js';
+import type { ImageMediaType } from '../../../types/messages.js';
 import type { AgentTool, ToolExecutionResult } from '../../../types/tools.js';
 import { recordFileState, safeStatFile } from '../statePath.js';
+import { isVisionModelEnabled, readPdfDocument } from './pdfReader.js';
 import { READ_TOOL_NAME, READ_TOOL_PROMPT } from './prompt.js';
 import { readToolSchema, type ReadToolInput } from './schema.js';
 
 export const DEFAULT_READ_LIMIT = 2_000;
 export const MAX_LINE_LENGTH = 2_000;
 const BINARY_SAMPLE_LENGTH = 8_192;
+const MAX_READ_IMAGE_BYTES = 5 * 1024 * 1024;
+
+const IMAGE_EXT_TO_MIME: Readonly<Record<string, ImageMediaType>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
 
 export interface ReadToolOutput {
   readonly path: string;
@@ -13,6 +30,12 @@ export interface ReadToolOutput {
   readonly endLine: number;
   readonly totalLines: number;
   readonly text: string;
+}
+
+function getLowerExtension(filePath: string): string {
+  const base = filePath.split(/[\\/]/).pop() ?? filePath;
+  const dot = base.lastIndexOf('.');
+  return dot === -1 ? '' : base.slice(dot).toLowerCase();
 }
 
 function isLikelyBinaryContent(content: string): boolean {
@@ -57,6 +80,66 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
       };
     }
 
+    const ext = getLowerExtension(input.path);
+
+    if (ext === '.pdf') {
+      const pdfResult = await readPdfDocument(input.path, input.pages, context);
+      recordFileState(context.readFileState, context.env, input.path, {
+        mtimeMs: stat?.mtimeMs,
+        isPartial: Boolean(input.pages),
+      });
+      return {
+        content: pdfResult.content,
+        isError: pdfResult.isError,
+        images: pdfResult.images,
+        documents: pdfResult.documents,
+        metadata: pdfResult.metadata,
+      };
+    }
+
+    const imageMime = IMAGE_EXT_TO_MIME[ext];
+    if (imageMime) {
+      const b64 = await context.env.readFile(input.path, 'base64');
+      const rawBytes = Buffer.from(b64, 'base64');
+      const byteSize = rawBytes.byteLength;
+      if (byteSize > MAX_READ_IMAGE_BYTES) {
+        return {
+          content: `Cannot read image "${input.path}": file size (${(byteSize / (1024 * 1024)).toFixed(2)} MB) exceeds the 5 MB limit.`,
+          isError: true,
+        };
+      }
+      const detected = detectMagicSignature(rawBytes);
+      if (detected.kind !== 'image' || detected.mimeType !== imageMime) {
+        return {
+          content: `Cannot read image "${input.path}": file contents do not match valid ${imageMime} magic bytes.`,
+          isError: true,
+        };
+      }
+      recordFileState(context.readFileState, context.env, input.path, {
+        mtimeMs: stat?.mtimeMs,
+        isPartial: false,
+      });
+      if (!isVisionModelEnabled(context)) {
+        return {
+          content: `Image "${input.path}" (${imageMime}, ${(byteSize / 1024).toFixed(1)} KB). Active model does not support vision.`,
+          metadata: { path: input.path, kind: 'image', mimeType: imageMime, byteSize },
+        };
+      }
+      return {
+        content: `Image loaded: "${input.path}" (${imageMime}, ${(byteSize / 1024).toFixed(1)} KB).`,
+        images: [
+          {
+            type: 'image',
+            mimeType: imageMime,
+            data: b64,
+            label: input.path,
+            path: input.path,
+          },
+        ],
+        metadata: { path: input.path, kind: 'image', mimeType: imageMime, byteSize },
+      };
+    }
+
     const raw = await context.env.readFile(input.path, 'utf8');
     if (isLikelyBinaryContent(raw)) {
       return {
@@ -71,6 +154,26 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
       isPartial,
     });
 
+    if (ext === '.ipynb') {
+      const nb = formatNotebookCellsPreview(raw);
+      return {
+        content: `[${input.path} — ${nb.cellCount} cell${nb.cellCount === 1 ? '' : 's'}${nb.strippedOutputs ? `, ${nb.strippedOutputs} binary output(s) stripped` : ''}]\n\n${nb.text}`,
+        data: {
+          path: input.path,
+          startLine: 1,
+          endLine: nb.cellCount,
+          totalLines: nb.cellCount,
+          text: nb.text,
+        },
+        metadata: {
+          path: input.path,
+          kind: 'notebook',
+          cellCount: nb.cellCount,
+          strippedOutputs: nb.strippedOutputs,
+        },
+      };
+    }
+
     const lines = raw.length === 0 ? [] : raw.split(/\r?\n/);
     const totalLines = lines.length;
     const startLine = input.offset ?? 1;
@@ -78,14 +181,14 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
 
     if (totalLines === 0) {
       return {
-        content: `(File is empty: ${input.path})`,
+        content: formatEmptyFileWarning(input.path),
         data: { path: input.path, startLine: 0, endLine: 0, totalLines: 0, text: '' },
       };
     }
 
     if (startIndex >= totalLines) {
       return {
-        content: `Requested offset ${startLine} exceeds file length (${totalLines} lines) in "${input.path}".`,
+        content: formatOffsetBeyondEofWarning({ path: input.path, startLine, totalLines }),
         isError: true,
       };
     }
@@ -122,5 +225,6 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
   },
 };
 
+export * from './pdfReader.js';
 export { READ_TOOL_NAME, READ_TOOL_PROMPT, readToolSchema };
 export type { ReadToolInput };

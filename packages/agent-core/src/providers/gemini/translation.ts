@@ -6,6 +6,7 @@
  * - Emits `generationConfig.thinkingConfig` only when `capabilities.reasoning === true`.
  */
 
+import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
   LLMStreamParams,
@@ -95,6 +96,7 @@ export function sanitizeGeminiSchema(rawSchema: unknown): Record<string, unknown
 
 export type GeminiPart =
   | { readonly text: string; readonly thought?: boolean; readonly thoughtSignature?: string }
+  | { readonly inlineData: { readonly mimeType: string; readonly data: string } }
   | {
       readonly functionCall: { readonly name: string; readonly args: Record<string, unknown> };
       readonly thoughtSignature?: string;
@@ -105,6 +107,11 @@ export type GeminiPart =
         readonly response: Record<string, unknown>;
       };
     };
+
+export interface GeminiTranslationOptions {
+  readonly visionEnabled?: boolean;
+  readonly pdfEnabled?: boolean;
+}
 
 export interface GeminiContent {
   readonly role: 'user' | 'model';
@@ -140,10 +147,15 @@ const EFFORT_TO_THINKING_BUDGET: Readonly<Record<'low' | 'medium' | 'high', numb
   high: 16_384,
 };
 
-export function translateMessagesToGemini(messages: readonly Message[]): {
+export function translateMessagesToGemini(
+  messages: readonly Message[],
+  options: GeminiTranslationOptions = {},
+): {
   systemTexts: string[];
   contents: GeminiContent[];
 } {
+  const visionEnabled = options.visionEnabled !== false;
+  const pdfEnabled = options.pdfEnabled !== false;
   const systemTexts: string[] = [];
   const contents: GeminiContent[] = [];
 
@@ -185,6 +197,24 @@ export function translateMessagesToGemini(messages: readonly Message[]): {
             },
           },
         });
+        for (const doc of block.documents ?? []) {
+          if (pdfEnabled) {
+            parts.push({ inlineData: { mimeType: doc.mimeType, data: doc.data } });
+          } else {
+            parts.push({
+              text: `[PDF document omitted — native PDF input disabled: ${doc.filename ?? doc.path ?? 'document.pdf'}${doc.pageCount ? ` (${doc.pageCount} pages)` : ''}]`,
+            });
+          }
+        }
+        for (const img of block.images ?? []) {
+          if (visionEnabled) {
+            parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+          } else {
+            parts.push({
+              text: formatImageUnsupportedModelReminder(img.label ?? img.path ?? img.mimeType),
+            });
+          }
+        }
       }
       pushContent('user', parts);
       continue;
@@ -219,9 +249,28 @@ export function translateMessagesToGemini(messages: readonly Message[]): {
     }
 
     // role === 'user'
-    const userParts: GeminiPart[] = msg.content
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-      .map((b) => ({ text: b.text }));
+    const userParts: GeminiPart[] = [];
+    for (const b of msg.content) {
+      if (b.type === 'text') {
+        userParts.push({ text: b.text });
+      } else if (b.type === 'image') {
+        if (visionEnabled) {
+          userParts.push({ inlineData: { mimeType: b.mimeType, data: b.data } });
+        } else {
+          userParts.push({
+            text: formatImageUnsupportedModelReminder(b.label ?? b.path ?? b.mimeType),
+          });
+        }
+      } else if (b.type === 'document') {
+        if (pdfEnabled) {
+          userParts.push({ inlineData: { mimeType: b.mimeType, data: b.data } });
+        } else {
+          userParts.push({
+            text: `[PDF document omitted — native PDF input disabled: ${b.filename ?? b.path ?? 'document.pdf'}${b.pageCount ? ` (${b.pageCount} pages)` : ''}]`,
+          });
+        }
+      }
+    }
     pushContent('user', userParts);
   }
 
@@ -231,8 +280,9 @@ export function translateMessagesToGemini(messages: readonly Message[]): {
 export function buildGeminiRequestBody(
   params: LLMStreamParams,
   reasoningEnabled: boolean,
+  translationOptions?: GeminiTranslationOptions,
 ): GeminiRequestBody {
-  const { systemTexts, contents } = translateMessagesToGemini(params.messages);
+  const { systemTexts, contents } = translateMessagesToGemini(params.messages, translationOptions);
 
   const combinedSystemParts: string[] = [];
   if (params.cacheableSystemPrompt && params.cacheableSystemPrompt.trim().length > 0) {

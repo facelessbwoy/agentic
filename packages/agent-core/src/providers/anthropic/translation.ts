@@ -8,6 +8,7 @@
  * - Emits `thinking` / `output_config` only when `capabilities.reasoning === true`.
  */
 
+import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from '../../prompts/defaults.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
@@ -24,8 +25,27 @@ export interface AnthropicSystemBlock {
   readonly cache_control?: { readonly type: 'ephemeral' };
 }
 
-export type AnthropicContentBlock =
+export type AnthropicMediaBlock =
   | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image';
+      readonly source: {
+        readonly type: 'base64';
+        readonly media_type: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+        readonly data: string;
+      };
+    }
+  | {
+      readonly type: 'document';
+      readonly source: {
+        readonly type: 'base64';
+        readonly media_type: 'application/pdf';
+        readonly data: string;
+      };
+    };
+
+export type AnthropicContentBlock =
+  | AnthropicMediaBlock
   | { readonly type: 'thinking'; readonly thinking: string; readonly signature?: string }
   | {
       readonly type: 'tool_use';
@@ -36,9 +56,14 @@ export type AnthropicContentBlock =
   | {
       readonly type: 'tool_result';
       readonly tool_use_id: string;
-      readonly content: string;
+      readonly content: string | readonly AnthropicMediaBlock[];
       readonly is_error?: boolean;
     };
+
+export interface AnthropicTranslationOptions {
+  readonly visionEnabled?: boolean;
+  readonly pdfEnabled?: boolean;
+}
 
 export interface AnthropicMessage {
   readonly role: 'user' | 'assistant';
@@ -119,10 +144,15 @@ function buildSystemBlocks(params: LLMStreamParams, extraSystemMessages: readonl
   return blocks;
 }
 
-export function translateMessagesToAnthropic(messages: readonly Message[]): {
+export function translateMessagesToAnthropic(
+  messages: readonly Message[],
+  options: AnthropicTranslationOptions = {},
+): {
   systemTexts: string[];
   messages: AnthropicMessage[];
 } {
+  const visionEnabled = options.visionEnabled !== false;
+  const pdfEnabled = options.pdfEnabled !== false;
   const systemTexts: string[] = [];
   const out: AnthropicMessage[] = [];
 
@@ -149,14 +179,55 @@ export function translateMessagesToAnthropic(messages: readonly Message[]): {
       const resultBlocks: AnthropicContentBlock[] = [];
       for (const block of msg.content) {
         if (block.type !== 'tool_result') continue;
-        const content =
+        const baseText =
           typeof block.content === 'string'
             ? block.content
             : block.content.map((b) => b.text).join('');
+        const hasImages = Boolean(block.images && block.images.length > 0);
+        const hasDocs = Boolean(block.documents && block.documents.length > 0);
+        if (!hasImages && !hasDocs) {
+          resultBlocks.push({
+            type: 'tool_result',
+            tool_use_id: block.toolUseId,
+            content: baseText,
+            ...(block.isError ? { is_error: true } : {}),
+          });
+          continue;
+        }
+        const parts: AnthropicMediaBlock[] = [];
+        if (baseText.length > 0) {
+          parts.push({ type: 'text', text: baseText });
+        }
+        for (const doc of block.documents ?? []) {
+          if (pdfEnabled) {
+            parts.push({
+              type: 'document',
+              source: { type: 'base64', media_type: 'application/pdf', data: doc.data },
+            });
+          } else {
+            parts.push({
+              type: 'text',
+              text: `[PDF document omitted — native PDF input disabled: ${doc.filename ?? doc.path ?? 'document.pdf'}${doc.pageCount ? ` (${doc.pageCount} pages)` : ''}]`,
+            });
+          }
+        }
+        for (const img of block.images ?? []) {
+          if (visionEnabled) {
+            parts.push({
+              type: 'image',
+              source: { type: 'base64', media_type: img.mimeType, data: img.data },
+            });
+          } else {
+            parts.push({
+              type: 'text',
+              text: formatImageUnsupportedModelReminder(img.label ?? img.path ?? img.mimeType),
+            });
+          }
+        }
         resultBlocks.push({
           type: 'tool_result',
           tool_use_id: block.toolUseId,
-          content,
+          content: parts,
           ...(block.isError ? { is_error: true } : {}),
         });
       }
@@ -193,9 +264,36 @@ export function translateMessagesToAnthropic(messages: readonly Message[]): {
     }
 
     // role === 'user'
-    const userBlocks: AnthropicContentBlock[] = msg.content
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-      .map((b) => ({ type: 'text' as const, text: b.text }));
+    const userBlocks: AnthropicContentBlock[] = [];
+    for (const b of msg.content) {
+      if (b.type === 'text') {
+        userBlocks.push({ type: 'text', text: b.text });
+      } else if (b.type === 'image') {
+        if (visionEnabled) {
+          userBlocks.push({
+            type: 'image',
+            source: { type: 'base64', media_type: b.mimeType, data: b.data },
+          });
+        } else {
+          userBlocks.push({
+            type: 'text',
+            text: formatImageUnsupportedModelReminder(b.label ?? b.path ?? b.mimeType),
+          });
+        }
+      } else if (b.type === 'document') {
+        if (pdfEnabled) {
+          userBlocks.push({
+            type: 'document',
+            source: { type: 'base64', media_type: 'application/pdf', data: b.data },
+          });
+        } else {
+          userBlocks.push({
+            type: 'text',
+            text: `[PDF document omitted — native PDF input disabled: ${b.filename ?? b.path ?? 'document.pdf'}${b.pageCount ? ` (${b.pageCount} pages)` : ''}]`,
+          });
+        }
+      }
+    }
     if (userBlocks.length > 0) {
       pushUserBlocks(userBlocks);
     }
@@ -207,8 +305,9 @@ export function translateMessagesToAnthropic(messages: readonly Message[]): {
 export function buildAnthropicRequestBody(
   params: LLMStreamParams,
   reasoningEnabled: boolean,
+  translationOptions?: AnthropicTranslationOptions,
 ): AnthropicRequestBody {
-  const { systemTexts, messages } = translateMessagesToAnthropic(params.messages);
+  const { systemTexts, messages } = translateMessagesToAnthropic(params.messages, translationOptions);
   const systemBlocks = buildSystemBlocks(params, systemTexts);
 
   const body: AnthropicRequestBody = {

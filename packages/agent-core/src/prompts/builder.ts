@@ -7,9 +7,11 @@ import type { ExecutionEnvironment } from '../types/tools.js';
 import {
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
   createDefaultStaticSections,
+  formatPluginsStatusSection,
   formatRuntimeContextSection,
   formatSkillsCatalogSection,
   formatWorkspaceInstructionsSection,
+  type PluginStatusEntry,
   type PromptSection,
   type RuntimeEnvironmentMeta,
   type SkillCatalogEntry,
@@ -125,11 +127,12 @@ export class SystemPromptBuilder {
     }
   }
 
+  public setPluginsStatus(plugins: readonly PluginStatusEntry[]): this {
+    this.addSection(formatPluginsStatusSection(plugins));
+    return this;
+  }
+
   public setSkillsCatalog(skills: readonly SkillCatalogEntry[]): this {
-    if (skills.length === 0) {
-      this.removeSection('available_skills');
-      return this;
-    }
     this.addSection(formatSkillsCatalogSection(skills));
     return this;
   }

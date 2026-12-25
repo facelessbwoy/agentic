@@ -7,6 +7,7 @@
  */
 
 import type { ProviderRegistry } from '../providers/index.js';
+import type { DocumentContentBlock, ImageContentBlock } from './messages.js';
 
 export type JsonSchemaType =
   | 'string'
@@ -84,6 +85,10 @@ export interface ExecutionEnvironment {
   ): Promise<CommandExecResult>;
   readFile(path: string, encoding?: 'utf8' | 'base64'): Promise<string>;
   writeFile(path: string, content: string): Promise<void>;
+  /** Optional raw binary writer for staged uploads, rasterized PDF pages, and zip extraction. */
+  writeBinaryFile?(path: string, data: Uint8Array): Promise<void>;
+  /** Optional file deletion hook used by upload cleanup routes. */
+  deleteFile?(path: string): Promise<void>;
   listFiles(dirPath: string, recursive?: boolean): Promise<FileEntry[]>;
   /** Optional metadata query used for read-before-edit guards, stale-mtime checks, and mtime sorting. */
   statFile?(filePath: string): Promise<FileStatResult>;
@@ -115,6 +120,10 @@ export interface ToolExecutionResult<TOutput = unknown> {
   /** Serialized output returned to the LLM inside a tool_result block. */
   readonly content: string;
   readonly isError?: boolean;
+  /** Optional rendered or loaded image blocks associated with this tool result. */
+  readonly images?: readonly ImageContentBlock[];
+  /** Optional native PDF document blocks associated with this tool result. */
+  readonly documents?: readonly DocumentContentBlock[];
   /** Optional structured payload for programmatic consumers and hooks. */
   readonly data?: TOutput;
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -139,7 +148,9 @@ export interface ToolDefinition {
 export interface AgentTool<
   TInput extends Record<string, unknown> = Record<string, unknown>,
   TOutput = unknown,
-> extends ToolDefinition {
+> extends Omit<ToolDefinition, 'description'> {
+  /** Static description or dynamic evaluator invoked on every turn inside `ToolRegistry.listSchemas()`. */
+  readonly description: string | (() => string);
   /**
    * Optional fine-grained concurrency predicate. When omitted, the dispatcher
    * may fall back to `isReadOnly`.
@@ -151,10 +162,16 @@ export interface AgentTool<
   ): Promise<ToolExecutionResult<TOutput>>;
 }
 
+export function resolveToolDescription(
+  tool: Pick<AgentTool<Record<string, unknown>, unknown>, 'description'>,
+): string {
+  return typeof tool.description === 'function' ? tool.description() : tool.description;
+}
+
 export function toToolDefinition(tool: AgentTool<Record<string, unknown>, unknown>): ToolDefinition {
   return {
     name: tool.name,
-    description: tool.description,
+    description: resolveToolDescription(tool),
     inputSchema: tool.inputSchema,
     isReadOnly: tool.isReadOnly,
   };

@@ -30,17 +30,40 @@ export interface ToolUseBlock {
   readonly signature?: string;
 }
 
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+
+export interface ImageContentBlock {
+  readonly type: 'image';
+  readonly mimeType: ImageMediaType;
+  readonly data: string;
+  readonly label?: string;
+  readonly path?: string;
+}
+
+export interface DocumentContentBlock {
+  readonly type: 'document';
+  readonly mimeType: 'application/pdf';
+  readonly data: string;
+  readonly filename?: string;
+  readonly pageCount?: number;
+  readonly path?: string;
+}
+
 export interface ToolResultBlock {
   readonly type: 'tool_result';
   readonly toolUseId: string;
   readonly name?: string;
   readonly content: string | readonly TextBlock[];
   readonly isError?: boolean;
+  readonly images?: readonly ImageContentBlock[];
+  readonly documents?: readonly DocumentContentBlock[];
 }
 
 export type ContentBlock =
   | TextBlock
   | ThinkingBlock
+  | ImageContentBlock
+  | DocumentContentBlock
   | ToolUseBlock
   | ToolResultBlock;
 
@@ -55,6 +78,8 @@ export interface ToolResult {
   readonly name?: string;
   readonly content: string;
   readonly isError: boolean;
+  readonly images?: readonly ImageContentBlock[];
+  readonly documents?: readonly DocumentContentBlock[];
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 

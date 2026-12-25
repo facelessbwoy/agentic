@@ -12,8 +12,13 @@
  * - `GET    /v1/extensions/skills`
  * - `POST   /v1/extensions/skills`
  * - `DELETE /v1/extensions/skills/:skillId`
+ * - `GET    /v1/extensions/marketplace`
+ * - `POST   /v1/extensions/marketplace/install`
  * - `GET    /v1/docs/manifest`
  * - `GET    /v1/docs/page/:slug`
+ * - `POST   /v1/files`
+ * - `GET    /v1/files`
+ * - `DELETE /v1/files/:filename`
  * - `POST   /v1/heartbeat`
  * - `GET    /health`
  */
@@ -29,6 +34,10 @@ import {
 import { loadLocalEnv } from '../../loop/envLoader.js';
 import { AgentEngine } from '../../loop/index.js';
 import {
+  AnthropicProvider,
+  DEFAULT_MODELS_DEV_URL,
+  GeminiProvider,
+  ModelCatalog,
   NvidiaNimProvider,
   OpenAIProvider,
   ProviderRegistry,
@@ -54,7 +63,14 @@ import {
   handleDeleteSkillRoute,
   handleListPluginsRoute,
   handleListSkillsRoute,
+  handleMarketplaceInstallRoute,
+  handleMarketplaceSearchRoute,
 } from './routes/extensions.js';
+import {
+  handleDeleteFileRoute,
+  handleListFilesRoute,
+  handleUploadFileRoute,
+} from './routes/files.js';
 import { handleHealthRoute, handleHeartbeatRoute } from './routes/heartbeat.js';
 import { handleModelsListRoute } from './routes/models.js';
 import {
@@ -70,6 +86,7 @@ import type {
 export * from './types.js';
 export * from './middleware.js';
 export * from './openaiMapper.js';
+export * from './files.js';
 export { parseDocsFrontmatterMeta } from './routes/docs.js';
 
 const DEFAULT_DOCS_DIR = fileURLToPath(
@@ -149,6 +166,24 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
       return;
     }
 
+    if (pathname === '/v1/files') {
+      if (method === 'POST') {
+        await handleUploadFileRoute(req, res, ctx, corsHeaders);
+        return;
+      }
+      if (method === 'GET') {
+        await handleListFilesRoute(req, res, ctx, corsHeaders);
+        return;
+      }
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/v1/files/')) {
+      const rawName = pathname.slice('/v1/files/'.length);
+      const filename = decodePathParam(rawName, 'filename');
+      await handleDeleteFileRoute(req, res, ctx, filename, corsHeaders);
+      return;
+    }
+
     if (method === 'GET' && pathname.startsWith('/v1/docs/page/')) {
       const slug = pathname.slice('/v1/docs/page/'.length);
       await handleDocsPageRoute(req, res, ctx, slug, corsHeaders);
@@ -188,6 +223,16 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
       const rawId = pathname.slice('/v1/extensions/skills/'.length);
       const skillId = decodePathParam(rawId, 'skillId');
       await handleDeleteSkillRoute(req, res, ctx, skillId, corsHeaders);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/extensions/marketplace') {
+      await handleMarketplaceSearchRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/extensions/marketplace/install') {
+      await handleMarketplaceInstallRoute(req, res, ctx, corsHeaders);
       return;
     }
 
@@ -264,44 +309,63 @@ function isDirectEntry(): boolean {
   return path.resolve(entry) === fileURLToPath(import.meta.url);
 }
 
-async function startStandalone(): Promise<void> {
-  loadLocalEnv(process.cwd());
-  const registry = new ProviderRegistry();
+export interface StandaloneAgentApiOptions {
+  readonly workspaceDir?: string;
+  readonly stateDir?: string;
+  readonly docsDir?: string;
+  readonly apiKeys?: readonly string[];
+  readonly allowPrivateExtensionUrls?: boolean;
+  readonly allowedOrigins?: readonly string[];
+  readonly version?: string;
+}
 
-  if (process.env.NVIDIA_API_KEY) {
-    registry.register(new NvidiaNimProvider({ apiKey: process.env.NVIDIA_API_KEY }));
+export async function createStandaloneAgentApiService(
+  options: StandaloneAgentApiOptions = {},
+): Promise<AgentApiService> {
+  loadLocalEnv(options.workspaceDir ?? process.cwd());
+  const catalog = new ModelCatalog({
+    metadataUrl: process.env.MODELS_DEV_URL?.trim() || DEFAULT_MODELS_DEV_URL,
+  });
+  const registry = new ProviderRegistry({ catalog });
+  const resolveModelInfo = (provider: string, modelId: string) =>
+    catalog.getModel(provider as never, modelId);
+
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    registry.register(
+      new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY.trim(), resolveModelInfo }),
+    );
   }
-  if (process.env.OPENAI_API_KEY) {
-    registry.register(new OpenAIProvider({ apiKey: process.env.OPENAI_API_KEY }));
+  if (process.env.NVIDIA_API_KEY?.trim()) {
+    registry.register(
+      new NvidiaNimProvider({ apiKey: process.env.NVIDIA_API_KEY.trim(), resolveModelInfo }),
+    );
   }
-  if (registry.list().length === 0) {
-    const offlineProvider = new OpenAIProvider({
-      apiKey: 'offline-dev-key',
-      baseUrl: 'https://api.openai.com/v1',
-    });
-    registry.register(offlineProvider);
-    registry.catalog.seedModels('openai', [
-      {
-        id: 'gpt-4o-mini',
-        provider: 'openai',
-        displayName: 'GPT-4o Mini',
-        contextWindow: 128_000,
-        capabilities: { reasoning: false, toolCall: true },
-      },
-    ]);
+  if (process.env.OPENAI_API_KEY?.trim()) {
+    registry.register(
+      new OpenAIProvider({ apiKey: process.env.OPENAI_API_KEY.trim(), resolveModelInfo }),
+    );
+  }
+  if (process.env.ANTHROPIC_API_KEY?.trim()) {
+    registry.register(
+      new AnthropicProvider({ apiKey: process.env.ANTHROPIC_API_KEY.trim(), resolveModelInfo }),
+    );
   }
 
-  const workspaceDir = process.env.AGENT_WORKSPACE_DIR || process.cwd();
-  const stateDir = process.env.AGENT_STATE_DIR || path.join(workspaceDir, '.agent-state');
+  const workspaceDir = options.workspaceDir ?? process.env.AGENT_WORKSPACE_DIR ?? process.cwd();
+  const stateDir =
+    options.stateDir ?? process.env.AGENT_STATE_DIR ?? path.join(workspaceDir, '.agent-state');
   const env = new LocalExecutionEnvironment({ cwd: workspaceDir });
   const stateEnv = new LocalExecutionEnvironment({ cwd: stateDir });
   const toolRegistry = createDefaultToolRegistry();
   const subagentRegistry = new SubagentRegistry();
-  const discoveredModels = await registry.catalog.listAllModels();
-  const firstModel = discoveredModels[0];
-  const defaultModelTarget = firstModel
-    ? `${firstModel.provider}/${firstModel.id}`
-    : 'openai/gpt-4o-mini';
+  const discoveredModels = await registry.catalog.listAllModels().catch(() => []);
+  const preferredModel =
+    discoveredModels.find((m) =>
+      /gemini-2\.5-flash$|gemini-flash-latest$|nemotron|gpt-4o|claude/i.test(m.id),
+    ) ?? discoveredModels[0];
+  const defaultModelTarget = preferredModel
+    ? `${preferredModel.provider}/${preferredModel.id}`
+    : undefined;
 
   const engine = new AgentEngine({
     providerRegistry: registry,
@@ -317,7 +381,7 @@ async function startStandalone(): Promise<void> {
       providerRegistry: registry,
       catalog: registry.catalog,
       parentToolRegistry: toolRegistry,
-      defaultParentModelTarget: defaultModelTarget,
+      defaultParentModelTarget: defaultModelTarget ?? 'gemini/gemini-2.5-flash',
       env,
       stateEnv,
       extensions: engine.extensions,
@@ -326,18 +390,29 @@ async function startStandalone(): Promise<void> {
     }),
   );
 
-  const apiKeys = process.env.AGENT_API_KEY
-    ? process.env.AGENT_API_KEY.split(',').map((k) => k.trim()).filter(Boolean)
-    : [];
+  const apiKeys =
+    options.apiKeys ??
+    (process.env.AGENT_API_KEY
+      ? process.env.AGENT_API_KEY.split(',').map((k) => k.trim()).filter(Boolean)
+      : []);
+
+  return createAgentApiService({
+    engine,
+    subagentRegistry,
+    docsDir: options.docsDir,
+    apiKeys,
+    allowedOrigins: options.allowedOrigins,
+    allowPrivateExtensionUrls:
+      options.allowPrivateExtensionUrls ?? process.env.AGENT_ALLOW_PRIVATE_MCP === 'true',
+    version: options.version,
+  });
+}
+
+async function startStandalone(): Promise<void> {
   const port = Number(process.env.AGENT_API_PORT ?? '8787') || 8787;
   const host = process.env.AGENT_API_HOST ?? '127.0.0.1';
 
-  const service = createAgentApiService({
-    engine,
-    subagentRegistry,
-    apiKeys,
-  });
-
+  const service = await createStandaloneAgentApiService();
   const info = await service.start(port, host);
   process.stdout.write(`@harness/agent-core API listening on ${info.url}\n`);
 }

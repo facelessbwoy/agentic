@@ -41,16 +41,24 @@ function findModelsDevEntry(
   const candidates = [providerId, aliases[providerId]].filter(
     (id): id is string => typeof id === 'string' && id.length > 0,
   );
+  const normalizedTarget = modelId.toLowerCase();
 
   for (const key of candidates) {
     const providerEntry = data[key];
-    const direct = providerEntry?.models?.[modelId];
+    const models = providerEntry?.models;
+    if (!models) continue;
+    const direct = models[modelId];
     if (direct) return direct;
+    // Case-insensitive exact match within the same provider before scanning globally.
+    for (const [entryId, entry] of Object.entries(models)) {
+      if (entryId.toLowerCase() === normalizedTarget) {
+        return entry;
+      }
+    }
   }
 
   // Fallback: match by exact model ID or trailing slash segment across providers
   // (useful for NVIDIA NIM / OpenRouter prefixed IDs like "meta/llama-3.3-70b-instruct").
-  const normalizedTarget = modelId.toLowerCase();
   const suffix = normalizedTarget.includes('/')
     ? normalizedTarget.slice(normalizedTarget.lastIndexOf('/') + 1)
     : normalizedTarget;
@@ -77,19 +85,50 @@ export function enrichModelWithMetadata(
   const entry = findModelsDevEntry(metadata, model.provider, model.id, aliases);
   if (!entry) return model;
 
+  const modalitiesInput = entry.modalities?.input;
+  const modalityHasVision = Array.isArray(modalitiesInput)
+    ? modalitiesInput.some((m) => typeof m === 'string' && /image|vision/i.test(m))
+    : undefined;
+  const metadataVision =
+    typeof modalityHasVision === 'boolean'
+      ? modalityHasVision
+      : typeof entry.attachment === 'boolean'
+        ? entry.attachment
+        : undefined;
+
+  // Prefer real provider-native metadata when present; fall back to models.dev.
+  const displayName =
+    model.displayName && model.displayName !== model.id
+      ? model.displayName
+      : (entry.name ?? model.displayName);
+  const description = model.description ?? entry.description;
+  const contextWindow = model.contextWindow ?? entry.limit?.context ?? entry.limit?.input;
+  const maxOutputTokens = model.maxOutputTokens ?? entry.limit?.output;
+  const vision =
+    model.capabilities.vision !== undefined
+      ? model.capabilities.vision
+      : metadataVision;
+  const structuredOutput =
+    model.capabilities.structuredOutput !== undefined
+      ? model.capabilities.structuredOutput
+      : typeof entry.structured_output === 'boolean'
+        ? entry.structured_output
+        : undefined;
+
   return {
     ...model,
-    displayName: entry.name ?? model.displayName,
-    contextWindow: entry.limit?.context ?? model.contextWindow,
-    maxOutputTokens: entry.limit?.output ?? model.maxOutputTokens,
+    displayName,
+    ...(description ? { description } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     capabilities: {
       ...model.capabilities,
       reasoning:
         typeof entry.reasoning === 'boolean' ? entry.reasoning : model.capabilities.reasoning,
       toolCall:
         typeof entry.tool_call === 'boolean' ? entry.tool_call : model.capabilities.toolCall,
-      vision:
-        typeof entry.attachment === 'boolean' ? entry.attachment : model.capabilities.vision,
+      ...(vision !== undefined ? { vision } : {}),
+      ...(structuredOutput !== undefined ? { structuredOutput } : {}),
     },
   };
 }
@@ -154,7 +193,13 @@ export class ModelCatalog {
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
         return this.metadata;
       }
-      const response = await this.fetchImpl(parsedUrl.toString(), { signal });
+      const timeoutSignal =
+        typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8_000) : undefined;
+      const combinedSignal =
+        signal && timeoutSignal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([signal, timeoutSignal])
+          : (signal ?? timeoutSignal);
+      const response = await this.fetchImpl(parsedUrl.toString(), { signal: combinedSignal });
       if (!response.ok) {
         return this.metadata;
       }
@@ -164,7 +209,7 @@ export class ModelCatalog {
         this.metadataFetchedAt = now;
       }
     } catch {
-      // Keep stale metadata if refresh fails.
+      // Keep stale metadata if refresh fails or times out.
     }
     return this.metadata;
   }

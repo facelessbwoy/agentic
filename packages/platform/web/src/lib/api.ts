@@ -1,4 +1,13 @@
-import type { Checkpoint, Health, Model, Plugin, Skill } from './types.ts';
+import type {
+  Checkpoint,
+  Health,
+  MarketplaceSkill,
+  MarketplaceSourceId,
+  Model,
+  Plugin,
+  Skill,
+  UploadedFileRef,
+} from './types.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -17,7 +26,9 @@ export function setApiKey(key: string): void {
 export async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`);
-  if (init.body) headers.set('Content-Type', 'application/json');
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
 
   const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
@@ -39,9 +50,13 @@ export async function listModels(): Promise<Model[]> {
   return data.map((m) => ({
     id: m.id,
     name: m.display_name ?? m.id,
+    ...(typeof m.description === 'string' ? { description: m.description } : {}),
     provider: m.provider ?? m.owned_by,
     contextWindow: m.context_window,
+    maxOutputTokens: m.max_output_tokens,
     reasoning: Boolean(m.capabilities?.reasoning),
+    vision: Boolean(m.capabilities?.vision),
+    tools: Boolean(m.capabilities?.tools),
   }));
 }
 
@@ -58,6 +73,18 @@ export const addSkill = (body: {
 
 export const removeSkill = (id: string) =>
   request(`/v1/extensions/skills/${enc(id)}`, { method: 'DELETE' });
+
+export const searchMarketplace = (query = '', source: 'all' | MarketplaceSourceId = 'all') =>
+  json<{
+    data: MarketplaceSkill[];
+    errors?: { source: string; error: string }[];
+  }>(`/v1/extensions/marketplace?q=${enc(query)}&source=${enc(source)}`);
+
+export const installMarketplaceSkill = (skillId: string, source: MarketplaceSourceId) =>
+  json<{ installed: boolean; baseDir: string; skill: Skill }>('/v1/extensions/marketplace/install', {
+    method: 'POST',
+    body: JSON.stringify({ skillId, source }),
+  });
 
 export const listPlugins = async () =>
   (await json<{ data: Plugin[] }>('/v1/extensions/plugins')).data;
@@ -76,4 +103,22 @@ export const consolidateMemory = (model: string) =>
   json<{ dream: unknown }>('/v1/heartbeat', {
     method: 'POST',
     body: JSON.stringify({ model, force: true }),
+  });
+
+export async function uploadFile(file: File): Promise<UploadedFileRef> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  const res = await json<{ file: UploadedFileRef }>('/v1/files', {
+    method: 'POST',
+    body: form,
+  });
+  return res.file;
+}
+
+export const listFiles = async () =>
+  (await json<{ data: UploadedFileRef[] }>('/v1/files')).data;
+
+export const deleteFile = (filename: string) =>
+  json<{ deleted: boolean; filename: string }>(`/v1/files/${enc(filename)}`, {
+    method: 'DELETE',
   });

@@ -632,6 +632,12 @@ test('LocalExecutionEnvironment executes safely inside cwd and blocks path trave
 
     await assert.rejects(() => env.readFile('../outside.txt'), /escapes working directory/);
     await assert.rejects(() => env.writeFile('/tmp/should-not-write.txt', 'nope'), /escapes working directory/);
+
+    const missingStateDir = path.join(tmpDir, '.agent-state-new');
+    const stateEnv = new LocalExecutionEnvironment({ cwd: missingStateDir });
+    await stateEnv.writeFile('.agent/checkpoints/sess.json', '{"ok":true}');
+    assert.equal(await stateEnv.readFile('.agent/checkpoints/sess.json'), '{"ok":true}');
+    await assert.rejects(() => stateEnv.readFile('../secret.txt'), /escapes working directory/);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

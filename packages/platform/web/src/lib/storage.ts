@@ -4,6 +4,9 @@ import type { Message, Session, Settings } from './types.ts';
 const SESSIONS = 'agent.sessions.v2';
 const ACTIVE = 'agent.active.v2';
 const SETTINGS = 'agent.settings.v2';
+const MAX_TURNS_MIGRATED = 'agent.settings.maxTurnsMigrated.v3';
+const LEGACY_DEFAULT_MAX_TURNS = 25;
+export const DEFAULT_MAX_TURNS = 200;
 const THEME = 'agent_platform_theme';
 const MAX_SAVED_OUTPUT = 4_000;
 
@@ -27,13 +30,29 @@ function write(key: string, value: unknown): void {
 export const defaultSettings: Settings = {
   apiKey: '',
   instructions: '',
-  maxTurns: 25,
+  maxTurns: DEFAULT_MAX_TURNS,
   fallbackModel: '',
   model: '',
   effort: 'auto',
 };
 
-export const loadSettings = (): Settings => ({ ...defaultSettings, ...read(SETTINGS, {}) });
+export const loadSettings = (): Settings => {
+  const saved = read<Partial<Settings>>(SETTINGS, {});
+  const merged: Settings = { ...defaultSettings, ...saved };
+  try {
+    if (!localStorage.getItem(MAX_TURNS_MIGRATED)) {
+      localStorage.setItem(MAX_TURNS_MIGRATED, '1');
+      if (merged.maxTurns === LEGACY_DEFAULT_MAX_TURNS) {
+        const upgraded = { ...merged, maxTurns: DEFAULT_MAX_TURNS };
+        write(SETTINGS, upgraded);
+        return upgraded;
+      }
+    }
+  } catch {
+    // Ignore storage errors and return merged settings.
+  }
+  return merged;
+};
 export const saveSettings = (s: Settings) => write(SETTINGS, s);
 export const loadActiveId = () => read<string>(ACTIVE, '');
 export const saveActiveId = (id: string) => write(ACTIVE, id);

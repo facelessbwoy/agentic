@@ -387,9 +387,19 @@ function toolResultPreview(message: Message): {
   readonly output: string;
   readonly isError: boolean;
   readonly truncated: boolean;
+  readonly media?: {
+    readonly imageCount: number;
+    readonly documentCount: number;
+    readonly pageCount?: number;
+    readonly renderedPages?: number;
+    readonly pathway?: string;
+    readonly isScanned?: boolean;
+  };
 } {
   let output = '';
   let isError = false;
+  let imageCount = 0;
+  let documentCount = 0;
   for (const block of message.content) {
     if (block.type !== 'tool_result') continue;
     output +=
@@ -397,12 +407,28 @@ function toolResultPreview(message: Message): {
         ? block.content
         : block.content.map((part) => part.text).join('');
     isError ||= block.isError === true;
+    imageCount += block.images?.length ?? 0;
+    documentCount += block.documents?.length ?? 0;
   }
   const truncated = output.length > MAX_SSE_TOOL_OUTPUT_CHARS;
+  const meta = message.metadata;
+  const isPdf = meta?.kind === 'pdf';
+  const media =
+    imageCount > 0 || documentCount > 0 || isPdf
+      ? {
+          imageCount,
+          documentCount,
+          ...(typeof meta?.pageCount === 'number' ? { pageCount: meta.pageCount } : {}),
+          ...(typeof meta?.renderedPages === 'number' ? { renderedPages: meta.renderedPages } : {}),
+          ...(typeof meta?.pathway === 'string' ? { pathway: meta.pathway } : {}),
+          ...(typeof meta?.isScanned === 'boolean' ? { isScanned: meta.isScanned } : {}),
+        }
+      : undefined;
   return {
     output: truncated ? output.slice(0, MAX_SSE_TOOL_OUTPUT_CHARS) : output,
     isError,
     truncated,
+    ...(media ? { media } : {}),
   };
 }
 

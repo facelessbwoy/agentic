@@ -31,6 +31,7 @@ function toPosix(p: string): string {
 
 interface MemoryFileRecord {
   readonly content: string;
+  readonly binary?: Buffer;
   readonly mtimeMs: number;
 }
 
@@ -134,9 +135,9 @@ export class InMemoryExecutionEnvironment implements ExecutionEnvironment {
       throw new Error(`ENOENT: no such file "${filePath}"`);
     }
     if (encoding === 'base64') {
-      return Buffer.from(record.content, 'utf8').toString('base64');
+      return (record.binary ?? Buffer.from(record.content, 'utf8')).toString('base64');
     }
-    return record.content;
+    return record.binary ? record.binary.toString('utf8') : record.content;
   }
 
   public async writeFile(filePath: string, content: string): Promise<void> {
@@ -145,6 +146,30 @@ export class InMemoryExecutionEnvironment implements ExecutionEnvironment {
       content,
       mtimeMs: this.nextMtimeMs(),
     });
+  }
+
+  public async writeBinaryFile(filePath: string, data: Uint8Array): Promise<void> {
+    const resolved = this.resolvePath(filePath);
+    const buf = Buffer.from(data);
+    this.files.set(resolved, {
+      content: '',
+      binary: buf,
+      mtimeMs: this.nextMtimeMs(),
+    });
+  }
+
+  public async deleteFile(filePath: string): Promise<void> {
+    const resolved = this.resolvePath(filePath);
+    if (this.files.has(resolved)) {
+      this.files.delete(resolved);
+      return;
+    }
+    const prefix = resolved.endsWith('/') ? resolved : `${resolved}/`;
+    for (const key of Array.from(this.files.keys())) {
+      if (key.startsWith(prefix)) {
+        this.files.delete(key);
+      }
+    }
   }
 
   public async listFiles(
@@ -175,7 +200,7 @@ export class InMemoryExecutionEnvironment implements ExecutionEnvironment {
             path: relPath,
             name: first,
             isDirectory,
-            sizeBytes: isDirectory ? undefined : Buffer.byteLength(record.content, 'utf8'),
+            sizeBytes: isDirectory ? undefined : (record.binary?.byteLength ?? Buffer.byteLength(record.content, 'utf8')),
           });
         }
       } else {
@@ -190,7 +215,7 @@ export class InMemoryExecutionEnvironment implements ExecutionEnvironment {
               path: relPath,
               name: seg,
               isDirectory,
-              sizeBytes: isDirectory ? undefined : Buffer.byteLength(record.content, 'utf8'),
+              sizeBytes: isDirectory ? undefined : (record.binary?.byteLength ?? Buffer.byteLength(record.content, 'utf8')),
             });
           }
         }
@@ -211,7 +236,7 @@ export class InMemoryExecutionEnvironment implements ExecutionEnvironment {
       return {
         exists: true,
         mtimeMs: direct.mtimeMs,
-        size: Buffer.byteLength(direct.content, 'utf8'),
+        size: direct.binary?.byteLength ?? Buffer.byteLength(direct.content, 'utf8'),
         isDirectory: false,
       };
     }

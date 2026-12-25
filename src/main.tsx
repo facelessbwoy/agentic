@@ -1,11 +1,19 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import '../packages/platform/web/src/styles/index.css';
-import '../packages/agent-core/api/frontend/src/styles/theme.css';
-import App from './App.tsx';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// Load each route separately so the docs portal's global CSS does not clash
+// with the chat workspace styles.
+const Route = window.location.pathname.startsWith('/docs')
+  ? lazy(() => import('../packages/platform/web/src/docs/DocsRoute.tsx'))
+  : lazy(() => import('./App.tsx'));
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(
+    <StrictMode>
+      <Suspense fallback={null}>
+        <Route />
+      </Suspense>
+    </StrictMode>,
+  );
+}

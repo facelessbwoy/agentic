@@ -56,12 +56,13 @@ export function createDefaultStaticSections(): PromptSection[] {
     },
     {
       id: 'skills_disclosure_guidance',
-      title: 'Skills & Progressive Loading',
+      title: 'Skills & Marketplace System',
       cacheable: true,
       order: 40,
       content: [
-        '- Available skills are listed by name and description only in the dynamic context.',
-        '- When a task matches a listed skill, invoke the `skill` tool with its name (and any arguments) to load the full instructions before proceeding.',
+        '- You have an active Skills & Multi-Marketplace system (`product`, `claude`, and `openai` marketplaces) powered by `skill`, `find_skills`, and `install_skill`.',
+        '- NEVER invent, guess, or hallucinate skill names. Only call `skill` with a skill name explicitly listed inside the `skill` tool description `<available_skills>` or Available Skills section.',
+        '- When a task could benefit from a skill that is not currently installed, call `find_skills` to search the marketplaces, then call `install_skill` to install and hot-register it before invoking `skill`.',
       ].join('\n'),
     },
     {
@@ -119,16 +120,81 @@ export function formatWorkspaceInstructionsSection(instructions: string, source 
   };
 }
 
+export interface PluginStatusEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description?: string;
+  readonly mcpServerCount?: number;
+  readonly skillsCount?: number;
+  readonly agentsCount?: number;
+}
+
+export function formatPluginsStatusSection(
+  plugins: readonly PluginStatusEntry[],
+): PromptSection {
+  if (plugins.length === 0) {
+    return {
+      id: 'plugins_status',
+      title: 'Connected Plugins & MCP Tools',
+      cacheable: false,
+      order: 28,
+      content: [
+        'Plugin & MCP registry status: Active (0 plugins or remote MCP servers connected right now).',
+        'External plugins, webhooks, and remote HTTP/SSE MCP servers can be registered at any time via `.agent/plugins/`, the Extensions dialog, or `POST /v1/extensions/plugins`.',
+      ].join('\n'),
+    };
+  }
+
+  const lines = plugins.map((p) => {
+    const details: string[] = [];
+    if (p.mcpServerCount && p.mcpServerCount > 0) details.push(`${p.mcpServerCount} MCP`);
+    if (p.skillsCount && p.skillsCount > 0) details.push(`${p.skillsCount} skills`);
+    if (p.agentsCount && p.agentsCount > 0) details.push(`${p.agentsCount} agents`);
+    const meta = details.length > 0 ? ` (${details.join(', ')})` : '';
+    const desc = p.description ? `: ${p.description}` : '';
+    return `- \`${p.id}\` — ${p.name} v${p.version}${meta}${desc}`;
+  });
+
+  return {
+    id: 'plugins_status',
+    title: 'Connected Plugins & MCP Tools',
+    cacheable: false,
+    order: 28,
+    content: [
+      `Plugin & MCP registry status: Active (${plugins.length} connected):`,
+      ...lines,
+    ].join('\n'),
+  };
+}
+
 export interface SkillCatalogEntry {
   readonly name: string;
   readonly description: string;
   readonly tags?: readonly string[];
+  readonly argumentHint?: string;
+  readonly source?: string;
 }
 
 export function formatSkillsCatalogSection(skills: readonly SkillCatalogEntry[]): PromptSection {
+  if (skills.length === 0) {
+    return {
+      id: 'available_skills',
+      title: 'Available Skills',
+      cacheable: false,
+      order: 30,
+      content: [
+        'Installed skills: None currently registered.',
+        'Do not call `skill` with guessed names. Use `find_skills` to browse `product`, `claude`, and `openai` marketplaces, and `install_skill` to install a matching skill first.',
+      ].join('\n'),
+    };
+  }
+
   const lines = skills.map((s) => {
     const tagSuffix = s.tags && s.tags.length > 0 ? ` [${s.tags.join(', ')}]` : '';
-    return `- \`${s.name}\`${tagSuffix}: ${s.description}`;
+    const srcSuffix = s.source ? ` (${s.source})` : '';
+    const argSuffix = s.argumentHint ? ` — args: \`${s.argumentHint}\`` : '';
+    return `- \`${s.name}\`${tagSuffix}${srcSuffix}: ${s.description}${argSuffix}`;
   });
   return {
     id: 'available_skills',
@@ -136,7 +202,7 @@ export function formatSkillsCatalogSection(skills: readonly SkillCatalogEntry[])
     cacheable: false,
     order: 30,
     content: [
-      'The following skills are registered. Call the `skill` tool to load full instructions on demand:',
+      'The following skills are installed. Call the `skill` tool to load full instructions on demand, or use `find_skills` / `install_skill` to discover more:',
       ...lines,
     ].join('\n'),
   };

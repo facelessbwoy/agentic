@@ -127,7 +127,7 @@ export class MemoryManager {
     };
   }
 
-  public async getPromptSection(): Promise<PromptSection | null> {
+  public async getPromptSection(): Promise<PromptSection> {
     const index = await this.store.readIndex();
     return formatMemoryPromptSection(index, {
       maxLines: this.maxIndexLines,

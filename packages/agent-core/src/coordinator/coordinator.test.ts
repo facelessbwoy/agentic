@@ -241,9 +241,10 @@ test('2. SubagentRegistry loads Tier 1 built-ins, Tier 2 .agent/agents/*.md, Tie
   });
   assert.equal(tool.isReadOnly, true);
   assert.equal(tool.isConcurrencySafe?.({} as never), true);
-  assert.ok(tool.description.includes('security-auditor'));
-  assert.ok(tool.description.includes('qa-runner'));
-  assert.ok(tool.description.includes('api-summarizer'));
+  const desc = typeof tool.description === 'function' ? tool.description() : tool.description;
+  assert.ok(desc.includes('security-auditor'));
+  assert.ok(desc.includes('qa-runner'));
+  assert.ok(desc.includes('api-summarizer'));
 });
 
 test('3 & 4. Parallel spawn_agent execution, live event bubbling, context isolation, skill preloading, and per-subagent model routing', async () => {

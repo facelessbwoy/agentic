@@ -68,14 +68,32 @@ export class LocalExecutionEnvironment implements ExecutionEnvironment {
     try {
       canonicalRoot = await fs.realpath(this.cwd);
     } catch {
-      // Fall back to lexical cwd if root does not exist yet.
+      let rootCursor = this.cwd;
+      const tail: string[] = [];
+      while (true) {
+        const parent = path.dirname(rootCursor);
+        if (parent === rootCursor) break;
+        tail.unshift(path.basename(rootCursor));
+        rootCursor = parent;
+        try {
+          const realAncestor = await fs.realpath(rootCursor);
+          canonicalRoot = path.join(realAncestor, ...tail);
+          break;
+        } catch {
+          // Keep walking upward until an existing ancestor is found.
+        }
+      }
     }
 
     let cursor = resolved;
     while (true) {
       try {
         const realCursor = await fs.realpath(cursor);
-        if (!isInsideRoot(canonicalRoot, realCursor)) {
+        const cursorIsCwdAncestor = cursor !== this.cwd && isInsideRoot(cursor, this.cwd);
+        const withinRoot = isInsideRoot(canonicalRoot, realCursor);
+        const validMissingCwdAncestor =
+          cursorIsCwdAncestor && isInsideRoot(realCursor, canonicalRoot);
+        if (!withinRoot && !validMissingCwdAncestor) {
           throw new Error(
             `Path "${inputPath}" resolves outside working directory "${this.cwd}".`,
           );
@@ -209,6 +227,17 @@ export class LocalExecutionEnvironment implements ExecutionEnvironment {
     const resolved = await this.resolveSafePath(filePath);
     await fs.mkdir(path.dirname(resolved), { recursive: true });
     await fs.writeFile(resolved, content, 'utf8');
+  }
+
+  public async writeBinaryFile(filePath: string, data: Uint8Array): Promise<void> {
+    const resolved = await this.resolveSafePath(filePath);
+    await fs.mkdir(path.dirname(resolved), { recursive: true });
+    await fs.writeFile(resolved, data);
+  }
+
+  public async deleteFile(filePath: string): Promise<void> {
+    const resolved = await this.resolveSafePath(filePath);
+    await fs.rm(resolved, { recursive: true, force: true });
   }
 
   public async listFiles(

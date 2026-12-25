@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AgentEngine,
+  DEFAULT_MAX_TURNS,
   EnvCheckpointStore,
   ExtensionRegistry,
   HookRunner,
@@ -401,6 +402,7 @@ test('5. Mid-run EnvCheckpointStore persistence and AgentEngine.resume() continu
       maxTurns: 1,
     }),
   );
+  assert.equal(DEFAULT_MAX_TURNS, 200);
   assert.equal(run1.result.reason, 'max_turns');
   assert.equal(await env.readFile('step.txt'), 'step1');
   assert.equal((await checkpointStore.list()).length, 1);

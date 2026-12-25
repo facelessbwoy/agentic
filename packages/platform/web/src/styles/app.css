@@ -211,6 +211,39 @@ dialog::backdrop { background: #0009; }
 .ext-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; }
 .ext-list li > div { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
 .ext-list small { color: var(--muted); }
+.ext-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pill-tag { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.marketplace { display: flex; flex-direction: column; gap: 10px; }
+.market-controls { display: flex; align-items: center; gap: 8px; }
+.market-search { flex: 1; }
+.source-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.source-btn { padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; }
+.source-btn:hover { background: var(--hover); color: var(--text); }
+.source-btn.active { border-color: var(--accent); color: var(--text); background: var(--raised); }
+.market-list { max-height: 300px; overflow-y: auto; }
+.installed-mark { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--accent); font-size: 12px; font-weight: 550; }
+
+/* Attachments & Dropzone (flat, zero gradients) */
+.dropzone { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.drop-overlay { position: absolute; inset: 8px; z-index: 50; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 14px; background: color-mix(in srgb, var(--panel) 92%, transparent); pointer-events: none; }
+.drop-card { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 20px 28px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); color: var(--text); text-align: center; }
+.drop-card svg { color: var(--accent); }
+.drop-card span { color: var(--muted); font-size: 12.5px; }
+.att-row { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; }
+.att-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12px; }
+.att-thumb { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; flex: none; }
+.att-icon { display: inline-grid; place-items: center; color: var(--muted); flex: none; }
+.att-name { max-width: 180px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.att-badge { padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: 0.02em; flex: none; }
+.att-badge.scanned { border-color: var(--bad); color: var(--bad); }
+.att-meta { color: var(--muted); font-size: 11px; flex: none; }
+.att-remove { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; color: var(--muted); flex: none; }
+.att-remove:hover { background: var(--hover); color: var(--text); }
+.user-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin-bottom: 20px; }
+.user-wrap .user { margin-bottom: 0; }
+.user-atts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 85%; }
+.upload-err { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.upload-err > span { flex: 1; }
 
 @media (max-width: 1100px) {
   .app.with-details { grid-template-columns: 256px minmax(0, 1fr); }
@@ -225,6 +258,7 @@ dialog::backdrop { background: #0009; }
   .chat .icon-btn { opacity: 1; }
   .starters { grid-template-columns: 1fr; }
   .chip > span:first-child { max-width: 110px; }
+  .att-name { max-width: 120px; }
   input, textarea, select { font-size: 16px !important; }
 }
 @media (prefers-reduced-motion: reduce) {
