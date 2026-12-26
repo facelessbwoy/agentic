@@ -18,6 +18,8 @@ import type {
   Plugin,
   Skill,
   UploadedFileRef,
+  UserLocationResponse,
+  UserLocationUpdateInput,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -193,6 +195,19 @@ export const consolidateMemory = (model: string) =>
   json<{ dream: unknown }>('/v1/heartbeat', {
     method: 'POST',
     body: JSON.stringify({ model, force: true }),
+  });
+
+export const getLocation = () => json<UserLocationResponse>('/v1/location');
+
+export const updateLocation = (body: UserLocationUpdateInput) =>
+  json<UserLocationResponse>('/v1/location', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+
+export const clearLocation = () =>
+  json<UserLocationResponse>('/v1/location', {
+    method: 'DELETE',
   });
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {

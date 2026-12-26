@@ -149,6 +149,7 @@ export class MemoryManager {
     readonly provider: LLMProvider;
     readonly modelConfig: ModelConfig;
     readonly sessionNotes: readonly string[];
+    readonly timezone?: string;
     readonly now?: number;
     readonly force?: boolean;
     readonly signal?: AbortSignal;
@@ -164,6 +165,7 @@ export class MemoryManager {
     readonly provider: LLMProvider;
     readonly modelConfig: ModelConfig;
     readonly sessionNotes: readonly string[];
+    readonly timezone?: string;
     readonly now?: number;
     readonly force?: boolean;
     readonly signal?: AbortSignal;

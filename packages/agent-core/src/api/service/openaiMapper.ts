@@ -434,6 +434,16 @@ function toolResultPreview(message: Message): {
 
 export function loopEventToAgentSse(event: LoopEvent): MappedAgentSseEvent | null {
   switch (event.type) {
+    case 'tool_progress':
+      return {
+        event: 'agent.tool_progress',
+        data: {
+          turnCount: event.turnCount,
+          toolCallId: event.toolCallId,
+          message: event.message,
+          ...(event.fraction !== undefined ? { fraction: event.fraction } : {}),
+        },
+      };
     case 'tool_result':
       return {
         event: 'agent.tool_result',

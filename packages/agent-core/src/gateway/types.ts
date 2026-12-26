@@ -221,10 +221,12 @@ export interface ChannelStatusSnapshot {
 
 export interface TurnFeedbackHandle {
   onThinking?(): void;
-  onToolStart?(toolName: string): void;
+  onToolStart?(toolName: string, input?: Readonly<Record<string, unknown>>): void;
   onStage?(label: string): void;
   /** Optional final-reply delivery hook (e.g. edits an active progress draft in place). Return true if delivered. */
   onFinalReply?(message: OutboundMessage): Promise<boolean>;
+  /** Marks final reply delivery as confirmed so an un-edited orphan draft may be cleaned up safely. */
+  onFinalReplyConfirmed?(): void;
   onComplete?(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void> | void;
 }
 

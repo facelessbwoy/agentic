@@ -156,13 +156,47 @@
   - `npm run typecheck`: **0 errors** across `agent-core`, `web`, and root.
   - `compile_applet` & `lint_applet`: **0 errors**.
 
+### Phase 0 (Memory & Temporal Upgrade): Foundation & Bug Fixes
+- **Timezone validation & helper (`packages/agent-core/src/utils/timezone.ts`)**: Added `DEFAULT_TIMEZONE` (`'Africa/Kampala'`), `getConfiguredDefaultTimezone()` (`AGENT_DEFAULT_TIMEZONE` → `TZ` → `'Africa/Kampala'`), `isValidIanaTimezone()`, `normalizeIanaTimezone()`, `formatLocalDateTimeParts()`, `formatLocalDateYYYYMMDD()`, and `formatLocalDayAndDate()`.
+- **System prompt local date (`packages/agent-core/src/prompts/defaults.ts`)**: Fixed the UTC-shift bug by resolving `Today's date` from local calendar parts (`formatLocalDayAndDate`) in the configured/user timezone rather than UTC (`toISOString().slice(0, 10)`), without including exact clock times (preserving prompt-cache prefix stability).
+- **`autoDream` local date & consolidation window (`packages/agent-core/src/memory/manager.ts`)**: Fixed `runAutoDream` to compute local `YYYY-MM-DD` dates in `options.timezone` / configured timezone instead of UTC when consolidating sessions.
+- **WhatsApp progress-draft race fix (`packages/agent-core/src/gateway/channels/whatsapp/status.ts`)**: Serialized `sendNewDraft` behind a pending promise lock (`draftPromise`) and added `closed` checks after `await sendFn(...)` so slow initial sends cannot race with finalization/updates and emit duplicate bubbles or require extra deletions.
+- **Recursive test discovery**: Updated `package.json` test scripts in `packages/agent-core` and `packages/platform/web` to walk subdirectories recursively so nested `tests/**/*.test.ts` suites execute cleanly.
+
+### Phase 0.25 (Memory & Temporal Upgrade): Live `getTime` Tool & Tool Progress UI
+- **`getTime` primitive tool (`packages/agent-core/src/tools/primitives/get-time/`)**:
+  - Added read-only, concurrency-safe `getTimeTool` (`name: 'getTime'`) supporting structured local/target `ianaTimezone` and Open-Meteo place `location` lookup (`resolveLocationTimezone()`), plus UTC epoch, UNIX timestamp, day-of-week, UTC offset, DST status, and optional target-timezone comparison.
+  - Registered `getTime` in `packages/agent-core/src/tools/index.ts`, added per-tool progress labeling (`Checking the time...`, `Fetching live time data...` with Web SSE `agent.tool_progress` dispatch + `ToolCall.tsx` display) and system prompt guidance.
+  - **Open-Meteo licensing note**: Place lookup calls Open-Meteo geocoding (`geocoding-api.open-meteo.com`, free non-commercial CC-BY 4.0) unless `OPEN_METEO_API_KEY` is configured (`customer-geocoding-api.open-meteo.com` commercial endpoint).
+- **Verified with fakes/mocks** (not tested live against external Open-Meteo network):
+  - `packages/agent-core/tests/tools/get-time.test.ts` and `packages/platform/web/src/state/reducer.test.ts` passed.
+
+### Phase 0.5 (Memory & Temporal Upgrade): User Location, Local Dates, Web Search Locale & Settings UI
+- **Per-user privacy-preserving location store (`packages/agent-core/src/utils/userLocation.ts`)**:
+  - Added `UserLocationStore` persisting per-user records in `.agent-state/user-locations.json` via `atomicWriteJson` (keyed by isolated `user:<id>`, `whatsapp:...`, or `web:owner`), never logging or persisting raw IP addresses.
+  - Implemented 5-provider HTTPS GeoIP chain (`freeipapi.com`, `get.geojs.io`, `api.ipapi.is`, `api.ipquery.io`, `api.ip.sb` — substituting `api.ipapi.is`, `api.ipquery.io`, and `api.ip.sb` for `ipwho.is` [non-commercial], `ipapi.co` [non-commercial + key], and `ipinfo.io` [token required; Lite lacks city/currency]), with 3s timeouts, 60-minute HTTP 429 cooldowns, 24h in-memory cache, `isPublicIp()` private/loopback guard, and `AGENT_TRUST_PROXY` / `AGENT_TRUSTED_PROXIES` proxy header verification (`extractClientIp()`).
+  - Enforced strict precedence (`user_stated` > `manual_setting` > `ip_lookup` > default timezone only) and explicit `ipLookupOptOut`.
+- **Per-turn engine, gateway & location-aware `web_search` (`loop/engine.ts`, `prompts/defaults.ts`, `tools/primitives/web-search/`, `gateway/router.ts`, `gateway/backgroundTasks.ts`)**:
+  - Passed per-turn `userTimezone` and `userLocation` into system prompts (`Known user location:` context) and ephemeral per-turn `web_search` descriptions (`buildWebSearchPrompt()`) without mutating shared `AgentEngine` state, enforcing local pricing/currency/unit preference rules when location is known and avoiding invented locations when unknown.
+  - Isolated group chats (`isGroup: true`) so DM/owner location never leaks into group turns or background workers, and never inferred location from WhatsApp phone country codes.
+- **HTTP `/v1/location` API & Web UI (`api/service/routes/location.ts`, `routes/chat.ts`, `routes/heartbeat.ts`, `SettingsDialog.tsx`)**:
+  - Added `GET /v1/location`, `PUT /v1/location`, and `DELETE /v1/location` with IANA timezone, 2-letter country code, 3-letter currency, and `ipLookupOptOut` validation.
+  - Added `"Location & Timezone"` section in Web Settings (`packages/platform/web/src/components/SettingsDialog.tsx`) with city, region, country, country code, IANA timezone (`<datalist>`), currency, opt-out toggle, privacy notice, and Save / Clear / Retry actions.
+  - Updated `.env.example` with `AGENT_DEFAULT_TIMEZONE=`, `AGENT_TRUST_PROXY=`, `AGENT_TRUSTED_PROXIES=`, and `OPEN_METEO_API_KEY=`.
+- **Verification**:
+  - **Tested with fakes/mocks (not live GeoIP/Open-Meteo/WhatsApp)**:
+    - `packages/agent-core/tests/utils/user-location.test.ts`: **7/7** subtests passed (GeoIP 5-provider chain/cooldown/timeout/cache, private & spoofed `X-Forwarded-For` protection, priority & opt-out, per-user HTTP isolation, WhatsApp group/phone isolation, midnight rollover across `Africa/Kampala` / `America/New_York` / `UTC`, `/v1/location` CRUD + validation).
+    - `npm run typecheck` (`0` errors), `npm test` (**212/212** `@harness/agent-core` across 17 suites + **4/4** `@harness/platform-web` across 2 suites), `npm run build` (`vite build` succeeded), `compile_applet` & `lint_applet` (`0` errors).
+  - **Tested live in headless Chromium (`playwright-cli` on `http://localhost:3000`)**:
+    - Verified Settings `Location & Timezone` save/persist across reopen, invalid timezone validation alert (`400 Bad Request` / `role="alert"`), `ipLookupOptOut` toggle, Clear location, desktop (`1440x900`) layout, and responsive mobile (`390x844`) reflow with zero horizontal overflow.
+
 ## Next / Manual Follow-ups
-- All 6 phases of the WhatsApp reliability & cleanup series are complete.
-- Run `git rm -r --cached .agent-state uploads` in your local git clone if previously tracked (no `.git` directory is present in this container). **Git history still holds old `.agent-state/` files** — rotate any leaked WhatsApp credentials and purge history if sharing the repo.
-- Live-test Phase 4 PDF/Office extraction and Phase 5 quoted replies, group reactions, sanitized filenames, and editable progress drafts on real WhatsApp.
+- **Phases 0–0.5 complete.** Stop before Phases 1–4 (memory repository / `USER.md` / `SOUL.md` not started yet).
+- No `.git` directory is present in this container; run `git status`, `git add`, `git commit`, and `git push` from your local git checkout outside the container (and run `git rm -r --cached .agent-state uploads` if previously tracked).
+- Live-test real GeoIP providers (`GET /v1/location`), Open-Meteo `getTime({ location })`, and real WhatsApp message handling outside the offline test mocks when deploying.
 
 ## Open Problems
 - Large orchestration modules (`backgroundTasks.ts`, `whatsapp/index.ts`, `router.ts`, `api/service/files.ts`) remain >1,000 lines and can be decomposed further in future focused refactors if desired.
-- OpenClaw path `extensions/whatsapp/src/inbound/quoted-message.ts` returned HTTP 404 (real path inspected: `extensions/whatsapp/src/quoted-message.ts`). Phase 5 OpenClaw raw GitHub files were not directly fetchable in this container (summary-only).
-- Live WhatsApp delivery, group reactions, and editable progress drafts cannot be verified in this offline container.
+- External network calls (`getTime` Open-Meteo place lookup and 5-provider GeoIP lookup) were verified via mocked `fetch` tests rather than live external traffic inside this container; live WhatsApp message delivery/reactions were not exercised here.
+
 

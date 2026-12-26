@@ -50,3 +50,36 @@ All notable changes for the WhatsApp Gateway Reliability & Cleanup overhaul are 
 - `packages/agent-core/src/gateway/router.ts`: Switched inbound channel attachments to `mediaStaging.ts`, passed view-once audio/video in memory for Gemini (`≤ 20 MiB`), scrubbed ephemeral image/media blocks post-turn and on background promotion, sanitized `replyContext`, and kept `"could not be processed"` wording on attachment rejections.
 - `packages/agent-core/src/prompts/attachments.ts`: Added `escapeXmlAttr`, `sanitizeUntrustedDisplayName`, `escapeDelimiterTags`, `renderSafeFileContextBlock`, and `formatMediaUnsupportedModelReminder`.
 - `packages/agent-core/src/gateway/sendFile.ts`: Added audio/video MIME types and `isAudio`/`isVideo`/`ptt` flags, and explicitly refused view-once filenames before state-directory checks.
+
+## Memory & Temporal Upgrade: Phase 0 — Foundation & Bug Fixes (Tested with fakes)
+
+### Added
+- `packages/agent-core/src/utils/timezone.ts`: `DEFAULT_TIMEZONE` (`'Africa/Kampala'`), `getConfiguredDefaultTimezone()`, `isValidIanaTimezone()`, `normalizeIanaTimezone()`, `formatLocalDateTimeParts()`, `formatLocalDateYYYYMMDD()`, and `formatLocalDayAndDate()`.
+- Recursive `tests/**/*.test.ts` runner scripts in `packages/agent-core/package.json` and `packages/platform/web/package.json`.
+
+### Changed
+- `packages/agent-core/src/prompts/defaults.ts`: Switched `Today's date` from UTC `toISOString().slice(0, 10)` to local calendar formatting in the effective timezone (preserving prompt-cache prefix stability without wall-clock timestamps).
+- `packages/agent-core/src/memory/manager.ts`: `runAutoDream()` now resolves local `YYYY-MM-DD` date windows using `options.timezone` / configured timezone instead of UTC.
+- `packages/agent-core/src/gateway/channels/whatsapp/status.ts`: Serialized `sendNewDraft` creation behind a pending promise lock (`draftPromise`) with `closed` checks after `await sendFn(...)` to eliminate duplicate progress-draft race bubbles.
+
+## Memory & Temporal Upgrade: Phase 0.25 — Live `getTime` Tool & Progress Labels (Tested with mocks/unit tests)
+
+### Added
+- `packages/agent-core/src/tools/primitives/get-time/` (`getTime.ts`, `index.ts`): Added read-only `getTime` primitive tool returning local/target time, UTC/UNIX timestamps, day of week, UTC offset, DST status, and optional Open-Meteo place timezone lookup (`OPEN_METEO_API_KEY` commercial vs CC-BY 4.0 free non-commercial endpoint).
+- `packages/agent-core/tests/tools/get-time.test.ts` & `packages/platform/web/src/state/reducer.test.ts`: Unit tests for `getTime` (IANA conversion, mock Open-Meteo lookup, invalid timezone error handling) and Web SSE `agent.tool_progress` labels.
+
+### Changed
+- Registered `getTime` in `packages/agent-core/src/tools/index.ts`, added progress labels (`Checking the time...`, `Fetching live time data...`), updated system prompt guidance, wired SSE `tool_progress` -> `ToolCall.tsx` in Web UI.
+
+## Memory & Temporal Upgrade: Phase 0.5 — User Location, Local Dates, Web Search Locale & Settings UI (Tested with mocks + local Chromium)
+
+### Added
+- `packages/agent-core/src/utils/userLocation.ts`: `UserLocationStore` (atomic persistence in `.agent-state/user-locations.json`), 5-provider keyless HTTPS GeoIP chain (`freeipapi.com`, `get.geojs.io`, `api.ipapi.is`, `api.ipquery.io`, `api.ip.sb` — substituting `api.ipapi.is`, `api.ipquery.io`, and `api.ip.sb` for `ipwho.is`/`ipapi.co`/`ipinfo.io`), HTTP 429 cooldowns, 3s timeouts, 24h in-memory cache, `isPublicIp()` private/loopback guard, `AGENT_TRUST_PROXY`/`AGENT_TRUSTED_PROXIES` header verification (`extractClientIp()`), precedence (`user_stated > manual_setting > ip_lookup > none`), and explicit `ipLookupOptOut`.
+- `packages/agent-core/src/api/service/routes/location.ts`: `GET /v1/location`, `PUT /v1/location`, and `DELETE /v1/location` endpoints with IANA timezone, 2-letter country code, 3-letter currency, and opt-out validation.
+- `packages/agent-core/tests/utils/user-location.test.ts`: 7 integration subtests covering GeoIP failover/cooldowns, anti-spoofing/private-IP guards, precedence/opt-out, per-user HTTP isolation, WhatsApp group/phone isolation, midnight rollovers, and `/v1/location` CRUD.
+- `.env.example`: Documented `AGENT_DEFAULT_TIMEZONE`, `AGENT_TRUST_PROXY`, `AGENT_TRUSTED_PROXIES`, and `OPEN_METEO_API_KEY`.
+
+### Changed
+- `packages/agent-core/src/loop/engine.ts`, `prompts/defaults.ts`, `tools/primitives/web-search/`, `gateway/router.ts`, `gateway/backgroundTasks.ts`, `api/service/routes/chat.ts`, `api/service/routes/heartbeat.ts`: Threaded per-turn `userTimezone` and `userLocation` into prompts, `autoDream`, and ephemeral per-turn `web_search` descriptions (preference-aware local results/pricing/units without mutating shared state, leaking across users, leaking into group chats, or inferring from phone numbers).
+- `packages/platform/web/src/components/SettingsDialog.tsx`, `lib/api.ts`, `lib/types.ts`, `styles/app.css`: Added responsive `"Location & Timezone"` configuration panel, Save/Clear/opt-out controls, and privacy notice (verified live in headless Chromium on `http://localhost:3000`).
+

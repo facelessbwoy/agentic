@@ -5,6 +5,10 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  getConfiguredDefaultTimezone,
+  normalizeIanaTimezone,
+} from '../../../utils/timezone.js';
 import { ApiHttpError, readJsonBody, sendJson } from '../middleware.js';
 import type { AgentApiServiceContext } from '../types.js';
 
@@ -12,6 +16,7 @@ interface HeartbeatRequestBody {
   readonly model?: string;
   readonly sessionNotes?: readonly string[];
   readonly force?: boolean;
+  readonly timezone?: string;
 }
 
 export async function handleHealthRoute(
@@ -69,6 +74,16 @@ export async function handleHeartbeatRoute(
     ? body.sessionNotes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
     : [];
 
+  const headerUser =
+    typeof req.headers['x-user-id'] === 'string' && req.headers['x-user-id'].trim()
+      ? req.headers['x-user-id'].trim()
+      : 'web:owner';
+  const storedLoc = await ctx.engine.locationStore?.getRecord(headerUser).catch(() => undefined);
+  const timezone =
+    normalizeIanaTimezone(body.timezone) ??
+    storedLoc?.timezone ??
+    getConfiguredDefaultTimezone();
+
   const result = await ctx.engine.memoryManager.runAutoDream({
     provider: resolved.provider,
     modelConfig: {
@@ -76,6 +91,7 @@ export async function handleHeartbeatRoute(
       model: resolved.modelId,
     },
     sessionNotes: notes,
+    timezone,
     force: body.force === true,
   });
 

@@ -756,9 +756,9 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       onThinking: () => {
         draft?.markThinking();
       },
-      onToolStart: (toolName: string) => {
+      onToolStart: (toolName: string, input?: Readonly<Record<string, unknown>>) => {
         reactions?.markTool(toolName);
-        draft?.update(formatToolProgressLabel(toolName));
+        draft?.update(formatToolProgressLabel(toolName, input));
       },
       onStage: (label: string) => {
         draft?.update(label);
@@ -774,6 +774,9 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
           this.loopGuard.recordOutboundText(msg.chatId, formatted);
         }
         return replaced;
+      },
+      onFinalReplyConfirmed: () => {
+        draft?.confirmFinalReplySent();
       },
       onComplete: async (outcome) => {
         if (draft) {

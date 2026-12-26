@@ -26,6 +26,7 @@ export * from './primitives/glob/index.js';
 export * from './primitives/grep/index.js';
 export * from './primitives/web-fetch/index.js';
 export * from './primitives/web-search/index.js';
+export * from './primitives/get-time/index.js';
 
 import { ToolRegistry } from './registry.js';
 import { bashTool } from './primitives/bash/index.js';
@@ -36,6 +37,7 @@ import { globTool } from './primitives/glob/index.js';
 import { grepTool } from './primitives/grep/index.js';
 import { webFetchTool } from './primitives/web-fetch/index.js';
 import { webSearchTool } from './primitives/web-search/index.js';
+import { getTimeTool } from './primitives/get-time/index.js';
 
 export function createDefaultToolRegistry(): ToolRegistry {
   return new ToolRegistry([
@@ -47,5 +49,6 @@ export function createDefaultToolRegistry(): ToolRegistry {
     grepTool,
     webFetchTool,
     webSearchTool,
+    getTimeTool,
   ]);
 }

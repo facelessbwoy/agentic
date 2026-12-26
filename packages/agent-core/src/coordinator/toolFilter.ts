@@ -59,6 +59,7 @@ export const BACKGROUND_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   'skill',
   'web_fetch',
   'web_search',
+  'getTime',
 ]);
 
 export function filterToolsForAgent(

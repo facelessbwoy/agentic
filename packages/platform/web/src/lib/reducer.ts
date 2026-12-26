@@ -49,6 +49,16 @@ function parseArgs(raw: string): Record<string, unknown> | undefined {
 function applyAgentEvent(msg: AssistantMessage, event: string, d: any): AssistantMessage {
   const blocks = msg.blocks;
   switch (event) {
+    case 'agent.tool_progress': {
+      if (!d?.toolCallId || typeof d.message !== 'string') return msg;
+      return {
+        ...msg,
+        blocks: updateTool(blocks, d.toolCallId, (t) => ({
+          ...t,
+          progressLabel: d.message,
+        })),
+      };
+    }
     case 'agent.tool_result': {
       const exists = blocks.some((b) => b.kind === 'tool' && b.id === d.toolCallId);
       const withTool = exists ? blocks : [...blocks, newTool(d.toolCallId, d.toolName)];

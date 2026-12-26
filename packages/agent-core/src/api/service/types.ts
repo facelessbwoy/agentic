@@ -181,6 +181,7 @@ export interface OpenAIErrorEnvelope {
 }
 
 export type AgentSseEventName =
+  | 'agent.tool_progress'
   | 'agent.tool_result'
   | 'agent.subagent_start'
   | 'agent.subagent_event'

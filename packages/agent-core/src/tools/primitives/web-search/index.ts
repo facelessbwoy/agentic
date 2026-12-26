@@ -3,6 +3,8 @@ import {
   WEB_SEARCH_TOOL_NAME,
   WEB_SEARCH_TOOL_PROMPT,
   buildWebSearchPrompt,
+  type BuildWebSearchPromptOptions,
+  type WebSearchLocationContext,
 } from './prompt.js';
 import {
   resolveDefaultSearchProvider,
@@ -25,6 +27,8 @@ export interface CreateWebSearchToolOptions {
   readonly maxResults?: number;
   readonly modelTargetOverride?: string;
   readonly now?: () => number;
+  readonly timezone?: string | null;
+  readonly userLocation?: WebSearchLocationContext;
 }
 
 export function createWebSearchTool(
@@ -34,7 +38,10 @@ export function createWebSearchTool(
 
   return {
     name: WEB_SEARCH_TOOL_NAME,
-    description: buildWebSearchPrompt(options.now),
+    description: buildWebSearchPrompt(options.now, {
+      timezone: options.timezone,
+      userLocation: options.userLocation,
+    }),
     inputSchema: webSearchToolSchema,
     isReadOnly: true,
     isConcurrencySafe: () => true,
@@ -112,6 +119,10 @@ export {
   buildWebSearchPrompt,
   webSearchToolSchema,
 };
-export type { WebSearchToolInput };
+export type {
+  BuildWebSearchPromptOptions,
+  WebSearchLocationContext,
+  WebSearchToolInput,
+};
 export * from './providers.js';
 export * from './synthesize.js';

@@ -95,6 +95,11 @@ import {
 } from './routes/gateway.js';
 import { createDefaultGateway } from '../../gateway/index.js';
 import { handleHealthRoute, handleHeartbeatRoute } from './routes/heartbeat.js';
+import {
+  handleDeleteLocationRoute,
+  handleGetLocationRoute,
+  handleUpdateLocationRoute,
+} from './routes/location.js';
 import { handleModelsListRoute } from './routes/models.js';
 import {
   handleGetSessionRoute,
@@ -222,6 +227,21 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
     if (method === 'POST' && pathname === '/v1/heartbeat') {
       await handleHeartbeatRoute(req, res, ctx, corsHeaders);
       return;
+    }
+
+    if (pathname === '/v1/location') {
+      if (method === 'GET') {
+        await handleGetLocationRoute(req, res, ctx, corsHeaders);
+        return;
+      }
+      if (method === 'PUT') {
+        await handleUpdateLocationRoute(req, res, ctx, corsHeaders);
+        return;
+      }
+      if (method === 'DELETE') {
+        await handleDeleteLocationRoute(req, res, ctx, corsHeaders);
+        return;
+      }
     }
 
     if (method === 'GET' && pathname === '/v1/docs/manifest') {

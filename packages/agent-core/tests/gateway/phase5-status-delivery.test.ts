@@ -236,7 +236,26 @@ describe('Phase 5: Delivery, document filenames, status reactions, and editable 
     assert.equal(sent[2]!.payload.delete, undefined);
     assert.match(String(sent[2]!.payload.text), /Final answer after searching!/);
 
-    // Unfinalized orphaned draft (e.g. final reply sent separately or failed edit) still cleans up cleanly.
+    // Unconfirmed orphan draft on 'ok' MUST NOT be deleted (prevents missing final answer if send wasn't confirmed).
+    const unconfirmedSent: Array<{ jid: string; payload: Record<string, unknown> }> = [];
+    const unconfirmedDraft = createWhatsappProgressDraftController({
+      enabled: true,
+      chatId: '256700000333@s.whatsapp.net',
+      delayMs: 10,
+      minEditIntervalMs: 10,
+      sendMessage: async (jid, payload) => {
+        unconfirmedSent.push({ jid, payload: payload as Record<string, unknown> });
+        return { key: { id: 'UNCONFIRMED_1', remoteJid: jid, fromMe: true } } as WAMessage;
+      },
+    });
+    unconfirmedDraft.start();
+    await new Promise((r) => setTimeout(r, 45));
+    await unconfirmedDraft.clearOrComplete('ok');
+    assert.equal(unconfirmedSent.length, 2);
+    assert.equal(unconfirmedSent[1]!.payload.delete, undefined, 'Draft must NEVER be deleted without confirmed final reply');
+    assert.match(String(unconfirmedSent[1]!.payload.text), /Reply delivery could not be confirmed/i);
+
+    // Once final reply delivery IS confirmed separately (e.g. attachments / multi-chunk), orphan draft deletes cleanly.
     const orphanSent: Array<{ jid: string; payload: Record<string, unknown> }> = [];
     const orphan = createWhatsappProgressDraftController({
       enabled: true,
@@ -250,6 +269,7 @@ describe('Phase 5: Delivery, document filenames, status reactions, and editable 
     });
     orphan.start();
     await new Promise((r) => setTimeout(r, 45));
+    orphan.confirmFinalReplySent();
     await orphan.clearOrComplete('ok');
     assert.equal(orphanSent.length, 2);
     assert.equal((orphanSent[1]!.payload.delete as { id?: string } | undefined)?.id, 'ORPHAN_1');

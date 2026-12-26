@@ -23,8 +23,14 @@ import {
   DEFAULT_WORKSPACE_INSTRUCTIONS_PATH,
   SystemPromptBuilder,
 } from '../prompts/builder.js';
-import type { PromptSection, RuntimeEnvironmentMeta } from '../prompts/defaults.js';
+import type { PromptSection, PromptUserLocation, RuntimeEnvironmentMeta } from '../prompts/defaults.js';
 import type { ModelCatalog, ProviderRegistry } from '../providers/index.js';
+import { buildWebSearchPrompt } from '../tools/primitives/web-search/prompt.js';
+import {
+  getConfiguredDefaultTimezone,
+  normalizeIanaTimezone,
+} from '../utils/timezone.js';
+import { UserLocationStore } from '../utils/userLocation.js';
 import {
   createTextMessage,
   extractTextContent,
@@ -65,6 +71,7 @@ export interface AgentEngineOptions {
   /** Separate execution environment for runtime checkpoints, memory, and spilled tool outputs. */
   readonly stateEnv?: ExecutionEnvironment;
   readonly checkpointStore?: CheckpointStore;
+  readonly locationStore?: UserLocationStore;
   /** Auto-load `.agent/AGENTS.md`, `.agent/skills/`, and `.agent/plugins/` on first run (default: true). */
   readonly autoLoadWorkspace?: boolean;
   readonly workspaceInstructionsPath?: string;
@@ -113,6 +120,10 @@ export interface AgentRunParams {
   readonly excludedToolNames?: readonly string[];
   /** Optional per-turn steering gate for mid-run message admission. */
   readonly steeringGate?: SteeringGateDrainSource;
+  /** Optional per-turn IANA timezone (`null` forces explicit UTC fallback). */
+  readonly userTimezone?: string | null;
+  /** Optional per-turn user location (omitted in group chats). */
+  readonly userLocation?: PromptUserLocation;
   readonly metadata?: Readonly<Record<string, unknown>>;
   readonly signal?: AbortSignal;
 }
@@ -149,6 +160,7 @@ export class AgentEngine {
   public readonly env: ExecutionEnvironment;
   public readonly stateEnv: ExecutionEnvironment;
   public readonly checkpointStore: CheckpointStore;
+  public readonly locationStore: UserLocationStore;
   private readonly options: AgentEngineOptions;
   private workspaceLoaded = false;
 
@@ -170,6 +182,8 @@ export class AgentEngine {
     this.memoryManager =
       options.memoryManager ?? new MemoryManager({ store: new EnvMemoryStore(this.stateEnv) });
     this.checkpointStore = options.checkpointStore ?? new EnvCheckpointStore(this.stateEnv);
+    this.locationStore =
+      options.locationStore ?? new UserLocationStore(this.stateEnv, undefined, options.deps?.now);
   }
 
   public get defaultFallbackModelTarget(): string | undefined {
@@ -222,23 +236,22 @@ export class AgentEngine {
     additionalSystemPrompt?: string,
     additionalSystemSections?: readonly PromptSection[],
     activeMemoryManager: MemoryManager | undefined = this.memoryManager,
+    userTimezone?: string | null,
+    userLocation?: PromptUserLocation,
   ): Promise<{
     readonly cacheableSystemPrompt: string;
     readonly dynamicSystemPrompt: string;
   }> {
     const builder = SystemPromptBuilder.withDefaults();
+    const nowMs = this.options.deps?.now?.() ?? Date.now();
 
-    if (this.options.runtimeMeta) {
-      builder.setRuntimeContext({
-        cwd: this.env.cwd,
-        ...this.options.runtimeMeta,
-      });
-    } else {
-      builder.setRuntimeContext({
-        cwd: this.env.cwd,
-        currentDate: new Date().toISOString().slice(0, 10),
-      });
-    }
+    builder.setRuntimeContext({
+      cwd: this.env.cwd,
+      nowMs,
+      ...(this.options.runtimeMeta ?? {}),
+      ...(userTimezone !== undefined ? { timezone: userTimezone } : {}),
+      ...(userLocation !== undefined ? { userLocation } : {}),
+    });
 
     const instructionsOverride =
       overrideInstructions ?? this.options.workspaceInstructionsOverride;
@@ -312,6 +325,7 @@ export class AgentEngine {
     modelTarget: string,
     reasoningEffort?: ReasoningEffort,
     activeMemoryManager: MemoryManager | undefined = this.memoryManager,
+    timezone?: string,
   ): Promise<void> {
     await this.hookRunner.run('session_end', {
       sessionId: result.state.sessionId,
@@ -338,6 +352,7 @@ export class AgentEngine {
           reasoningEffort,
         },
         sessionNotes: [this.buildSessionNote(result)],
+        timezone,
         now: this.options.deps?.now?.(),
       })
       .then((res) => {
@@ -376,6 +391,8 @@ export class AgentEngine {
       readonly additionalTools?: readonly AnyAgentTool[];
       readonly excludedToolNames?: readonly string[];
       readonly steeringGate?: SteeringGateDrainSource;
+      readonly userTimezone?: string | null;
+      readonly userLocation?: PromptUserLocation;
       readonly signal?: AbortSignal;
     },
   ): AsyncGenerator<LoopEvent, LoopTerminalResult> {
@@ -386,19 +403,57 @@ export class AgentEngine {
       params.excludedToolNames && params.excludedToolNames.length > 0
         ? new Set(params.excludedToolNames)
         : undefined;
+
+    const explicitNullTz =
+      params.userTimezone === null ||
+      (params.userTimezone === undefined && this.options.runtimeMeta?.timezone === null);
+    const effectiveLocation = params.userLocation ?? this.options.runtimeMeta?.userLocation;
+    const effectiveTz = explicitNullTz
+      ? undefined
+      : normalizeIanaTimezone(
+          params.userTimezone ??
+            effectiveLocation?.timezone ??
+            this.options.runtimeMeta?.timezone ??
+            undefined,
+        ) ?? getConfiguredDefaultTimezone();
+
+    const hasAdditionalWebSearch = Boolean(
+      params.additionalTools?.some((t) => t.name === 'web_search'),
+    );
+    const shouldCustomizeWebSearch =
+      this.toolRegistry.has('web_search') &&
+      !excludedSet?.has('web_search') &&
+      !hasAdditionalWebSearch;
+
+    const toolList = [
+      ...this.toolRegistry.list().map((t) =>
+        shouldCustomizeWebSearch && t.name === 'web_search'
+          ? {
+              ...t,
+              description: buildWebSearchPrompt(this.options.deps?.now, {
+                timezone: explicitNullTz ? null : effectiveTz,
+                userLocation: effectiveLocation,
+              }),
+            }
+          : t,
+      ),
+      ...(params.additionalTools ?? []),
+    ].filter((t) => !excludedSet?.has(t.name));
+
     const effectiveToolRegistry =
-      (params.additionalTools && params.additionalTools.length > 0) || excludedSet
-        ? new ToolRegistry(
-            [...this.toolRegistry.list(), ...(params.additionalTools ?? [])].filter(
-              (t) => !excludedSet?.has(t.name),
-            ),
-          )
+      (params.additionalTools && params.additionalTools.length > 0) ||
+      excludedSet ||
+      shouldCustomizeWebSearch
+        ? new ToolRegistry(toolList)
         : this.toolRegistry;
+
     const prompts = await this.assemblePrompts(
       params.workspaceInstructionsOverride,
       params.additionalSystemPrompt,
       params.additionalSystemSections,
       activeMemoryManager,
+      params.userTimezone,
+      params.userLocation,
     );
 
     const loopParams: QueryLoopParams = {
@@ -448,6 +503,7 @@ export class AgentEngine {
       params.modelTarget,
       params.reasoningEffort,
       activeMemoryManager,
+      effectiveTz,
     );
     return result;
   }
@@ -499,6 +555,8 @@ export class AgentEngine {
       additionalTools: params.additionalTools,
       excludedToolNames: params.excludedToolNames,
       steeringGate: params.steeringGate,
+      userTimezone: params.userTimezone,
+      userLocation: params.userLocation,
       signal: params.signal,
     });
   }
@@ -571,6 +629,8 @@ export class AgentEngine {
       additionalTools: params.additionalTools,
       excludedToolNames: params.excludedToolNames,
       steeringGate: params.steeringGate,
+      userTimezone: params.userTimezone,
+      userLocation: params.userLocation,
       signal: params.signal,
     });
   }

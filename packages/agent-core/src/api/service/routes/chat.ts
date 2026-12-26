@@ -16,6 +16,7 @@ import {
 import { selectPreferredModel } from '../../../providers/catalog.js';
 import type { ContentBlock, Message } from '../../../types/messages.js';
 import { buildAttachmentContext } from '../files.js';
+import { resolveTurnLocationForHttp } from './location.js';
 import {
   ApiHttpError,
   applyHeaders,
@@ -158,6 +159,13 @@ export async function executeChatRun(params: {
       ? ((await ctx.engine.checkpointStore.load(sessionId))?.turnCount ?? 0)
       : 0;
 
+    const { userTimezone, userLocation } = await resolveTurnLocationForHttp({
+      req,
+      ctx,
+      bodyUser: body.user,
+      isGroup: body.metadata?.isGroup === true,
+    });
+
     const generator = resumeFromCheckpoint
       ? ctx.engine.resume(sessionId, inputText || undefined, {
           overrideContent: params.overrideContent,
@@ -168,6 +176,8 @@ export async function executeChatRun(params: {
           maxOutputTokens,
           maxTurns: priorTurns + (body.max_turns ?? DEFAULT_MAX_TURNS),
           additionalSystemPrompt,
+          userTimezone,
+          userLocation,
           signal: controller.signal,
         })
       : ctx.engine.run({
@@ -181,6 +191,8 @@ export async function executeChatRun(params: {
           temperature: body.temperature,
           maxOutputTokens,
           maxTurns: body.max_turns,
+          userTimezone,
+          userLocation,
           metadata: {
             ...(body.metadata ?? {}),
             ...(body.user ? { user: body.user } : {}),

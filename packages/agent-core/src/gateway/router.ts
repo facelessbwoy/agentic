@@ -17,10 +17,10 @@ import {
   sanitizeUntrustedDisplayName,
   wrapInSystemReminder,
 } from '../prompts/attachments.js';
-import type { PromptSection } from '../prompts/defaults.js';
+import type { PromptSection, PromptUserLocation } from '../prompts/defaults.js';
 import { selectFallbackModel, selectPreferredModel } from '../providers/catalog.js';
 import type { ContentBlock, ImageMediaType, Message } from '../types/messages.js';
-import { createInitialLoopState, type LoopState } from '../types/state.js';
+import type { LoopState } from '../types/state.js';
 import { getDefaultToolTimeoutMs } from '../tools/orchestrator.js';
 import { processImageForModel } from '../utils/imageProcessor.js';
 import {
@@ -45,7 +45,6 @@ import {
   createBackgroundTaskTools,
   DEFAULT_TASK_IDLE_TIMEOUT_MS,
   DEFAULT_TASK_TIMEOUT_MS,
-  extractCompletedNonRepeatableActions,
   formatDurationShort,
   isActiveTaskStatus,
   sanitizeLoopStateForResume,
@@ -91,7 +90,6 @@ import {
 const DEFAULT_GATEWAY_MAX_TURNS_PER_TURN = 6;
 const DEFAULT_GATEWAY_MODEL_IDLE_TIMEOUT_MS = DEFAULT_TASK_IDLE_TIMEOUT_MS;
 const DEFAULT_GATEWAY_MAX_TOTAL_TIMEOUT_MS = DEFAULT_TASK_TIMEOUT_MS;
-const DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS = 0;
 const DEFAULT_DELIVERY_RETRIES = 3;
 const DEFAULT_DELIVERY_RETRY_BASE_MS = 40;
 const MODEL_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -343,7 +341,7 @@ export interface AgentGatewayOptions {
 interface ActiveTurnHandle {
   readonly controller: AbortController;
   readonly steeringGate: SteeringGate<InboundEnvelope>;
-  reason?: 'stop' | 'reset' | 'idle_timeout' | 'ceiling_timeout' | 'promote_time';
+  reason?: 'stop' | 'reset' | 'idle_timeout' | 'ceiling_timeout';
 }
 
 interface ParsedGatewayControlCommand {
@@ -1180,9 +1178,6 @@ export class AgentGateway implements GatewayInboundSink {
     const ceilingTimeoutError = new Error(
       `Reached maximum execution ceiling (${formatDurationShort(this.maxTotalTimeoutMs)}).`,
     );
-    const promoteTimeError = new Error(
-      `Foreground time budget reached (${formatDurationShort(this.foregroundPromoteAfterMs)}); promoting to background.`,
-    );
     const abortRacePromise = new Promise<never>((_resolve, reject) => {
       rejectAbortRace = reject;
     });
@@ -1191,7 +1186,6 @@ export class AgentGateway implements GatewayInboundSink {
 
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let inToolBatch = false;
-    let hasObservedProgress = false;
 
     const clearIdleTimer = (): void => {
       if (idleTimer !== undefined) {
@@ -1223,13 +1217,6 @@ export class AgentGateway implements GatewayInboundSink {
     }, this.maxTotalTimeoutMs);
     ceilingTimer.unref?.();
 
-    let promoteTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearPromoteTimer = (): void => {
-      if (promoteTimer !== undefined) {
-        clearTimeout(promoteTimer);
-        promoteTimer = undefined;
-      }
-    };
     // Never automatically promote a foreground chat turn after N seconds.
     // Only the LLM Coordinator may hand work off via `start_background_task`.
 
@@ -1263,14 +1250,6 @@ export class AgentGateway implements GatewayInboundSink {
     });
 
     let hasEphemeralMedia = false;
-    let savedCheckpointForPromo: LoopState | null = null;
-    let initialMessagesForPromo: Message[] | undefined;
-    let channelAttachmentRefsForPromo: UploadedFileRef[] = [];
-    let attributedTextForPromo = envelope.text;
-    let modelTargetForPromo: string | undefined;
-    let scopedMemoryForPromo: MemoryManager | undefined;
-    const turnCompletedNonRepeatable: string[] = [];
-    let lastAssistantSnippet = '';
     const turnFeedback = !isInternalBgEvent
       ? this.adapters.get(envelope.channelId)?.beginTurnFeedback?.(envelope)
       : undefined;
@@ -1290,149 +1269,9 @@ export class AgentGateway implements GatewayInboundSink {
       }
     };
 
-    const promoteActiveTurnToBackground = async (
-      reason: 'steps' | 'time',
-      terminalState?: LoopState,
-      partialFinalText?: string,
-    ): Promise<void> => {
-      const latestCheckpoint =
-        terminalState ?? (await this.engine.checkpointStore.load(sessionId).catch(() => null));
-
-      const rawBaseState: LoopState =
-        latestCheckpoint ??
-        savedCheckpointForPromo ?? {
-          ...createInitialLoopState(sessionId),
-          messages:
-            initialMessagesForPromo && initialMessagesForPromo.length > 0
-              ? [...initialMessagesForPromo]
-              : [
-                  {
-                    role: 'user',
-                    content: [{ type: 'text', text: attributedTextForPromo }],
-                    timestamp: turnWallStart,
-                  },
-                ],
-        };
-      // Strict privacy boundary: ALWAYS scrub view-once image & media blocks before
-      // handing a checkpoint to a background worker or re-saving foreground state.
-      const baseState = scrubEphemeralMediaFromState(rawBaseState).state;
-
-      const extractedFromCheckpoint = extractCompletedNonRepeatableActions(
-        baseState.messages,
-        (toolName) => this.engine.toolRegistry.get(toolName)?.isReadOnly,
-      );
-      const mergedActions = Array.from(
-        new Set([...extractedFromCheckpoint, ...turnCompletedNonRepeatable]),
-      ).slice(-20);
-
-      const partialSummary = (partialFinalText?.trim() || lastAssistantSnippet.trim() || undefined);
-      const rawGoal = envelope.text.replace(/\s+/g, ' ').trim();
-      const shortDesc =
-        rawGoal.length > 80 ? `${rawGoal.slice(0, 77)}...` : rawGoal || 'Continued task';
-      const workerModel = await this.resolveWorkerModelTarget().catch(() => modelTargetForPromo);
-
-      const promo = await this.backgroundTasks.launchFromForeground({
-        origin: {
-          sessionId,
-          channelId: envelope.channelId,
-          chatId: envelope.chatId,
-          canonicalChatId: envelope.canonicalChatId?.trim() || envelope.chatId,
-          isGroup: Boolean(envelope.isGroup),
-          groupName: envelope.groupName,
-          senderId: envelope.senderId,
-          senderName: envelope.senderName,
-          replyToMessageId: envelope.messageId,
-          isSelfChat: envelope.isSelfChat,
-          agentName: envelope.agentName || 'Skye',
-        },
-        description: shortDesc,
-        prompt: attributedTextForPromo || envelope.text,
-        checkpointState: baseState,
-        promotionReason: reason,
-        ...(channelAttachmentRefsForPromo.length > 0
-          ? { attachments: channelAttachmentRefsForPromo }
-          : {}),
-        completedNonRepeatableActions: mergedActions,
-        partialSummary,
-        modelTarget: workerModel ?? modelTargetForPromo,
-        timeoutMs: this.maxTotalTimeoutMs,
-        idleTimeoutMs: this.idleTimeoutMs,
-        toolTimeoutMs: this.toolTimeoutMs,
-        memoryManager: scopedMemoryForPromo,
-      });
-
-      const carriedText =
-        channelAttachmentRefsForPromo.length > 0
-          ? 'with your photo/files and our chat context'
-          : 'with our chat context';
-
-      const handoffReply =
-        promo.status === 'accepted'
-          ? [
-              partialSummary ? `${partialSummary}\n\n` : '',
-              `Still on this — it needs a bit more time, so I moved it to the background (\`${promo.taskId}\`) ${carriedText} saved`,
-              mergedActions.length > 0
-                ? ' so I won\'t redo what\'s already done'
-                : '',
-              '. Keep chatting normally — ask "how far?" anytime and I\'ll update you as it goes.',
-            ].join('')
-          : [
-              partialSummary ? `${partialSummary}\n\n` : '',
-              `I saved where I got so far, though my background slots are full right now (${promo.error ?? 'limit reached'}). Stop or finish one, or tell me to pick this back up in a bit.`,
-            ].join('');
-
-      // Reset foreground checkpoint cleanly onto an assistant turn so live follow-up
-      // messages ("how far?", new questions) keep flowing without re-entering the tool loop.
-      const cleanForeground = sanitizeLoopStateForResume(
-        baseState,
-        Date.now(),
-        handoffReply,
-      );
-      const cleanMsgs = [...cleanForeground.state.messages];
-      if (cleanMsgs.length === 0 || cleanMsgs[cleanMsgs.length - 1]!.role !== 'assistant') {
-        cleanMsgs.push({
-          role: 'assistant',
-          content: [{ type: 'text', text: handoffReply }],
-          timestamp: Date.now(),
-        });
-      }
-      await this.engine.checkpointStore.save(sessionId, {
-        ...cleanForeground.state,
-        sessionId,
-        messages: cleanMsgs,
-      });
-
-      await this.deliverMessage(
-        envelope,
-        {
-          channelId: envelope.channelId,
-          chatId: envelope.chatId,
-          replyToMessageId: envelope.messageId,
-          text: handoffReply,
-        },
-        corrId,
-      );
-      turnSucceeded = promo.status === 'accepted';
-      const totalMs = Date.now() - turnWallStart;
-      this.logger.recordTiming('total', totalMs);
-      this.logger.log('turn_complete', {
-        corrId,
-        channelId: envelope.channelId,
-        chatId: envelope.chatId,
-        durationMs: totalMs,
-        data: {
-          reason: `promoted_${reason}`,
-          promotedTaskId: promo.taskId,
-          succeeded: turnSucceeded,
-        },
-      });
-      await markHistoryOnce();
-    };
-
     const executeTurnBody = async (): Promise<void> => {
       const pinnedModelTarget = envelope.modelTarget?.trim() || undefined;
       const modelTarget = pinnedModelTarget ?? (await this.resolveModelTarget());
-      modelTargetForPromo = modelTarget;
       const slash = modelTarget.indexOf('/');
       const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
       const modelId = slash === -1 ? modelTarget : modelTarget.slice(slash + 1);
@@ -1621,8 +1460,6 @@ export class AgentGateway implements GatewayInboundSink {
         }
       }
 
-      channelAttachmentRefsForPromo = channelAttachmentRefs;
-
       const channelAttachmentBlocks: ContentBlock[] =
         channelAttachmentRefs.length > 0
           ? await buildAttachmentContext({
@@ -1644,7 +1481,6 @@ export class AgentGateway implements GatewayInboundSink {
             ? `[${speakerLabel}]: ${envelope.text}`
             : envelope.text
           : '';
-      attributedTextForPromo = attributedText || envelope.text;
 
       const contentBlocks: ContentBlock[] = [];
       if (overflowSummary) {
@@ -1701,7 +1537,8 @@ export class AgentGateway implements GatewayInboundSink {
       }
 
       const outboundAttachments: OutboundAttachment[] = [];
-      let savedCheckpoint = await this.engine.checkpointStore.load(sessionId);
+      const savedCheckpointRaw = await this.engine.checkpointStore.load(sessionId);
+      let savedCheckpoint = savedCheckpointRaw;
       if (savedCheckpoint) {
         const sanitized = sanitizeDanglingCheckpoint(savedCheckpoint);
         if (sanitized.changed) {
@@ -1709,9 +1546,7 @@ export class AgentGateway implements GatewayInboundSink {
           await this.engine.checkpointStore.save(sessionId, savedCheckpoint);
         }
       }
-      savedCheckpointForPromo = savedCheckpoint;
       const scopedMemoryManager = this.resolveScopedMemoryManager(envelope);
-      scopedMemoryForPromo = scopedMemoryManager;
       const agentDisplayName = envelope.agentName || 'Skye';
 
       let initialMessagesForRun: Message[] | undefined;
@@ -1739,7 +1574,6 @@ export class AgentGateway implements GatewayInboundSink {
             },
           ];
         }
-        initialMessagesForPromo = initialMessagesForRun;
       } else if (envelope.undeliveredHistory && envelope.undeliveredHistory.length > 0) {
         const catchUp = buildUndeliveredHistoryBlocks({
           history: envelope.undeliveredHistory,
@@ -1909,6 +1743,7 @@ export class AgentGateway implements GatewayInboundSink {
       }
 
       if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== turnGeneration) {
+        turnFeedbackOutcome = 'cancelled';
         return;
       }
 
@@ -1947,6 +1782,26 @@ export class AgentGateway implements GatewayInboundSink {
         },
       });
 
+      const dmLocationRecord = envelope.isGroup
+        ? undefined
+        : await this.engine.locationStore
+            ?.resolveForUser({
+              userKey: `${envelope.channelId}:${envelope.canonicalChatId?.trim() || envelope.chatId}`,
+            })
+            .catch(() => undefined);
+      const turnUserLocation: PromptUserLocation | undefined =
+        !envelope.isGroup && dmLocationRecord?.hasExactLocation
+          ? {
+              city: dmLocationRecord.city,
+              region: dmLocationRecord.region,
+              country: dmLocationRecord.country,
+              countryCode: dmLocationRecord.countryCode,
+              currency: dmLocationRecord.currency,
+              timezone: dmLocationRecord.timezone,
+            }
+          : undefined;
+      const turnUserTimezone = envelope.isGroup ? undefined : dmLocationRecord?.timezone;
+
       const generator = savedCheckpoint
         ? this.engine.resume(sessionId, attributedText || undefined, {
             overrideContent: resumeContentBlocks,
@@ -1961,6 +1816,8 @@ export class AgentGateway implements GatewayInboundSink {
             memoryManager: scopedMemoryManager,
             additionalTools,
             steeringGate,
+            userTimezone: turnUserTimezone,
+            userLocation: turnUserLocation,
           })
         : this.engine.run({
             sessionId,
@@ -1976,6 +1833,8 @@ export class AgentGateway implements GatewayInboundSink {
             memoryManager: scopedMemoryManager,
             additionalTools,
             steeringGate,
+            userTimezone: turnUserTimezone,
+            userLocation: turnUserLocation,
             initialMessages: initialMessagesForRun,
             metadata: {
               gateway: true,
@@ -1992,7 +1851,6 @@ export class AgentGateway implements GatewayInboundSink {
       let terminalFinalText = '';
       let terminalReason: string | undefined;
       let terminalError: string | undefined;
-      let terminalState: LoopState | undefined;
       while (true) {
         if (activeHandle.reason === 'idle_timeout') {
           throw idleTimeoutError;
@@ -2000,15 +1858,11 @@ export class AgentGateway implements GatewayInboundSink {
         if (activeHandle.reason === 'ceiling_timeout') {
           throw ceilingTimeoutError;
         }
-        if (activeHandle.reason === 'promote_time') {
-          throw promoteTimeError;
-        }
         const next = await Promise.race([generator.next(), abortRacePromise]);
         if (next.done) {
           terminalFinalText = next.value.finalText;
           terminalReason = next.value.reason;
           terminalError = next.value.error;
-          terminalState = next.value.state;
           clearIdleTimer();
           break;
         }
@@ -2016,19 +1870,17 @@ export class AgentGateway implements GatewayInboundSink {
         if (ev.type === 'turn_start') {
           inToolBatch = false;
           if (ev.turnCount > 1) {
-            hasObservedProgress = true;
             turnFeedback?.onThinking?.();
           }
           armIdleTimer();
           modelReqAt = Date.now();
           sawFirstToken = false;
         } else if (ev.type === 'model_chunk') {
-          hasObservedProgress = true;
           armIdleTimer();
-          if (ev.chunk.type === 'text_delta') {
-            lastAssistantSnippet = `${lastAssistantSnippet}${ev.chunk.delta}`.slice(-800);
-          } else if (ev.chunk.type === 'tool_call_start' && ev.chunk.toolName) {
+          if (ev.chunk.type === 'tool_call_start' && ev.chunk.toolName) {
             turnFeedback?.onToolStart?.(ev.chunk.toolName);
+          } else if (ev.chunk.type === 'tool_call_end' && ev.chunk.toolName) {
+            turnFeedback?.onToolStart?.(ev.chunk.toolName, ev.chunk.input);
           }
           if (
             !sawFirstToken &&
@@ -2046,7 +1898,6 @@ export class AgentGateway implements GatewayInboundSink {
             });
           }
         } else if (ev.type === 'tool_progress') {
-          hasObservedProgress = true;
           if (ev.message) turnFeedback?.onStage?.(ev.message);
         } else if (
           ev.type === 'compaction' ||
@@ -2055,11 +1906,9 @@ export class AgentGateway implements GatewayInboundSink {
           ev.type === 'subagent_complete' ||
           ev.type === 'checkpoint_saved'
         ) {
-          hasObservedProgress = true;
           armIdleTimer();
           if (ev.type === 'compaction') turnFeedback?.onStage?.('Summarizing context');
         } else if (ev.type === 'recovery') {
-          hasObservedProgress = true;
           armIdleTimer();
           this.logger.log('model_request', {
             corrId,
@@ -2071,22 +1920,15 @@ export class AgentGateway implements GatewayInboundSink {
           });
         } else if (ev.type === 'tool_batch_start') {
           inToolBatch = true;
-          hasObservedProgress = true;
           clearIdleTimer();
           toolBatchStartedAt = Date.now();
         } else if (ev.type === 'tool_result') {
-          hasObservedProgress = true;
           armIdleTimer();
           const toolMs = ev.durationMs ?? (toolBatchStartedAt ? Date.now() - toolBatchStartedAt : undefined);
           if (toolMs !== undefined) this.logger.recordTiming('tools', toolMs);
           const isError =
             Array.isArray(ev.message.content) &&
             ev.message.content.some((b) => b.type === 'tool_result' && Boolean(b.isError));
-          if (!isError && this.engine.toolRegistry.get(ev.call.name)?.isReadOnly !== true) {
-            const args = JSON.stringify(ev.call.input ?? {});
-            const argPreview = args.length > 100 ? `${args.slice(0, 97)}...` : args;
-            turnCompletedNonRepeatable.push(`${ev.call.name}(${argPreview})`);
-          }
           this.logger.log('tool_call', {
             corrId,
             level: isError ? 'warn' : 'info',
@@ -2115,7 +1957,6 @@ export class AgentGateway implements GatewayInboundSink {
       // only the LLM Coordinator hands off via `start_background_task`.
       if (terminalReason === 'max_turns' && !isInternalBgEvent) {
         turnFeedbackOutcome = 'error';
-        clearPromoteTimer();
         clearIdleTimer();
         this.logger.log('error', {
           corrId,
@@ -2140,6 +1981,8 @@ export class AgentGateway implements GatewayInboundSink {
         if (!editedLimit) {
           await this.deliverMessage(envelope, limitOutbound, corrId);
         }
+        turnFeedback?.onFinalReplyConfirmed?.();
+        turnFeedbackOutcome = 'ok';
         await markHistoryOnce();
         return;
       }
@@ -2156,7 +1999,8 @@ export class AgentGateway implements GatewayInboundSink {
       }
 
       // Never spam the user when a background milestone fails to render on a dead model.
-      const isTurnFailure = terminalReason === 'error' || activeHandle.reason === 'idle_timeout';
+      const currentHandleReason: ActiveTurnHandle['reason'] = activeHandle.reason;
+      const isTurnFailure = terminalReason === 'error' || currentHandleReason === 'idle_timeout';
       if (isTurnFailure && isInternalBgEvent && internalEventMeta?.kind === 'milestone') {
         turnFeedbackOutcome = 'cancelled';
         this.logger.log('error', {
@@ -2164,7 +2008,7 @@ export class AgentGateway implements GatewayInboundSink {
           channelId: envelope.channelId,
           chatId: envelope.chatId,
           reason: 'milestone_suppressed_on_error',
-          detail: terminalError || activeHandle.reason || 'model_error',
+          detail: terminalError || currentHandleReason || 'model_error',
         });
         await markHistoryOnce();
         return;
@@ -2172,7 +2016,7 @@ export class AgentGateway implements GatewayInboundSink {
 
       const replyText = isTurnFailure && isInternalBgEvent
         ? `Quick heads-up on "${internalEventMeta?.goal ?? 'your background task'}" (${internalEventMeta?.taskId ?? 'task'}): it ended, but I hit a temporary model issue while summarizing it. Ask me for an update once things are back.`
-        : activeHandle.reason === 'idle_timeout'
+        : currentHandleReason === 'idle_timeout'
           ? 'The model stopped responding (idle timeout) — please try again shortly.'
           : terminalReason === 'error'
             ? terminalError
@@ -2195,6 +2039,7 @@ export class AgentGateway implements GatewayInboundSink {
           ? await turnFeedback.onFinalReply(outboundMsg).catch(() => false)
           : false;
       if (editedInPlace) {
+        turnFeedback?.onFinalReplyConfirmed?.();
         this.logger.log('reply_send', {
           corrId,
           channelId: envelope.channelId,
@@ -2203,6 +2048,7 @@ export class AgentGateway implements GatewayInboundSink {
         });
       } else {
         await this.deliverMessage(envelope, outboundMsg, corrId);
+        turnFeedback?.onFinalReplyConfirmed?.();
       }
 
       if (!isTurnFailure) {
@@ -2236,10 +2082,8 @@ export class AgentGateway implements GatewayInboundSink {
         const isIdleTimeout =
           activeHandle.reason === 'idle_timeout' ||
           activeHandle.reason === 'ceiling_timeout' ||
-          activeHandle.reason === 'promote_time' ||
           err === idleTimeoutError ||
-          err === ceilingTimeoutError ||
-          err === promoteTimeError;
+          err === ceilingTimeoutError;
         this.logger.log(isIdleTimeout ? 'turn_timeout' : 'error', {
           corrId,
           channelId: envelope.channelId,
@@ -2270,8 +2114,15 @@ export class AgentGateway implements GatewayInboundSink {
         const editedErrInPlace = turnFeedback?.onFinalReply
           ? await turnFeedback.onFinalReply(errOutbound).catch(() => false)
           : false;
-        if (!editedErrInPlace) {
-          await this.deliverMessage(envelope, errOutbound, corrId).catch(() => undefined);
+        if (editedErrInPlace) {
+          turnFeedback?.onFinalReplyConfirmed?.();
+        } else {
+          const deliveredErr = await this.deliverMessage(envelope, errOutbound, corrId)
+            .then(() => true)
+            .catch(() => false);
+          if (deliveredErr) {
+            turnFeedback?.onFinalReplyConfirmed?.();
+          }
         }
         // Ensure undelivered message IDs do not loop forever after an honest failure reply.
         await markHistoryOnce();
@@ -2281,7 +2132,6 @@ export class AgentGateway implements GatewayInboundSink {
     } finally {
       clearTimeout(ceilingTimer);
       clearIdleTimer();
-      clearPromoteTimer();
       if (turnFeedback?.onComplete) {
         await Promise.resolve(turnFeedback.onComplete(turnFeedbackOutcome)).catch(() => undefined);
       }

@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview --port=4174 --host=127.0.0.1",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/**/*.test.ts"
+    "test": "node -e \"const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');const walk=(d)=>fs.readdirSync(d,{withFileTypes:true}).flatMap((e)=>{const p=path.join(d,e.name);return e.isDirectory()?walk(p):e.name.endsWith('.test.ts')?[p]:[]});const files=walk('src').sort();const r=cp.spawnSync('tsx',['--test','--test-concurrency=4',...files],{stdio:'inherit'});process.exit(r.status??1)\""
   },
   "dependencies": {
     "lucide-react": "^0.546.0",

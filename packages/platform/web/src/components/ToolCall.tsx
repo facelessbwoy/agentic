@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import {
-  Bot, Check, ChevronRight, CircleSlash, Download, FilePen, FilePlus2, FileText, FolderSearch,
+  Bot, Check, ChevronRight, CircleSlash, Clock, Download, FilePen, FilePlus2, FileText, FolderSearch,
   Globe, Loader2, Plug, Search, Sparkles, Terminal, TextSearch, TriangleAlert, Wrench,
   type LucideIcon,
 } from 'lucide-react';
@@ -15,9 +15,15 @@ interface Meta {
   summary: string;
 }
 
-function describe({ name, input = {} }: ToolBlock): Meta {
+function describe(tool: ToolBlock): Meta {
+  const { name, input = {} } = tool;
   const i = input;
   switch (name) {
+    case 'getTime': return {
+      icon: Clock,
+      label: str(i.description) || tool.progressLabel || 'Checking the time',
+      summary: str(i.location),
+    };
     case 'bash': return { icon: Terminal, label: 'Run', summary: str(i.command) };
     case 'read': return {
       icon: FileText,
@@ -44,7 +50,7 @@ function describe({ name, input = {} }: ToolBlock): Meta {
     };
     default: {
       const mcp = name.startsWith('mcp');
-      return { icon: mcp ? Plug : Wrench, label: name, summary: JSON.stringify(i).slice(0, 120) };
+      return { icon: mcp ? Plug : Wrench, label: tool.progressLabel || name, summary: JSON.stringify(i).slice(0, 120) };
     }
   }
 }

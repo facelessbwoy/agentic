@@ -3,6 +3,12 @@
  * general-purpose agent operating in web, worker, or sandbox runtimes.
  */
 
+import {
+  formatTimestampInTimezone,
+  getConfiguredDefaultTimezone,
+  normalizeIanaTimezone,
+} from '../utils/timezone.js';
+
 export interface PromptSection {
   readonly id: string;
   readonly title?: string;
@@ -79,22 +85,78 @@ export function createDefaultStaticSections(): PromptSection[] {
   ];
 }
 
+export interface PromptUserLocation {
+  readonly city?: string;
+  readonly region?: string;
+  readonly country?: string;
+  readonly countryCode?: string;
+  readonly currency?: string;
+  readonly timezone?: string;
+}
+
 export interface RuntimeEnvironmentMeta {
   readonly runtime?: string;
   readonly cwd?: string;
   readonly currentDate?: string;
-  readonly timezone?: string;
+  /** Optional epoch ms timestamp used to compute local date in `timezone`. */
+  readonly nowMs?: number;
+  /** User/runtime IANA timezone. `null` disables default timezone and falls back explicitly to UTC. */
+  readonly timezone?: string | null;
+  /** Optional per-user location (never set in group chats). */
+  readonly userLocation?: PromptUserLocation;
   readonly extras?: Readonly<Record<string, string>>;
 }
 
 export function formatRuntimeContextSection(meta: RuntimeEnvironmentMeta): PromptSection {
-  const isoDate = (meta.currentDate ?? new Date().toISOString()).slice(0, 10);
+  const explicitNoTz = meta.timezone === null;
+  const locationTz = normalizeIanaTimezone(meta.userLocation?.timezone);
+  const metaTz = normalizeIanaTimezone(meta.timezone ?? undefined);
+  const resolvedTz = explicitNoTz
+    ? locationTz
+    : metaTz ?? locationTz ?? getConfiguredDefaultTimezone();
+
+  const rawDate = meta.currentDate?.trim();
+  const isDateOnlyString = Boolean(rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate));
+  const parsedMs =
+    typeof meta.nowMs === 'number' && Number.isFinite(meta.nowMs)
+      ? meta.nowMs
+      : rawDate && !isDateOnlyString && Number.isFinite(Date.parse(rawDate))
+        ? Date.parse(rawDate)
+        : Date.now();
+
+  const isUtcFallback = !resolvedTz;
+  const effectiveTz = resolvedTz ?? 'UTC';
+  const formatted = formatTimestampInTimezone(parsedMs, effectiveTz);
+  const isoDate = isDateOnlyString && rawDate ? rawDate : formatted.isoDate;
+  const ddmmyy =
+    isDateOnlyString && rawDate
+      ? `${rawDate.slice(8, 10)}/${rawDate.slice(5, 7)}/${rawDate.slice(2, 4)}`
+      : formatted.ddmmyy;
+
+  const city = meta.userLocation?.city?.trim() || '';
+  const region = meta.userLocation?.region?.trim() || '';
+  const country = meta.userLocation?.country?.trim() || '';
+  const hasFullLocation = Boolean(city && region && country);
+
   const lines: string[] = [];
   if (meta.runtime) lines.push(`- Runtime: ${meta.runtime}`);
   if (meta.cwd) lines.push(`- Working directory: ${meta.cwd}`);
-  lines.push(`- Today's date is ${isoDate}.`);
-  lines.push('- For exact live wall-clock time, run `date` via the `bash` tool when explicitly asked.');
-  if (meta.timezone) lines.push(`- Timezone: ${meta.timezone}`);
+  if (hasFullLocation) {
+    lines.push(
+      `The current local date is: ${ddmmyy}. This is the local date in the user's locale, which is: ${city}, ${region}, ${country}. You must use this information to personalize user interactions.`,
+    );
+    lines.push(`- Today's date is ${isoDate}.`);
+    lines.push(`- Timezone: ${effectiveTz}`);
+  } else if (isUtcFallback) {
+    lines.push(`The current date is: ${ddmmyy} (UTC).`);
+    lines.push(`- Today's date is ${isoDate} (UTC).`);
+    lines.push('- Timezone: UTC');
+  } else {
+    lines.push(`The current local date is: ${ddmmyy}.`);
+    lines.push(`- Today's date is ${isoDate}.`);
+    lines.push(`- Timezone: ${effectiveTz}`);
+  }
+  lines.push('- For exact live wall-clock time, call `getTime` (or run `date` via `bash`).');
   if (meta.extras) {
     for (const [k, v] of Object.entries(meta.extras)) {
       lines.push(`- ${k}: ${v}`);

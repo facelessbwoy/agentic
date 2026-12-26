@@ -342,6 +342,8 @@ function describeToolAction(toolName: string): string {
       return 'searching the web';
     case 'web_fetch':
       return 'fetching sources';
+    case 'getTime':
+      return 'checking the time';
     case 'grep':
     case 'search':
       return 'searching workspace';
@@ -1779,6 +1781,25 @@ export class BackgroundTaskManager {
         ];
       }
 
+      const workerLocation = initial.origin.isGroup
+        ? undefined
+        : await this.engine.locationStore
+            ?.resolveForUser({
+              userKey: `${initial.origin.channelId}:${initial.origin.canonicalChatId || initial.origin.chatId}`,
+            })
+            .catch(() => undefined);
+      const workerPromptLocation = workerLocation?.hasExactLocation
+        ? {
+            city: workerLocation.city,
+            region: workerLocation.region,
+            country: workerLocation.country,
+            countryCode: workerLocation.countryCode,
+            currency: workerLocation.currency,
+            timezone: workerLocation.timezone,
+          }
+        : undefined;
+      const workerTimezone = initial.origin.isGroup ? undefined : workerLocation?.timezone;
+
       const generator = isResume
         ? this.engine.resume(initial.bgSessionId, resumePromptText, {
             model: modelTarget,
@@ -1793,6 +1814,8 @@ export class BackgroundTaskManager {
             excludedToolNames: WORKER_EXCLUDED_TOOL_NAMES,
             steeringGate: handle.steeringGate,
             additionalSystemSections: [workerSection],
+            userTimezone: workerTimezone,
+            userLocation: workerPromptLocation,
           })
         : this.engine.run({
             sessionId: initial.bgSessionId,
@@ -1810,6 +1833,8 @@ export class BackgroundTaskManager {
             excludedToolNames: WORKER_EXCLUDED_TOOL_NAMES,
             steeringGate: handle.steeringGate,
             additionalSystemSections: [workerSection],
+            userTimezone: workerTimezone,
+            userLocation: workerPromptLocation,
             metadata: {
               backgroundTask: true,
               taskId: initial.taskId,

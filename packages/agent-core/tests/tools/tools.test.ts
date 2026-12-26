@@ -59,8 +59,8 @@ test('validateToolInput catches missing required fields, wrong types, enums, and
 
 test('partitionToolCalls groups consecutive reads and isolates mutating calls as serial barriers', () => {
   const registry = createDefaultToolRegistry();
-  assert.equal(registry.size, 8);
-  assert.equal(registry.filter({ readOnlyOnly: true }).size, 5);
+  assert.equal(registry.size, 9);
+  assert.equal(registry.filter({ readOnlyOnly: true }).size, 6);
   assert.equal(registry.listSchemas().every((s) => !('execute' in s)), true);
 
   const calls: ToolCall[] = [

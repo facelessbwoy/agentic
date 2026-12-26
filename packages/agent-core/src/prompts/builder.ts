@@ -195,7 +195,7 @@ export async function buildSystemPromptFromEnvironment(
   } else {
     builder.setRuntimeContext({
       cwd: options.env.cwd,
-      currentDate: new Date().toISOString().slice(0, 10),
+      nowMs: Date.now(),
     });
   }
 

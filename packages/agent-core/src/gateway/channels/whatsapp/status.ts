@@ -21,8 +21,17 @@ export const DEFAULT_STATUS_REACTION_DELAY_MS = 800;
 export const DEFAULT_PROGRESS_DRAFT_DELAY_MS = 4_000;
 export const DEFAULT_PROGRESS_DRAFT_MIN_EDIT_MS = 2_000;
 
-export function formatToolProgressLabel(toolName: string): string {
+export function formatToolProgressLabel(
+  toolName: string,
+  input?: Readonly<Record<string, unknown>>,
+): string {
+  const explicitDesc =
+    input && typeof input.description === 'string' ? input.description.trim() : '';
   const name = toolName.trim().toLowerCase();
+  if (explicitDesc.length > 0 && (name === 'gettime' || name === 'get_time' || explicitDesc.length <= 80)) {
+    return explicitDesc.slice(0, 80);
+  }
+  if (name === 'gettime' || name === 'get_time') return 'Checking the time';
   if (name === 'web_search') return 'Searching the web';
   if (name === 'web_fetch') return 'Reading web page';
   if (name === 'read') return 'Reading file';
@@ -39,6 +48,7 @@ export function formatToolProgressLabel(toolName: string): string {
 
 export function formatToolReactionEmoji(toolName: string): string {
   const name = toolName.trim().toLowerCase();
+  if (name === 'gettime' || name === 'get_time') return '🕒';
   if (name === 'web_search' || name === 'web_fetch') return '🔎';
   if (name === 'read' || name === 'grep' || name === 'glob' || name === 'ls') return '📄';
   if (name === 'bash' || name === 'write' || name === 'edit') return '🛠️';
@@ -154,6 +164,7 @@ export interface ProgressDraftController {
   markThinking(): void;
   update(label: string): void;
   finalizeWithText(finalText: string): Promise<boolean>;
+  confirmFinalReplySent(): void;
   clearOrComplete(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void>;
   dispose(): void;
 }
@@ -186,6 +197,7 @@ export function createWhatsappProgressDraftController(params: {
   // initial sends can never race out and produce duplicate bubbles for one turn.
   let stopped = false;
   let finalized = false;
+  let finalReplyConfirmed = false;
   let mode: 'thinking' | 'tool' = 'thinking';
   let draftKey: WAMessage['key'] | undefined;
   let initialSendAttempted = false;
@@ -366,10 +378,15 @@ export function createWhatsappProgressDraftController(params: {
         await sendMessage(chatId, { text: finalText, edit: draftKey });
         lastRenderedText = finalText;
         finalized = true;
+        finalReplyConfirmed = true;
         return true;
       } catch {
         return false;
       }
+    },
+
+    confirmFinalReplySent(): void {
+      finalReplyConfirmed = true;
     },
 
     async clearOrComplete(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void> {
@@ -378,7 +395,10 @@ export function createWhatsappProgressDraftController(params: {
       pendingDraftText = undefined;
       await waitForInFlight();
       if (!draftKey || finalized) return;
-      if (outcome === 'cancelled' || outcome === 'ok') {
+      const canDeleteOrphanDraft =
+        outcome === 'cancelled' ||
+        ((outcome === 'ok' || outcome === 'promoted') && finalReplyConfirmed);
+      if (canDeleteOrphanDraft) {
         try {
           await sendMessage(chatId, { delete: draftKey });
           finalized = true;
@@ -387,10 +407,14 @@ export function createWhatsappProgressDraftController(params: {
           // Fall back to short status text if delete isn't supported.
         }
       }
+      // Critical invariant: NEVER delete an unconfirmed draft on `ok` — keep an
+      // explicit fallback status in place so the user is never left with a deleted bubble.
       const fallbackText =
         outcome === 'error'
           ? '⚠️ _Something went wrong — please try again shortly._'
-          : '✅ _Done._';
+          : !finalReplyConfirmed && outcome === 'ok'
+            ? '⚠️ _Reply delivery could not be confirmed — please ask again if you did not receive an answer._'
+            : '✅ _Done._';
       try {
         await sendMessage(chatId, { text: fallbackText, edit: draftKey });
         finalized = true;

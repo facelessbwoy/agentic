@@ -14,6 +14,11 @@
 import { createTextMessage } from '../../types/messages.js';
 import type { LLMProvider, ModelConfig } from '../../types/providers.js';
 import {
+  formatTimestampInTimezone,
+  getConfiguredDefaultTimezone,
+  normalizeIanaTimezone,
+} from '../../utils/timezone.js';
+import {
   DEFAULT_LOCK_TTL_MS,
   MAX_INDEX_BYTES,
   MAX_INDEX_LINES,
@@ -46,6 +51,7 @@ export interface AutoDreamOptions extends AutoDreamConfig {
   readonly modelConfig: ModelConfig;
   /** Recent session digests or summaries gathered since last consolidation. */
   readonly sessionNotes: readonly string[];
+  readonly timezone?: string;
   readonly now?: number;
   readonly force?: boolean;
   readonly signal?: AbortSignal;
@@ -219,11 +225,13 @@ export async function runAutoDream(options: AutoDreamOptions): Promise<AutoDream
       }
     }
 
+    const effectiveTz =
+      normalizeIanaTimezone(options.timezone) ?? getConfiguredDefaultTimezone();
     const prompt = buildAutoDreamPrompt({
       currentIndex,
       existingTopics,
       sessionNotes: options.sessionNotes,
-      currentDateIso: new Date(now).toISOString().slice(0, 10),
+      currentDateIso: formatTimestampInTimezone(now, effectiveTz).isoDate,
     });
 
     let streamedText = '';

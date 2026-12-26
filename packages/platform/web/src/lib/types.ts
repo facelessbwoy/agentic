@@ -41,6 +41,7 @@ export interface ToolBlock {
   args: string;
   input?: Record<string, unknown>;
   status: 'running' | 'done' | 'error' | 'stopped';
+  progressLabel?: string;
   output?: string;
   truncated?: boolean;
   spilledPath?: string;
@@ -118,6 +119,34 @@ export interface Settings {
   fallbackModel: string;
   model: string;
   effort: ReasoningEffort;
+}
+
+export type UserLocationSource = 'user_stated' | 'manual_setting' | 'ip_lookup' | 'none';
+
+export interface UserLocationResponse {
+  location: {
+    city: string;
+    region: string;
+    country: string;
+    countryCode: string;
+    timezone: string;
+    currency: string;
+    source: UserLocationSource;
+    hasExactLocation: boolean;
+  };
+  effectiveTimezone: string;
+  ipLookupOptOut: boolean;
+  privacyNotice: string;
+}
+
+export interface UserLocationUpdateInput {
+  city?: string;
+  region?: string;
+  country?: string;
+  countryCode?: string;
+  timezone?: string;
+  currency?: string;
+  ipLookupOptOut?: boolean;
 }
 
 export type MarketplaceSourceId = 'product' | 'claude' | 'openai';

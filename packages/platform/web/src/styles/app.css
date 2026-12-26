@@ -201,8 +201,13 @@ dialog::backdrop { background: #0009; }
 .dialog-inner form, .dialog-inner section { display: flex; flex-direction: column; gap: 12px; }
 .dialog-inner section { align-items: flex-start; gap: 6px; border-top: 1px solid var(--line); padding-top: 12px; }
 .dialog-inner label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 550; }
+.dialog-inner label.checkbox-label { flex-direction: row; align-items: center; gap: 8px; font-weight: 450; cursor: pointer; }
+.dialog-inner label.checkbox-label input[type='checkbox'] { width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--accent); flex: none; }
+.loc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; }
+.loc-summary { font-size: 12.5px; color: var(--text); line-height: 1.5; }
+.loc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .dialog-inner label small { color: var(--muted); font-weight: 400; }
-.dialog-inner input, .dialog-inner textarea, .dialog-inner select { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-weight: 400; }
+.dialog-inner input, .dialog-inner textarea, .dialog-inner select { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-weight: 400; min-width: 0; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
 .tabs button { padding: 6px 10px; border-bottom: 2px solid transparent; color: var(--muted); }
@@ -257,6 +262,7 @@ dialog::backdrop { background: #0009; }
   .menu { display: inline-grid !important; }
   .chat .icon-btn { opacity: 1; }
   .starters { grid-template-columns: 1fr; }
+  .loc-grid { grid-template-columns: 1fr; }
   .chip > span:first-child { max-width: 110px; }
   .att-name { max-width: 120px; }
   input, textarea, select { font-size: 16px !important; }
