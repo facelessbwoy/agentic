@@ -14,15 +14,29 @@ export type ChannelConnectionState =
 
 export type DmPolicy = 'pairing' | 'allowlist' | 'open';
 export type GroupPolicy = 'allowlist' | 'open' | 'disabled';
+export type GroupActivation = 'mention' | 'always';
+export type StatusReactionMode = 'off' | 'ack' | 'status';
 
 export interface InboundAttachment {
   readonly filename: string;
   readonly mimeType: string;
   readonly data: Buffer;
-  readonly kind?: 'image' | 'video' | 'audio' | 'document';
+  readonly kind?: 'image' | 'video' | 'audio' | 'document' | 'sticker';
   readonly viewOnce?: boolean;
   readonly ephemeral?: boolean;
   readonly ptt?: boolean;
+  readonly ptv?: boolean;
+  readonly animated?: boolean;
+  readonly fromQuoted?: boolean;
+}
+
+export interface InboundReplyContext {
+  readonly stanzaId?: string;
+  readonly participant?: string;
+  readonly participantName?: string;
+  readonly remoteJid?: string;
+  readonly text?: string;
+  readonly mediaSummary?: string;
 }
 
 export interface InboundParticipantInfo {
@@ -53,6 +67,8 @@ export interface InboundHistoryMessage {
   readonly fromMe: boolean;
   /** True when explicitly sent by the automated bot; false/undefined for manual phone-owner messages. */
   readonly sentByBot?: boolean;
+  /** False when captured from an unmentioned group message; true/undefined otherwise. */
+  readonly wasMentioned?: boolean;
   readonly text: string;
   readonly timestamp: number;
 }
@@ -123,6 +139,7 @@ export interface InboundEnvelope {
   /** True when the message originates from the linked account owner's private self-chat. */
   readonly isSelfChat?: boolean;
   readonly text: string;
+  readonly replyContext?: InboundReplyContext;
   readonly attachments?: readonly InboundAttachment[];
   readonly correlationId?: string;
   readonly debounceWaitedMs?: number;
@@ -137,6 +154,10 @@ export interface OutboundAttachment {
   readonly mimeType: string;
   readonly data: Buffer;
   readonly isImage: boolean;
+  readonly isAudio?: boolean;
+  readonly isVideo?: boolean;
+  readonly isSticker?: boolean;
+  readonly ptt?: boolean;
   readonly caption?: string;
 }
 
@@ -163,6 +184,16 @@ export interface ChannelStatusSnapshot {
   readonly dmPolicy: DmPolicy;
   readonly configured: boolean;
   readonly maskedConfig?: Readonly<Record<string, string>>;
+  readonly statusReactions?: StatusReactionMode;
+  readonly progressDrafts?: boolean;
+}
+
+export interface TurnFeedbackHandle {
+  onToolStart?(toolName: string): void;
+  onStage?(label: string): void;
+  /** Optional final-reply delivery hook (e.g. edits an active progress draft in place). Return true if delivered. */
+  onFinalReply?(message: OutboundMessage): Promise<boolean>;
+  onComplete?(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void> | void;
 }
 
 export interface GatewayInboundSink {
@@ -176,6 +207,7 @@ export interface ChannelAdapter {
   stop(): Promise<void>;
   send(message: OutboundMessage): Promise<void>;
   getStatus(): ChannelStatusSnapshot;
+  beginTurnFeedback?(envelope: InboundEnvelope): TurnFeedbackHandle | undefined;
 }
 
 export interface PairingRequest {
@@ -193,6 +225,7 @@ export interface AllowedGroupEntry {
   readonly chatId: string;
   readonly name?: string;
   readonly addedAt: number;
+  readonly activation?: GroupActivation;
 }
 
 export interface ObservedGroupEntry {
@@ -209,6 +242,8 @@ export interface ChannelPairingSummary {
   readonly allowFrom: readonly string[];
   readonly pendingCount: number;
   readonly groupPolicy: GroupPolicy;
+  readonly groupActivation: GroupActivation;
+  readonly groupAllowFrom: readonly string[];
   readonly allowedGroups: readonly AllowedGroupEntry[];
   readonly observedGroups: readonly ObservedGroupEntry[];
 }

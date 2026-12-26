@@ -29,7 +29,7 @@ export const readToolSchema: JsonSchemaObject = {
     pages: {
       type: 'string',
       minLength: 1,
-      description: 'Optional 1-based PDF page range to read (e.g. "1-5", "3", "10-15"). Maximum 10 pages per call.',
+      description: 'Optional 1-based PDF page range to read (e.g. "1-5", "3", "10-15"). Runs local OCR automatically on scanned PDFs. Maximum 10 pages per call.',
     },
     entry: {
       type: 'string',

@@ -367,13 +367,19 @@
 .apps-field input,
 .apps-field select,
 .apps-allow-add input,
-.apps-policy-row select {
+.apps-policy-row select,
+.apps-pairing-actions select {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);
+}
+
+.apps-pairing-actions select {
+  width: auto;
+  padding: 5px 8px;
 }
 
 .apps-secret-input {

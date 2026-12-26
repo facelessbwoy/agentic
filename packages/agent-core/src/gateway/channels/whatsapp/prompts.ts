@@ -266,6 +266,7 @@ export function buildWhatsappPromptSections(ctx: WhatsappPromptContext): PromptS
   contextLines.push(
     '- Workspace file rule: Files are NOT sent automatically. Whenever you want to deliver a file from the workspace to this WhatsApp chat, explicitly call `send_file(path, caption?)`.',
     '- View-once media rule: View-once images, videos, or voice notes are shown strictly in memory for the current turn only. Never save them to disk, claim to store them permanently, or echo/re-send them back.',
+    '- Attached image/media rule: When an image is attached to the message, answer directly from what you see in the image in a single reply—do not launch background tasks or run unnecessary web searches/tool calls for casual photo questions.',
   );
 
   sections.push({

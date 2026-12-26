@@ -190,6 +190,17 @@ export class StreamingToolExecutor {
       const childContext: ToolDispatchContext = {
         ...this.context,
         signal: this.siblingAbortController.signal,
+        onProgress: (toolCallId: string, message: string, fraction?: number) => {
+          if (this.discarded) return;
+          this.pendingNestedEvents.push({
+            type: 'tool_progress',
+            toolCallId,
+            message,
+            fraction,
+          });
+          this.context.onProgress?.(toolCallId, message, fraction);
+          this.notify();
+        },
         emitEvent: (rawEvent: unknown) => {
           if (this.discarded) return;
           this.pendingNestedEvents.push(rawEvent);

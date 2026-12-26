@@ -39,8 +39,11 @@ import type {
   InboundGroupTranscriptAccess,
   InboundParticipantInfo,
   InboundPollSummary,
+  InboundReplyContext,
   InboundSharedGroupInfo,
   OutboundMessage,
+  StatusReactionMode,
+  TurnFeedbackHandle,
 } from '../../types.js';
 import {
   createInboundDebouncer,
@@ -59,7 +62,7 @@ import {
   SentMessageLoopGuard,
 } from './loopGuard.js';
 import {
-  downloadWhatsappAttachments,
+  downloadWhatsappAttachmentsDetailed,
   extractWhatsappMessageParts,
   resolveInboundWhatsappMentions,
   sendWhatsappOutbound,
@@ -67,16 +70,26 @@ import {
 import {
   clearWhatsappAuthDir,
   DEFAULT_WHATSAPP_AGENT_NAME,
+  DEFAULT_WHATSAPP_PROGRESS_DRAFTS,
+  DEFAULT_WHATSAPP_STATUS_REACTIONS,
   ensureWhatsappAuthDir,
   formatPairingCodeDisplay,
   hasLinkedWhatsappCreds,
   loadWhatsappMeta,
+  sanitizeStatusReactionMode,
   sanitizeWhatsappAgentName,
   sanitizeWhatsappPhoneNumber,
   saveWhatsappMeta,
   updateWhatsappMeta,
 } from './pairingAuth.js';
 import { WhatsappPollStore } from './polls.js';
+import {
+  createWhatsappProgressDraftController,
+  createWhatsappStatusReactionController,
+  formatToolProgressLabel,
+} from './status.js';
+import { formatMarkdownForWhatsapp } from './format.js';
+import { WHATSAPP_MAX_TEXT_CHARS } from './media.js';
 
 export const DEFAULT_WHATSAPP_BROWSER = Browsers.ubuntu('Chrome');
 
@@ -129,6 +142,7 @@ export interface WhatsappSocketLike {
     oldestMsgKey: WAMessage['key'],
     oldestMsgTimestamp: number,
   ): Promise<string | void>;
+  updateMediaMessage?: WASocket['updateMediaMessage'];
   sendPresenceUpdate?(type: 'composing' | 'paused' | 'available', toJid?: string): Promise<void>;
   requestPairingCode(phoneNumber: string): Promise<string>;
   sendMessage: WASocket['sendMessage'];
@@ -156,6 +170,8 @@ export interface WhatsAppAdapterOptions {
   readonly debounceMs?: number;
   /** Maximum total wait ms before flushing a continuously active message batch (default: 8000). */
   readonly debounceMaxWaitMs?: number;
+  /** Maximum inbound/downloadable WhatsApp media size in MB (default: 50). */
+  readonly mediaMaxMb?: number;
 }
 
 interface BufferedWhatsappTurn {
@@ -178,6 +194,7 @@ interface BufferedWhatsappTurn {
   readonly fromMe: boolean;
   readonly isSelfChat: boolean;
   readonly text: string;
+  readonly replyContext?: InboundReplyContext;
   readonly attachments?: readonly InboundAttachment[];
   readonly timestamp: number;
   readonly msg: WAMessage;
@@ -226,11 +243,17 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   private readonly socketFactory: WhatsappSocketFactory;
   private readonly authStateLoader: NonNullable<WhatsAppAdapterOptions['authStateLoader']>;
   private readonly downloadMedia?: (msg: WAMessage) => Promise<Buffer>;
+  private readonly mediaMaxMb?: number;
   private readonly qrRenderer: (qr: string) => Promise<string>;
   private readonly configuredMentionNames: readonly string[];
   private readonly groupSubjectCache = new Map<string, { subject: string; fetchedAt: number }>();
+  private readonly groupMetadataLoadedAt = new Map<string, number>();
   private readonly groupParticipantsCache = new Map<string, Map<string, InboundParticipantInfo>>();
   private readonly groupBotIdsCache = new Map<string, Set<string>>();
+  private readonly processedInboundIds = new Set<string>();
+  private readonly processedInboundOrder: string[] = [];
+  private readonly recentInboundMessages = new Map<string, WAMessage>();
+  private readonly recentInboundOrder: string[] = [];
   private readonly pollStore = new WhatsappPollStore();
   private readonly historyStore: WhatsappHistoryStore;
   private readonly debouncer: InboundDebouncer<BufferedWhatsappTurn>;
@@ -241,6 +264,8 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   private qrDataUrl?: string;
   private completingHandshake = false;
   private agentName: string = DEFAULT_WHATSAPP_AGENT_NAME;
+  private statusReactions: StatusReactionMode = DEFAULT_WHATSAPP_STATUS_REACTIONS;
+  private progressDrafts: boolean = DEFAULT_WHATSAPP_PROGRESS_DRAFTS;
   private botMentionNames: string[] = [];
   private phoneNumber?: string;
   private linkedJid?: string;
@@ -283,6 +308,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       },
     });
     this.downloadMedia = options.downloadMedia;
+    this.mediaMaxMb = options.mediaMaxMb;
     this.configuredMentionNames =
       options.botMentionNames && options.botMentionNames.length > 0
         ? options.botMentionNames
@@ -344,12 +370,38 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     return cleaned;
   }
 
+  public async setStatusSettings(settings: {
+    readonly statusReactions?: StatusReactionMode;
+    readonly progressDrafts?: boolean;
+  }): Promise<{ readonly statusReactions: StatusReactionMode; readonly progressDrafts: boolean }> {
+    const patch: { statusReactions?: StatusReactionMode; progressDrafts?: boolean } = {};
+    if (settings.statusReactions !== undefined) {
+      this.statusReactions = sanitizeStatusReactionMode(settings.statusReactions);
+      patch.statusReactions = this.statusReactions;
+    }
+    if (typeof settings.progressDrafts === 'boolean') {
+      this.progressDrafts = settings.progressDrafts;
+      patch.progressDrafts = this.progressDrafts;
+    }
+    await updateWhatsappMeta(this.stateEnv, patch);
+    return {
+      statusReactions: this.statusReactions,
+      progressDrafts: this.progressDrafts,
+    };
+  }
+
   public async restoreIfLinked(): Promise<void> {
     this.dmPolicy = await this.pairing.getDmPolicy(this.id);
     const meta = await loadWhatsappMeta(this.stateEnv);
     if (meta?.agentName) {
       this.agentName = sanitizeWhatsappAgentName(meta.agentName);
       this.rebuildMentionNames();
+    }
+    if (meta?.statusReactions !== undefined) {
+      this.statusReactions = sanitizeStatusReactionMode(meta.statusReactions);
+    }
+    if (typeof meta?.progressDrafts === 'boolean') {
+      this.progressDrafts = meta.progressDrafts;
     }
     if (meta?.phoneNumber) this.phoneNumber = meta.phoneNumber;
     if (meta?.linkedJid) this.linkedJid = meta.linkedJid;
@@ -566,8 +618,11 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     this.connectedAt = undefined;
     this.lastError = undefined;
     this.groupSubjectCache.clear();
+    this.groupMetadataLoadedAt.clear();
     this.groupParticipantsCache.clear();
     this.groupBotIdsCache.clear();
+    this.processedInboundIds.clear();
+    this.processedInboundOrder.length = 0;
     await this.historyStore.clearAll();
     await clearWhatsappAuthDir(this.stateEnv);
     if (typeof this.stateEnv.deleteFile === 'function') {
@@ -584,6 +639,97 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     );
   }
 
+  private rememberInboundMessage(msg: WAMessage): void {
+    const id = msg.key?.id?.trim();
+    if (!id) return;
+    this.recentInboundMessages.set(id, msg);
+    this.recentInboundOrder.push(id);
+    while (this.recentInboundOrder.length > 500) {
+      const oldest = this.recentInboundOrder.shift();
+      if (oldest) this.recentInboundMessages.delete(oldest);
+    }
+  }
+
+  private async sendReactionSafe(
+    chatId: string,
+    emoji: string,
+    key: WAMessage['key'],
+  ): Promise<void> {
+    if (!this.sock || !key?.id) return;
+    try {
+      await this.sock.sendMessage(chatId, { react: { text: emoji, key } });
+    } catch {
+      // Best-effort status reaction — never block or fail message delivery.
+    }
+  }
+
+  public beginTurnFeedback(envelope: {
+    readonly chatId: string;
+    readonly messageId?: string;
+    readonly raw?: unknown;
+  }): TurnFeedbackHandle | undefined {
+    const sock = this.sock;
+    if (!sock) return undefined;
+    const rawMsg =
+      (envelope.raw as WAMessage | undefined) ??
+      (envelope.messageId ? this.recentInboundMessages.get(envelope.messageId) : undefined);
+    const messageKey = rawMsg?.key;
+    const reactions =
+      messageKey?.id && this.statusReactions !== 'off'
+        ? createWhatsappStatusReactionController({
+            mode: this.statusReactions,
+            chatId: envelope.chatId,
+            messageKey,
+            sendReaction: (cid, emoji, key) => this.sendReactionSafe(cid, emoji, key),
+          })
+        : undefined;
+    const draft = this.progressDrafts
+      ? createWhatsappProgressDraftController({
+          enabled: true,
+          chatId: envelope.chatId,
+          sendMessage: sock.sendMessage,
+          quotedMessage: rawMsg,
+          onBotMessageId: (id) => {
+            this.loopGuard.recordOutboundId(id);
+          },
+        })
+      : undefined;
+
+    if (!reactions && !draft) return undefined;
+    reactions?.markWorking();
+    draft?.start();
+
+    return {
+      onToolStart: (toolName: string) => {
+        reactions?.markTool(toolName);
+        draft?.update(formatToolProgressLabel(toolName));
+      },
+      onStage: (label: string) => {
+        draft?.update(label);
+      },
+      onFinalReply: async (msg: OutboundMessage): Promise<boolean> => {
+        if (!draft) return false;
+        if (msg.attachments && msg.attachments.length > 0) return false;
+        const formatted = formatMarkdownForWhatsapp(msg.text);
+        if (!formatted || formatted.length > WHATSAPP_MAX_TEXT_CHARS) return false;
+        if (/\[POLL:/i.test(formatted)) return false;
+        const replaced = await draft.finalizeWithText(formatted);
+        if (replaced) {
+          this.loopGuard.recordOutboundText(msg.chatId, formatted);
+        }
+        return replaced;
+      },
+      onComplete: async (outcome) => {
+        if (draft) {
+          await draft.clearOrComplete(outcome);
+        }
+        if (reactions) {
+          await reactions.finish(outcome);
+        }
+      },
+    };
+  }
+
   public async send(message: OutboundMessage): Promise<void> {
     if (!this.sock) {
       throw new Error('WhatsApp adapter is not connected.');
@@ -598,9 +744,13 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     const canonicalChatId = message.chatId.endsWith('@g.us')
       ? message.chatId
       : await this.historyStore.resolveCanonicalChatId(message.chatId);
+    const quotedMessage = message.replyToMessageId
+      ? this.recentInboundMessages.get(message.replyToMessageId)
+      : undefined;
     await sendWhatsappOutbound({
       sock: this.sock,
       message,
+      quotedMessage,
       loopGuard: this.loopGuard,
       participants,
       pollStore: this.pollStore,
@@ -651,6 +801,8 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       lastError: this.lastError,
       dmPolicy: this.dmPolicy,
       configured: Boolean(this.phoneNumber || this.linkedJid),
+      statusReactions: this.statusReactions,
+      progressDrafts: this.progressDrafts,
     };
   }
 
@@ -982,6 +1134,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
           this.groupBotIdsCache.set(groupJid, botExtra);
         }
         this.groupParticipantsCache.set(groupJid, partMap);
+        this.groupMetadataLoadedAt.set(groupJid, nowTs);
       }
     }
   }
@@ -1034,17 +1187,20 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   }
 
   private formatHistoryMessageText(extracted: ReturnType<typeof extractWhatsappMessageParts>): string {
+    // Strict view-once privacy: never write view-once captions or placeholders to history.
+    if (extracted.isViewOnce || extracted.media?.viewOnce) {
+      return '';
+    }
     if (extracted.text.trim()) {
       return extracted.text.trim();
     }
     if (extracted.media) {
-      const vo = Boolean(extracted.media.viewOnce);
-      if (extracted.media.kind === 'image') return vo ? '[View-once image]' : '[Image attached]';
-      if (extracted.media.kind === 'video') return vo ? '[View-once video]' : '[Video attached]';
+      if (extracted.media.kind === 'image') return '[Image attached]';
+      if (extracted.media.kind === 'video') return extracted.media.ptv ? '[Video note]' : '[Video attached]';
       if (extracted.media.kind === 'audio') {
-        if (vo) return extracted.media.ptt ? '[View-once voice note]' : '[View-once audio]';
         return extracted.media.ptt ? '[Voice note]' : '[Audio message]';
       }
+      if (extracted.media.kind === 'sticker') return '[Sticker]';
       return `[Document attached: ${extracted.media.filename}]`;
     }
     return '';
@@ -1062,6 +1218,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       if (!remoteJid || !messageId || isBroadcastJid(remoteJid)) continue;
 
       const extracted = extractWhatsappMessageParts(msg);
+      if (extracted.isViewOnce || extracted.media?.viewOnce) continue;
       const bodyText = this.formatHistoryMessageText(extracted);
       if (!bodyText) continue;
 
@@ -1155,6 +1312,49 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     return undefined;
   }
 
+  private trackProcessedInboundId(key: string): boolean {
+    if (this.processedInboundIds.has(key)) {
+      return false;
+    }
+    this.processedInboundIds.add(key);
+    this.processedInboundOrder.push(key);
+    while (this.processedInboundOrder.length > 5_000) {
+      const oldest = this.processedInboundOrder.shift();
+      if (oldest) this.processedInboundIds.delete(oldest);
+    }
+    return true;
+  }
+
+  private async enrichParticipantsWithLidMappings(
+    participants: readonly WhatsappGroupParticipantMeta[],
+  ): Promise<WhatsappGroupParticipantMeta[]> {
+    const enriched: WhatsappGroupParticipantMeta[] = [];
+    for (const p of participants) {
+      if (!p?.id || p.phoneNumber || !p.id.endsWith('@lid')) {
+        enriched.push(p);
+        continue;
+      }
+      let mappedPn = await this.historyStore.getPnForLid(p.id);
+      if (!mappedPn) {
+        try {
+          const fromRepo = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(p.id);
+          if (fromRepo) {
+            mappedPn = normalizeJidDigits(fromRepo);
+          }
+        } catch {
+          // Best-effort LID lookup.
+        }
+      }
+      if (mappedPn) {
+        const pnJid = mappedPn.includes('@') ? mappedPn : `${mappedPn}@s.whatsapp.net`;
+        enriched.push({ ...p, phoneNumber: pnJid });
+      } else {
+        enriched.push(p);
+      }
+    }
+    return enriched;
+  }
+
   private async resolveGroupInfo(
     groupJid: string,
     forceRefresh = false,
@@ -1163,11 +1363,12 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     readonly participants: InboundParticipantInfo[];
     readonly botExtraIds?: ReadonlySet<string>;
   }> {
-    const cached = this.groupSubjectCache.get(groupJid);
+    const cachedSubject = this.groupSubjectCache.get(groupJid);
+    const metaLoadedAt = this.groupMetadataLoadedAt.get(groupJid);
     const nowTs = Date.now();
-    if (!forceRefresh && cached && nowTs - cached.fetchedAt < 5 * 60_000) {
+    if (!forceRefresh && metaLoadedAt !== undefined && nowTs - metaLoadedAt < 5 * 60_000) {
       return {
-        subject: cached.subject,
+        subject: cachedSubject?.subject,
         participants: this.getGroupParticipantsForPrompt(groupJid),
         botExtraIds: this.groupBotIdsCache.get(groupJid),
       };
@@ -1175,11 +1376,19 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     try {
       const meta = await this.sock?.groupMetadata?.(groupJid);
       if (meta) {
-        this.ingestGroupMetadataBatch([{ ...meta, id: meta.id || groupJid }], nowTs);
-        await this.historyStore.recordGroups([{ ...meta, id: meta.id || groupJid }], nowTs);
+        const enrichedParticipants = Array.isArray(meta.participants)
+          ? await this.enrichParticipantsWithLidMappings(meta.participants)
+          : meta.participants;
+        const normalizedMeta = {
+          ...meta,
+          id: meta.id || groupJid,
+          ...(enrichedParticipants ? { participants: enrichedParticipants } : {}),
+        };
+        this.ingestGroupMetadataBatch([normalizedMeta], nowTs);
+        await this.historyStore.recordGroups([normalizedMeta], nowTs);
       }
       return {
-        subject: meta?.subject?.trim() ?? cached?.subject,
+        subject: meta?.subject?.trim() ?? cachedSubject?.subject,
         participants: this.getGroupParticipantsForPrompt(groupJid),
         botExtraIds: this.groupBotIdsCache.get(groupJid),
       };
@@ -1187,7 +1396,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       // Best-effort group metadata lookup.
     }
     return {
-      subject: cached?.subject,
+      subject: cachedSubject?.subject,
       participants: this.getGroupParticipantsForPrompt(groupJid),
       botExtraIds: this.groupBotIdsCache.get(groupJid),
     };
@@ -1225,35 +1434,73 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     return Boolean(digits && botIds.has(digits));
   }
 
-  private isGroupMessageAddressedToBot(params: {
+  private async resolveJidOrLidCandidates(rawJid?: string): Promise<string[]> {
+    if (!rawJid) return [];
+    const candidates = [rawJid];
+    if (rawJid.endsWith('@lid')) {
+      const storedPn = await this.historyStore.getPnForLid(rawJid);
+      if (storedPn) {
+        candidates.push(`${storedPn}@s.whatsapp.net`);
+      } else {
+        try {
+          const pnFromRepo = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(rawJid);
+          if (pnFromRepo) candidates.push(pnFromRepo);
+        } catch {
+          // Best-effort LID resolution.
+        }
+      }
+    }
+    return candidates;
+  }
+
+  private async isGroupMessageAddressedToBot(params: {
     readonly text: string;
     readonly mentionedJids?: readonly string[];
     readonly quotedParticipant?: string;
     readonly quotedStanzaId?: string;
     readonly fromMe: boolean;
     readonly extraBotIds?: ReadonlySet<string>;
-  }): boolean {
+  }): Promise<boolean> {
     const botIds = this.collectBotIdentitySet(params.extraBotIds);
 
-    // 1. Native WhatsApp @mention (covers both @s.whatsapp.net and @lid JIDs)
-    if (params.mentionedJids?.some((jid) => this.matchesBotIdentity(jid, botIds))) {
-      return true;
+    // 1. Native WhatsApp @mention (covers both @s.whatsapp.net and @lid JIDs, including :device suffixes)
+    if (params.mentionedJids && params.mentionedJids.length > 0) {
+      for (const jid of params.mentionedJids) {
+        const candidates = await this.resolveJidOrLidCandidates(jid);
+        if (candidates.some((c) => this.matchesBotIdentity(c, botIds))) {
+          return true;
+        }
+      }
     }
 
-    // 2. Direct quote-reply to a message sent by this agent (always accepted),
-    //    or quote-reply by another member to the bot's WhatsApp JID/LID.
-    if (params.quotedStanzaId && this.loopGuard.wasSentByAgent(params.quotedStanzaId)) {
-      return true;
-    }
-    if (!params.fromMe && params.quotedParticipant && this.matchesBotIdentity(params.quotedParticipant, botIds)) {
-      return true;
+    // 2. Direct quote-reply to a message sent by this agent (from non-bot senders),
+    //    checking both in-memory loopGuard and persistent historyStore across restarts.
+    if (!params.fromMe) {
+      if (params.quotedStanzaId) {
+        if (
+          this.loopGuard.wasSentByAgent(params.quotedStanzaId) ||
+          (await this.historyStore.wasSentByBot(params.quotedStanzaId))
+        ) {
+          return true;
+        }
+      }
+      if (params.quotedParticipant) {
+        const quotedCandidates = await this.resolveJidOrLidCandidates(params.quotedParticipant);
+        if (quotedCandidates.some((c) => this.matchesBotIdentity(c, botIds))) {
+          return true;
+        }
+      }
     }
 
-    // 3. Explicit text wake mention (e.g. "@Skye" or "@<botNumber>"), ignoring WhatsApp BiDi/zero-width marks.
+    // 3. Explicit text wake mention (e.g. "@Skye", "@+256760997092:0", or "@180737374449833:2"),
+    //    or standalone /activation command.
     const cleanText = params.text
       .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
       .trim();
     if (cleanText) {
+      if (/^\/activation(?:\s+(?:mention|always))?$/i.test(cleanText)) {
+        return true;
+      }
       for (const name of this.botMentionNames) {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (
@@ -1268,7 +1515,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       for (const id of botIds) {
         if (
           /^\d{7,}$/.test(id) &&
-          new RegExp(`(?:^|[\\s,([{"'])@${id}(?=$|\\D)`).test(cleanText)
+          new RegExp(`(?:^|[\\s,([{"'])@\\+?${id}(?::\\d+)?(?=$|\\D)`).test(cleanText)
         ) {
           return true;
         }
@@ -1286,12 +1533,22 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       remoteJidAlt?: string;
       participantAlt?: string;
     }) | undefined;
-    const remoteJid = key?.remoteJid;
+    const remoteJid = key?.remoteJid?.trim();
+    const corrId = createCorrelationId('wa');
     if (!remoteJid) {
       this.getLogger()?.log('dropped', {
-        corrId: createCorrelationId('wa'),
+        corrId,
         channelId: this.id,
         reason: 'missing_remote_jid',
+      });
+      return;
+    }
+    if (isBroadcastJid(remoteJid)) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        reason: 'broadcast_ignored',
       });
       return;
     }
@@ -1346,16 +1603,6 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
           ? normalizeJidDigits(altJid)
           : undefined;
 
-    const decision = this.loopGuard.shouldProcessUpsertMessage({
-      messageId,
-      remoteJid,
-      remoteAltDigits,
-      fromMe: key?.fromMe ?? undefined,
-      linkedOwnerDigits: ownerDigits,
-      linkedLidDigits: lidDigits,
-      text: extracted.text,
-    });
-
     const rawDigits = normalizeJidDigits(rawSenderJid);
     const altDigits = altJid ? normalizeJidDigits(altJid) : '';
     const senderId = altDigits || rawDigits || rawSenderJid;
@@ -1366,16 +1613,109 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     );
     const canonicalChatId = isGroup
       ? remoteJid
-      : decision.isSelfChat
+      : this.loopGuard.shouldProcessUpsertMessage({
+            messageId,
+            remoteJid,
+            remoteAltDigits,
+            fromMe: key?.fromMe ?? undefined,
+            linkedOwnerDigits: ownerDigits,
+            linkedLidDigits: lidDigits,
+            text: extracted.text,
+          }).isSelfChat
         ? ownerDigits
           ? `${ownerDigits}@s.whatsapp.net`
           : resolvedCanonical
         : resolvedCanonical;
 
+    // 1. Check persistent and in-memory agent echo suppression BEFORE loopGuard/dedupe
+    const isPersistentBotEcho =
+      Boolean(messageId) && (await this.historyStore.wasSentByBot(messageId));
+    const isMemBotIdEcho = this.loopGuard.wasSentByAgent(messageId);
+    const isRecentTextEcho =
+      Boolean(key?.fromMe) && this.loopGuard.wasRecentOutboundText(remoteJid, extracted.text);
+    if (isMemBotIdEcho || isPersistentBotEcho || isRecentTextEcho) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: isRecentTextEcho && !isMemBotIdEcho && !isPersistentBotEcho
+          ? 'agent_echo_text_suppressed'
+          : 'agent_echo_suppressed',
+      });
+      return;
+    }
+
+    // 2. Reject spoofed/non-fromMe messages whose sender JID/LID matches this bot itself
+    const allBotIds = this.collectBotIdentitySet(groupInfo?.botExtraIds);
+    if (
+      !key?.fromMe &&
+      (this.matchesBotIdentity(rawSenderJid, allBotIds) ||
+        (altJid ? this.matchesBotIdentity(altJid, allBotIds) : false))
+    ) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: 'self_sender_ignored',
+      });
+      return;
+    }
+
+    const decision = this.loopGuard.shouldProcessUpsertMessage({
+      messageId,
+      remoteJid,
+      remoteAltDigits,
+      fromMe: key?.fromMe ?? undefined,
+      linkedOwnerDigits: ownerDigits,
+      linkedLidDigits: lidDigits,
+      text: extracted.text,
+    });
+
+    if (!decision.accept) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: decision.reason ?? 'loop_guard_rejected',
+      });
+      return;
+    }
+
+    // 3. Deduplicate replayed inbound message IDs (in-memory + delivered archive)
+    if (messageId && !extracted.pollUpdate) {
+      const dedupeKey = `${canonicalChatId}:${messageId}`;
+      const alreadyProcessed =
+        !this.trackProcessedInboundId(dedupeKey) ||
+        (await this.historyStore.wasDelivered(canonicalChatId, messageId));
+      if (alreadyProcessed) {
+        this.getLogger()?.log('dropped', {
+          corrId,
+          channelId: this.id,
+          chatId: remoteJid,
+          senderId,
+          reason: 'duplicate_replayed_message',
+        });
+        return;
+      }
+    }
+
+    // 4. Resolve sender display name from pushName -> contact directory -> group participants
+    const participantMatch = groupInfo?.participants.find((p) => {
+      const pJidDigits = normalizeJidDigits(p.jid);
+      const pSenderDigits = normalizeJidDigits(p.senderId);
+      return (
+        (rawDigits && (pJidDigits === rawDigits || pSenderDigits === rawDigits)) ||
+        (altDigits && (pJidDigits === altDigits || pSenderDigits === altDigits))
+      );
+    });
     const knownContactName =
       msg.pushName?.trim() ||
       (await this.historyStore.getContactName(senderId)) ||
-      (await this.historyStore.getContactName(rawSenderJid));
+      (await this.historyStore.getContactName(rawSenderJid)) ||
+      participantMatch?.name?.trim();
 
     if (knownContactName && !key?.fromMe) {
       await this.historyStore.recordContacts([
@@ -1406,36 +1746,58 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       groupInfo?.botExtraIds,
     );
 
+    const wasMentioned = isGroup
+      ? await this.isGroupMessageAddressedToBot({
+          text: extracted.text,
+          mentionedJids: extracted.mentionedJids,
+          quotedParticipant: extracted.quotedParticipant,
+          quotedStanzaId: extracted.quotedStanzaId,
+          fromMe: Boolean(key?.fromMe),
+          extraBotIds: groupInfo?.botExtraIds,
+        })
+      : true;
+
     // Record live DM/group messages (including unmentioned group chatter & manual owner phone messages)
-    // into WhatsappHistoryStore before filtering, skipping echoes already sent by the agent itself.
-    const isAgentEcho =
-      this.loopGuard.wasSentByAgent(messageId) ||
-      (Boolean(key?.fromMe) && this.loopGuard.wasRecentOutboundText(remoteJid, extracted.text));
-    const historyBody = readableText.trim()
-      ? readableText.trim()
-      : this.formatHistoryMessageText(extracted);
-    if (!isBroadcastJid(remoteJid) && !isAgentEcho && messageId && historyBody) {
+    // into WhatsappHistoryStore before filtering, skipping bot echoes and ALL view-once messages.
+    const isViewOnceMessage = Boolean(extracted.isViewOnce || extracted.media?.viewOnce);
+    const historyBody = isViewOnceMessage
+      ? ''
+      : readableText.trim()
+        ? readableText.trim()
+        : this.formatHistoryMessageText(extracted);
+    if (messageId && historyBody && !isViewOnceMessage) {
+      const recordedSenderName = key?.fromMe
+        ? isGroup
+          ? msg.pushName?.trim() || 'Account owner (phone)'
+          : this.agentName
+        : knownContactName;
       await this.historyStore.recordMessages([
         {
           id: messageId,
           chatId: canonicalChatId,
           senderId: key?.fromMe ? ownerDigits || senderId : senderId,
-          ...(knownContactName || key?.fromMe
-            ? { senderName: key?.fromMe ? this.agentName : knownContactName }
-            : {}),
+          ...(recordedSenderName ? { senderName: recordedSenderName } : {}),
           fromMe: Boolean(key?.fromMe),
           sentByBot: false,
+          ...(isGroup ? { wasMentioned } : {}),
           text: historyBody,
           timestamp: msgTimestampMs,
         },
       ]);
     }
 
-    if (upsertType === 'append' && this.connectedAt && msgTimestampMs < this.connectedAt - 120_000) {
+    if (upsertType === 'append' && this.connectedAt && msgTimestampMs < this.connectedAt - 60_000) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: 'history_replay_ignored',
+      });
       return;
     }
 
-    if (extracted.pollUpdate && !isBroadcastJid(remoteJid) && !this.loopGuard.wasSentByAgent(messageId)) {
+    if (extracted.pollUpdate) {
       const partMap = isGroup ? this.groupParticipantsCache.get(remoteJid) : undefined;
       const participantKey = normalizeJidDigits(senderId) || rawSenderJid.toLowerCase();
       const cachedParticipant = partMap?.get(participantKey);
@@ -1468,7 +1830,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       return;
     }
 
-    if (extracted.pollCreation && messageId && !isBroadcastJid(remoteJid)) {
+    if (extracted.pollCreation && messageId) {
       this.pollStore.recordPollCreation({
         pollId: messageId,
         chatId: remoteJid,
@@ -1481,17 +1843,6 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         messageSecret: extracted.pollCreation.messageSecret,
         now: msgTimestampMs,
       });
-    }
-
-    if (!decision.accept) {
-      this.getLogger()?.log('dropped', {
-        corrId: createCorrelationId('wa'),
-        channelId: this.id,
-        chatId: remoteJid,
-        senderId,
-        reason: decision.reason ?? 'loop_guard_rejected',
-      });
-      return;
     }
 
     const senderAliases = Array.from(
@@ -1511,7 +1862,6 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
     let groupName: string | undefined;
     let groupParticipants: InboundParticipantInfo[] | undefined;
-    let wasMentioned = false;
     if (isGroup) {
       this.recordGroupParticipant(
         remoteJid,
@@ -1530,35 +1880,23 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         senderName: knownContactName || undefined,
       });
 
-      wasMentioned = this.isGroupMessageAddressedToBot({
-        text: extracted.text,
-        mentionedJids: extracted.mentionedJids,
-        quotedParticipant: extracted.quotedParticipant,
-        quotedStanzaId: extracted.quotedStanzaId,
-        fromMe: Boolean(key?.fromMe),
-        extraBotIds: groupInfo.botExtraIds,
-      });
-      // Group mention chaining: allow a quick plain follow-up from the same sender
-      // to join an already-open mentioned debounce buffer in this group.
-      if (!wasMentioned && !this.debouncer.hasPending(debounceKey)) {
+      const groupActivation = await this.pairing.getGroupActivation(this.id, remoteJid);
+      const shouldAddress =
+        wasMentioned ||
+        (groupActivation === 'always' && !key?.fromMe) ||
+        this.debouncer.hasPending(debounceKey);
+
+      if (!shouldAddress) {
+        this.getLogger()?.log('dropped', {
+          corrId,
+          channelId: this.id,
+          chatId: remoteJid,
+          senderId,
+          reason: key?.fromMe ? 'owner_phone_message_not_mentioned' : 'not_mentioned',
+        });
         return;
       }
     }
-
-    const attachments = await downloadWhatsappAttachments({
-      msg,
-      extracted,
-      downloadMedia: this.downloadMedia,
-    });
-
-    if (!extracted.text && attachments.length === 0) {
-      return;
-    }
-
-    // Re-translate with refreshed group participants if groupMetadata loaded new names above.
-    const finalText = isGroup
-      ? resolveMentions(extracted.text, groupParticipants, groupInfo?.botExtraIds)
-      : readableText;
 
     const preAccess = await this.pairing.checkAccess({
       channelId: this.id,
@@ -1569,6 +1907,81 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       chatId: remoteJid,
       fromMe: Boolean(key?.fromMe),
     });
+
+    if (isGroup && !preAccess.allowed) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: preAccess.reason,
+      });
+      return;
+    }
+
+    const downloadResult = await downloadWhatsappAttachmentsDetailed({
+      msg,
+      extracted,
+      downloadMedia: this.downloadMedia,
+      reuploadRequest: this.sock?.updateMediaMessage,
+      mediaMaxMb: this.mediaMaxMb,
+    });
+    const attachments = downloadResult.attachments;
+    const unavailableNotice = downloadResult.unavailableNotice;
+
+    const combinedBaseText = [extracted.text.trim(), unavailableNotice].filter(Boolean).join('\n');
+    if (!combinedBaseText && attachments.length === 0) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: 'empty_message',
+      });
+      return;
+    }
+
+    // Re-translate with refreshed group participants if groupMetadata loaded new names above.
+    const resolvedBodyText = isGroup
+      ? resolveMentions(extracted.text, groupParticipants, groupInfo?.botExtraIds)
+      : readableText;
+    const finalText = [resolvedBodyText.trim(), unavailableNotice].filter(Boolean).join('\n');
+
+    let replyContext: InboundReplyContext | undefined;
+    if (extracted.quoted) {
+      const q = extracted.quoted;
+      const qDigits = q.participant ? normalizeJidDigits(q.participant) : '';
+      const qParticipantMatch = q.participant
+        ? groupParticipants?.find(
+            (p) =>
+              normalizeJidDigits(p.jid) === qDigits || normalizeJidDigits(p.senderId) === qDigits,
+          )
+        : undefined;
+      const qParticipantName =
+        qParticipantMatch?.name ||
+        (qDigits ? contactDirectory[qDigits] : undefined) ||
+        (q.participant && this.matchesBotIdentity(q.participant, allBotIds)
+          ? this.agentName
+          : undefined);
+      const qText = q.text
+        ? resolveMentions(q.text, groupParticipants, groupInfo?.botExtraIds)
+        : undefined;
+      const qMediaSummary = q.media
+        ? `${q.media.viewOnce ? 'view-once ' : ''}${q.media.ptv ? 'video note' : q.media.ptt ? 'voice note' : q.media.kind}${
+            q.media.kind === 'document' ? ` (${q.media.filename})` : ''
+          }`
+        : undefined;
+      if (qText || qMediaSummary) {
+        replyContext = {
+          ...(q.stanzaId ? { stanzaId: q.stanzaId } : {}),
+          ...(q.participant ? { participant: q.participant } : {}),
+          ...(qParticipantName ? { participantName: qParticipantName } : {}),
+          ...(q.remoteJid ? { remoteJid: q.remoteJid } : {}),
+          ...(qText ? { text: qText } : {}),
+          ...(qMediaSummary ? { mediaSummary: qMediaSummary } : {}),
+        };
+      }
+    }
 
     let sharedGroups: InboundSharedGroupInfo[] | undefined;
     let groupTranscriptAccess: InboundGroupTranscriptAccess | undefined;
@@ -1658,6 +2071,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       fromMe: Boolean(key?.fromMe),
       isSelfChat: decision.isSelfChat,
       text: finalText,
+      replyContext,
       attachments: attachments.length > 0 ? attachments : undefined,
       timestamp: msgTimestampMs,
       msg,
@@ -1692,6 +2106,18 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       chatId: latest.chatId,
       fromMe: latest.fromMe,
     });
+
+    const corrId = createCorrelationId('wa');
+    if (latest.isGroup && !preAccess.allowed) {
+      this.getLogger()?.log('dropped', {
+        corrId,
+        channelId: this.id,
+        chatId: latest.chatId,
+        senderId: latest.senderId,
+        reason: preAccess.reason,
+      });
+      return;
+    }
 
     let syncedHistory: WhatsappHistoryRecord[] | undefined;
     let undeliveredHistory: WhatsappHistoryRecord[] | undefined;
@@ -1746,7 +2172,6 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       this.phoneNumber ?? (this.linkedJid ? normalizeJidDigits(this.linkedJid) : undefined);
     const botLidDigits = this.linkedLid ? normalizeJidDigits(this.linkedLid) : undefined;
 
-    const corrId = createCorrelationId('wa');
     const debounceWaitedMs = Math.max(0, Date.now() - first.timestamp);
     this.getLogger()?.log('debounce_flush', {
       corrId,
@@ -1775,6 +2200,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     }, COMPOSING_KEEPALIVE_MS);
     presenceTimer.unref?.();
 
+    this.rememberInboundMessage(latest.msg);
     try {
       await this.gateway.handleInbound({
         channelId: this.id,
@@ -1805,6 +2231,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         fromMe: latest.fromMe,
         isSelfChat: latest.isSelfChat,
         text: combinedText,
+        replyContext: latest.replyContext,
         attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
         timestamp: latest.timestamp,
         raw: latest.msg,

@@ -23,6 +23,15 @@ import type { AnyAgentTool, ToolRegistry } from './registry.js';
 import { validateToolInput } from './validator.js';
 
 export const DEFAULT_MAX_TOOL_USE_CONCURRENCY = 10;
+export const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
+
+export function getDefaultToolTimeoutMs(): number {
+  const raw = process.env.AGENT_TOOL_TIMEOUT_MS;
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_TOOL_TIMEOUT_MS;
+}
 
 export function getMaxToolUseConcurrency(): number {
   const raw =
@@ -72,6 +81,8 @@ export interface ToolDispatchOptions {
   readonly spill?: OutputSpillOptions;
   readonly hookRunner?: HookRunner;
   readonly concurrencyCap?: number;
+  /** Per-tool inactivity timeout in ms (resets on onProgress; default: 120000). */
+  readonly toolTimeoutMs?: number;
   readonly onBatchStart?: (batch: ToolBatch, batchIndex: number) => void;
   readonly onBatchComplete?: (
     batch: ToolBatch,
@@ -248,6 +259,48 @@ export async function executeSingleCall(
     };
   }
 
+  const effectiveToolTimeoutMs =
+    typeof options.toolTimeoutMs === 'number' && Number.isFinite(options.toolTimeoutMs)
+      ? Math.max(10, Math.floor(options.toolTimeoutMs))
+      : getDefaultToolTimeoutMs();
+  const toolAbortController = new AbortController();
+  let onParentAbort: (() => void) | undefined;
+  if (dispatchContext.signal) {
+    if (dispatchContext.signal.aborted) {
+      toolAbortController.abort(dispatchContext.signal.reason);
+    } else {
+      onParentAbort = () => {
+        toolAbortController.abort(dispatchContext.signal?.reason);
+      };
+      dispatchContext.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  let toolTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectToolTimeout: ((err: Error) => void) | undefined;
+  const toolTimeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectToolTimeout = reject;
+  });
+  toolTimeoutPromise.catch(() => undefined);
+
+  const resetToolTimer = (): void => {
+    if (toolTimeoutTimer) {
+      clearTimeout(toolTimeoutTimer);
+    }
+    const label =
+      effectiveToolTimeoutMs >= 1000
+        ? `${Math.round(effectiveToolTimeoutMs / 1000)}s`
+        : `${effectiveToolTimeoutMs}ms`;
+    toolTimeoutTimer = setTimeout(() => {
+      const timeoutErr = new Error(
+        `Tool "${call.name}" timed out after ${label} with no progress.`,
+      );
+      toolAbortController.abort(timeoutErr);
+      rejectToolTimeout?.(timeoutErr);
+    }, effectiveToolTimeoutMs);
+  };
+  resetToolTimer();
+
   const toolContext: ToolContext = {
     sessionId: dispatchContext.sessionId,
     toolUseId: call.id,
@@ -257,16 +310,20 @@ export async function executeSingleCall(
     activeModelTarget: dispatchContext.activeModelTarget,
     providerRegistry: dispatchContext.providerRegistry,
     now: dispatchContext.now,
-    signal: dispatchContext.signal,
+    signal: toolAbortController.signal,
     metadata: dispatchContext.metadata,
-    onProgress: dispatchContext.onProgress
-      ? (msg, fraction) => dispatchContext.onProgress?.(call.id, msg, fraction)
-      : undefined,
+    onProgress: (msg, fraction) => {
+      resetToolTimer();
+      dispatchContext.onProgress?.(call.id, msg, fraction);
+    },
     emitEvent: dispatchContext.emitEvent,
   };
 
   try {
-    let rawExecution = await tool.execute(effectiveCall.input, toolContext);
+    let rawExecution = await Promise.race([
+      tool.execute(effectiveCall.input, toolContext),
+      toolTimeoutPromise,
+    ]);
 
     if (options.hookRunner) {
       const preliminaryResult: ToolResult = {
@@ -352,6 +409,13 @@ export async function executeSingleCall(
       durationMs: Date.now() - startedAt,
       spilled: false,
     };
+  } finally {
+    if (toolTimeoutTimer) {
+      clearTimeout(toolTimeoutTimer);
+    }
+    if (onParentAbort && dispatchContext.signal) {
+      dispatchContext.signal.removeEventListener('abort', onParentAbort);
+    }
   }
 }
 

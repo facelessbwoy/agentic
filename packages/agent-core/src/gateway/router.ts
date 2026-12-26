@@ -8,31 +8,40 @@
  */
 
 import { detectMagicSignature } from '../api/service/fileMagic.js';
-import {
-  buildAttachmentContext,
-  processAndStageUpload,
-} from '../api/service/files.js';
-import type { UploadedFileRef } from '../api/service/types.js';
 import type { AgentEngine } from '../loop/engine.js';
 import type { MemoryManager } from '../memory/index.js';
 import {
+  escapeDelimiterTags,
   formatViewOnceMediaReminder,
   normalizeAttachmentToBlocks,
+  sanitizeUntrustedDisplayName,
   wrapInSystemReminder,
 } from '../prompts/attachments.js';
 import type { PromptSection } from '../prompts/defaults.js';
 import { selectFallbackModel, selectPreferredModel } from '../providers/catalog.js';
-import type { ContentBlock, ImageMediaType, Message, ToolUseBlock } from '../types/messages.js';
-import type { LoopState } from '../types/state.js';
+import type { ContentBlock, ImageMediaType, Message } from '../types/messages.js';
+import { createInitialLoopState, type LoopState } from '../types/state.js';
+import { getDefaultToolTimeoutMs } from '../tools/orchestrator.js';
 import { processImageForModel } from '../utils/imageProcessor.js';
+import {
+  buildAttachmentContext,
+  DEFAULT_CHANNEL_MEDIA_MAX_MB,
+  DEFAULT_INLINE_MEDIA_MAX_BYTES,
+  processAndStageUpload,
+} from '../api/service/files.js';
+import type { UploadedFileRef } from '../api/service/types.js';
 import type { ConnectorManager } from './connectors.js';
 import { buildWhatsappPromptSections } from './channels/whatsapp/prompts.js';
 import { createWhatsappGroupTranscriptTools } from './channels/whatsapp/tools.js';
 import {
   BackgroundTaskManager,
   createBackgroundTaskTools,
+  DEFAULT_TASK_IDLE_TIMEOUT_MS,
+  DEFAULT_TASK_TIMEOUT_MS,
+  extractCompletedNonRepeatableActions,
   formatDurationShort,
   isActiveTaskStatus,
+  sanitizeLoopStateForResume,
   type BackgroundTaskAnnounceResult,
   type BackgroundTaskInternalEvent,
 } from './backgroundTasks.js';
@@ -73,11 +82,13 @@ import {
 } from './logger.js';
 
 const DEFAULT_GATEWAY_MAX_TURNS_PER_TURN = 6;
-const DEFAULT_GATEWAY_TURN_TIMEOUT_MS = 180_000;
+const DEFAULT_GATEWAY_MODEL_IDLE_TIMEOUT_MS = DEFAULT_TASK_IDLE_TIMEOUT_MS;
+const DEFAULT_GATEWAY_MAX_TOTAL_TIMEOUT_MS = DEFAULT_TASK_TIMEOUT_MS;
+const DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS = 90_000;
 const DEFAULT_DELIVERY_RETRIES = 3;
 const DEFAULT_DELIVERY_RETRY_BASE_MS = 40;
 const MODEL_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
-const GATEWAY_CONTROL_CMD_REGEX = /^(?:@[\w.-]+\s+)?\/(stop|reset|new|tasks)(?:\s+([\s\S]*))?$/i;
+const GATEWAY_CONTROL_CMD_REGEX = /^(?:@[\w.-]+\s+)?\/(stop|reset|new|tasks|continue|activation)(?:\s+([\s\S]*))?$/i;
 
 const MAX_SEEDED_HISTORY_MESSAGES = 60;
 const MAX_SEEDED_HISTORY_CHARS = 18_000;
@@ -88,19 +99,30 @@ function formatHistoryTimestamp(tsMs: number): string {
   return new Date(safeTs).toISOString().slice(0, 16).replace('T', ' ');
 }
 
+function isBotHistoryMessage(msg: InboundHistoryMessage, isGroup: boolean): boolean {
+  if (typeof msg.sentByBot === 'boolean') {
+    return msg.sentByBot;
+  }
+  return !isGroup && Boolean(msg.fromMe);
+}
+
 function formatSingleHistoryLine(
   msg: InboundHistoryMessage,
   isGroup: boolean,
   agentName: string,
 ): string {
   const time = formatHistoryTimestamp(msg.timestamp);
+  const isBotMsg = isBotHistoryMessage(msg, isGroup);
   if (isGroup) {
-    const speaker = msg.fromMe
+    const baseSpeaker = isBotMsg
       ? agentName
-      : msg.senderName?.trim()
-        ? `${msg.senderName.trim()} (${msg.senderId})`
-        : msg.senderId;
-    return `[${time}] [${speaker}]: ${msg.text}`;
+      : msg.fromMe
+        ? `${msg.senderName?.trim() || 'Account owner'} (sent from phone)`
+        : msg.senderName?.trim()
+          ? `${msg.senderName.trim()} (${msg.senderId})`
+          : msg.senderId;
+    const unmentionedTag = !isBotMsg && msg.wasMentioned === false ? ' - unmentioned' : '';
+    return `[${time}] [${baseSpeaker}${unmentionedTag}]: ${msg.text}`;
   }
   const speaker = msg.fromMe
     ? agentName
@@ -165,9 +187,10 @@ function buildSeededWhatsappHistory(params: {
   }
 
   // Build strict alternating user / assistant message turns from recentWindow
+  // In groups, only actual bot replies (`sentByBot === true`) occupy the `assistant` role.
   const coalesced: Array<{ role: 'user' | 'assistant'; text: string; timestamp: number }> = [];
   for (const m of recentWindow) {
-    const role: 'user' | 'assistant' = m.fromMe ? 'assistant' : 'user';
+    const role: 'user' | 'assistant' = isBotHistoryMessage(m, params.isGroup) ? 'assistant' : 'user';
     const text =
       role === 'assistant'
         ? m.text.trim()
@@ -204,11 +227,15 @@ function buildSeededWhatsappHistory(params: {
     timestamp: turn.timestamp,
   }));
 
+  const contextHeader = params.isGroup
+    ? '[Unmentioned / earlier group messages (background context only)]:'
+    : '[Earlier synced messages in this WhatsApp chat]:';
+
   const currentBlocks: ContentBlock[] = trailingUserContext
     ? [
         {
           type: 'text',
-          text: `[Earlier synced messages in this WhatsApp chat]:\n${trailingUserContext}\n\n[Current message]:`,
+          text: `${contextHeader}\n${trailingUserContext}\n\n[Current message]:`,
         },
         ...params.currentContentBlocks,
       ]
@@ -253,11 +280,14 @@ function buildUndeliveredHistoryBlocks(params: {
   }
 
   const lines = sorted.map((m) => formatSingleHistoryLine(m, params.isGroup, params.agentName));
+  const header = params.isGroup
+    ? '[Unmentioned / recent group messages since your last reply (background context only)]:'
+    : '[Recent WhatsApp messages in this chat since your last reply]:';
   return {
     contentBlocks: [
       {
         type: 'text',
-        text: `[Recent WhatsApp messages in this chat since your last reply]:\n${lines.join('\n')}\n\n[Current message]:`,
+        text: `${header}\n${lines.join('\n')}\n\n[Current message]:`,
       },
       ...params.currentContentBlocks,
     ],
@@ -274,10 +304,18 @@ export interface AgentGatewayOptions {
   readonly coreModelTarget?: string;
   /** Optional model target specifically for Background Worker Agent turns. */
   readonly workerModelTarget?: string;
-  /** Maximum additional tool/model loop iterations allowed per single core turn (default: 6). */
+  /** Maximum additional tool/model loop iterations allowed in the foreground turn before auto-promoting (default: 6). */
   readonly maxTurnsPerTurn?: number;
-  /** Maximum wall-clock duration in ms allowed per single gateway turn before aborting (default: 180000). */
+  /** Backwards-compatible alias for `idleTimeoutMs`. */
   readonly turnTimeoutMs?: number;
+  /** Model idle timeout in ms — stops only if no tokens or tool progress arrive (default: 120000). */
+  readonly idleTimeoutMs?: number;
+  /** Per-tool inactivity timeout in ms enforced by ToolOrchestrator (default: 120000). */
+  readonly toolTimeoutMs?: number;
+  /** Generous hard total ceiling in ms across foreground & background turns (default: 48h). */
+  readonly maxTotalTimeoutMs?: number;
+  /** Soft foreground duration budget in ms before active work auto-promotes to background (0 disables; default: 90000). */
+  readonly foregroundPromoteAfterMs?: number;
   /** Maximum pending queued items per session before summarize overflow triggers (default: 20). */
   readonly queueCap?: number;
   /** Number of retry attempts for outbound reply delivery (default: 3). */
@@ -286,6 +324,8 @@ export interface AgentGatewayOptions {
   readonly deliveryRetryBaseMs?: number;
   /** Optional TTL in ms for caching discovered default model (default: 300000). */
   readonly modelCacheTtlMs?: number;
+  /** Maximum inbound channel media size in MB (default: 50). */
+  readonly mediaMaxMb?: number;
   /** Optional structured logger and health tracker. */
   readonly logger?: GatewayLogger;
   /** Optional custom background task manager (mainly for testing). */
@@ -296,11 +336,11 @@ export interface AgentGatewayOptions {
 interface ActiveTurnHandle {
   readonly controller: AbortController;
   readonly steeringGate: SteeringGate<InboundEnvelope>;
-  reason?: 'stop' | 'reset' | 'timeout';
+  reason?: 'stop' | 'reset' | 'idle_timeout' | 'ceiling_timeout' | 'promote_time';
 }
 
 interface ParsedGatewayControlCommand {
-  readonly command: 'stop' | 'reset' | 'new' | 'tasks';
+  readonly command: 'stop' | 'reset' | 'new' | 'tasks' | 'continue' | 'activation';
   readonly arg?: string;
 }
 
@@ -327,68 +367,51 @@ export function sanitizeDanglingCheckpoint(state: LoopState, nowMs = Date.now())
   readonly state: LoopState;
   readonly changed: boolean;
 } {
-  const msgs = state.messages;
-  if (msgs.length === 0) {
-    return { state, changed: false };
-  }
-  const last = msgs[msgs.length - 1]!;
-  if (last.role === 'tool') {
-    return {
-      changed: true,
-      state: {
-        ...state,
-        messages: [
-          ...msgs,
-          {
-            role: 'assistant',
-            content: [
-              {
-                type: 'text',
-                text: '(Previous tool task ended before completion. Respond directly to the user\'s next message without resuming the old task unless asked.)',
-              },
-            ],
-            timestamp: nowMs,
-          },
-        ],
-      },
-    };
-  }
-  if (last.role === 'assistant') {
-    const toolUses = last.content.filter((b): b is ToolUseBlock => b.type === 'tool_use');
-    if (toolUses.length > 0) {
-      return {
-        changed: true,
-        state: {
-          ...state,
-          messages: [
-            ...msgs,
-            {
-              role: 'tool',
-              content: toolUses.map((tu) => ({
-                type: 'tool_result' as const,
-                toolUseId: tu.id,
-                name: tu.name,
-                content: 'Previous run was interrupted before this tool finished.',
-                isError: true,
-              })),
-              timestamp: nowMs,
-            },
-            {
-              role: 'assistant',
-              content: [
-                {
-                  type: 'text',
-                  text: '(Previous tool task ended before completion. Respond directly to the user\'s next message without resuming the old task unless asked.)',
-                },
-              ],
-              timestamp: nowMs,
-            },
-          ],
-        },
-      };
-    }
-  }
-  return { state, changed: false };
+  return sanitizeLoopStateForResume(state, nowMs);
+}
+
+/**
+ * Scrubs ephemeral view-once images and audio/video media blocks out of a
+ * LoopState before persisting to checkpoints or handing off to a background worker.
+ */
+export function scrubEphemeralMediaFromState(state: LoopState): {
+  readonly state: LoopState;
+  readonly changed: boolean;
+} {
+  let changed = false;
+  const messages = state.messages.map((msg) => {
+    let msgChanged = false;
+    const nextContent = msg.content.map((block): ContentBlock => {
+      if (
+        block.type === 'image' &&
+        typeof block.label === 'string' &&
+        block.label.endsWith('(view-once)')
+      ) {
+        msgChanged = true;
+        changed = true;
+        return {
+          type: 'text',
+          text: wrapInSystemReminder(
+            `View-once image "${sanitizeUntrustedDisplayName(block.label, 'view-once-image')}" was shown ephemerally on that turn and discarded — not saved to disk.`,
+          ),
+        };
+      }
+      if (block.type === 'media' && block.ephemeral === true) {
+        msgChanged = true;
+        changed = true;
+        const kindLabel = block.ptt && block.mediaKind === 'audio' ? 'voice note' : block.mediaKind;
+        return {
+          type: 'text',
+          text: wrapInSystemReminder(
+            `View-once ${kindLabel} "${sanitizeUntrustedDisplayName(block.label ?? block.filename ?? 'view-once-media', 'view-once-media')}" was shown ephemerally on that turn and discarded — not saved to disk.`,
+          ),
+        };
+      }
+      return block;
+    });
+    return msgChanged ? { ...msg, content: nextContent } : msg;
+  });
+  return changed ? { state: { ...state, messages }, changed: true } : { state, changed: false };
 }
 
 export class AgentGateway implements GatewayInboundSink {
@@ -402,6 +425,7 @@ export class AgentGateway implements GatewayInboundSink {
   private readonly activeSessionAborts = new Map<string, ActiveTurnHandle>();
   private readonly sessionResetGenerations = new Map<string, number>();
   private readonly scopedMemoryManagers = new Map<string, MemoryManager>();
+  private readonly internalBackgroundEnvelopes = new WeakSet<InboundEnvelope>();
   private defaultModelTarget?: string;
   private coreModelTarget?: string;
   private workerModelTarget?: string;
@@ -409,7 +433,11 @@ export class AgentGateway implements GatewayInboundSink {
   private cachedDiscoveredModel?: { target: string; expiresAt: number };
   private inflightModelDiscovery?: Promise<string>;
   private readonly maxTurnsPerTurn: number;
-  private readonly turnTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly toolTimeoutMs: number;
+  private readonly maxTotalTimeoutMs: number;
+  private readonly foregroundPromoteAfterMs: number;
+  private readonly mediaMaxMb: number;
   private readonly deliveryRetries: number;
   private readonly deliveryRetryBaseMs: number;
   private readonly onTurnError?: (err: unknown, envelope: InboundEnvelope) => void;
@@ -427,10 +455,28 @@ export class AgentGateway implements GatewayInboundSink {
       1,
       Math.floor(options.maxTurnsPerTurn ?? DEFAULT_GATEWAY_MAX_TURNS_PER_TURN),
     );
-    this.turnTimeoutMs = Math.max(
-      100,
-      Math.floor(options.turnTimeoutMs ?? DEFAULT_GATEWAY_TURN_TIMEOUT_MS),
+    this.idleTimeoutMs = Math.max(
+      20,
+      Math.floor(options.idleTimeoutMs ?? options.turnTimeoutMs ?? DEFAULT_GATEWAY_MODEL_IDLE_TIMEOUT_MS),
     );
+    this.toolTimeoutMs = Math.max(
+      20,
+      Math.floor(options.toolTimeoutMs ?? getDefaultToolTimeoutMs()),
+    );
+    this.maxTotalTimeoutMs = Math.max(
+      100,
+      Math.floor(options.maxTotalTimeoutMs ?? DEFAULT_GATEWAY_MAX_TOTAL_TIMEOUT_MS),
+    );
+    this.foregroundPromoteAfterMs =
+      options.foregroundPromoteAfterMs !== undefined
+        ? Math.max(0, Math.floor(options.foregroundPromoteAfterMs))
+        : options.turnTimeoutMs !== undefined
+          ? 0
+          : DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS;
+    this.mediaMaxMb =
+      typeof options.mediaMaxMb === 'number' && Number.isFinite(options.mediaMaxMb) && options.mediaMaxMb > 0
+        ? options.mediaMaxMb
+        : DEFAULT_CHANNEL_MEDIA_MAX_MB;
     this.deliveryRetries = Math.max(0, Math.floor(options.deliveryRetries ?? DEFAULT_DELIVERY_RETRIES));
     this.deliveryRetryBaseMs = Math.max(
       5,
@@ -447,6 +493,9 @@ export class AgentGateway implements GatewayInboundSink {
       new BackgroundTaskManager({
         engine: this.engine,
         stateEnv: this.engine.stateEnv,
+        defaultTimeoutMs: this.maxTotalTimeoutMs,
+        defaultIdleTimeoutMs: this.idleTimeoutMs,
+        defaultToolTimeoutMs: this.toolTimeoutMs,
         resolveModelTarget: () => this.resolveWorkerModelTarget(),
         resolveFallbackModelTarget: (primaryTarget) =>
           this.resolveFallbackModelTarget(primaryTarget),
@@ -818,6 +867,42 @@ export class AgentGateway implements GatewayInboundSink {
     const active = this.activeSessionAborts.get(sessionId);
     const { command, arg } = parsed;
 
+    if (command === 'activation') {
+      if (envelope.onHistoryDelivered && envelope.messageId) {
+        await Promise.resolve(envelope.onHistoryDelivered([envelope.messageId])).catch(
+          () => undefined,
+        );
+      }
+      if (!envelope.isGroup) {
+        await this.deliverMessage(envelope, {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: '`/activation` only applies inside group chats.',
+        }).catch(() => undefined);
+        return;
+      }
+      const mode = arg?.trim().toLowerCase();
+      if (mode === 'mention' || mode === 'always') {
+        await this.pairing.setGroupActivation(envelope.channelId, mode, envelope.chatId);
+        await this.deliverMessage(envelope, {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: `Group activation set to "${mode}".`,
+        }).catch(() => undefined);
+      } else {
+        const current = await this.pairing.getGroupActivation(envelope.channelId, envelope.chatId);
+        await this.deliverMessage(envelope, {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: `Current group activation: "${current}". Usage: \`/activation mention\` or \`/activation always\`.`,
+        }).catch(() => undefined);
+      }
+      return;
+    }
+
     if (command === 'tasks') {
       await this.backgroundTasks.restore();
       const tasks = this.backgroundTasks.listTasks({ sessionId }).slice(0, 10);
@@ -843,6 +928,55 @@ export class AgentGateway implements GatewayInboundSink {
         chatId: envelope.chatId,
         replyToMessageId: envelope.messageId,
         text,
+      }).catch(() => undefined);
+      return;
+    }
+
+    if (command === 'continue') {
+      await this.backgroundTasks.restore();
+      let targetTaskId: string | undefined;
+      let note: string | undefined = arg;
+      if (arg) {
+        const parts = arg.split(/\s+/);
+        if (/^task-[a-z0-9]+$/i.test(parts[0]!)) {
+          targetTaskId = parts[0]!;
+          const rest = arg.slice(targetTaskId.length).trim();
+          note = rest.length > 0 ? rest : undefined;
+        }
+      }
+      if (!targetTaskId) {
+        const candidate = this.backgroundTasks
+          .listTasks({ sessionId })
+          .find(
+            (t) =>
+              t.canContinue ||
+              t.status === 'paused_limit' ||
+              t.status === 'timed_out' ||
+              t.status === 'failed' ||
+              t.status === 'interrupted',
+          );
+        targetTaskId = candidate?.taskId;
+      }
+      if (envelope.onHistoryDelivered && envelope.messageId) {
+        await Promise.resolve(envelope.onHistoryDelivered([envelope.messageId])).catch(
+          () => undefined,
+        );
+      }
+      if (!targetTaskId) {
+        await this.deliverMessage(envelope, {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: 'No paused or unfinished background task found for this chat.',
+        }).catch(() => undefined);
+        return;
+      }
+      const contRes = await this.backgroundTasks.continueTask(targetTaskId, note, { sessionId });
+      await this.deliverMessage(envelope, {
+        channelId: envelope.channelId,
+        chatId: envelope.chatId,
+        replyToMessageId: envelope.messageId,
+        text: contRes.reason,
       }).catch(() => undefined);
       return;
     }
@@ -931,29 +1065,79 @@ export class AgentGateway implements GatewayInboundSink {
     overflowSummary?: string,
   ): Promise<void> {
     const corrId = envelope.correlationId ?? createCorrelationId('turn');
+    const isInternalBgEvent = this.internalBackgroundEnvelopes.has(envelope);
     const turnWallStart = Date.now();
     const turnAbort = new AbortController();
     const steeringGate = new SteeringGate<InboundEnvelope>();
     const activeHandle: ActiveTurnHandle = { controller: turnAbort, steeringGate };
     this.activeSessionAborts.set(sessionId, activeHandle);
 
-    let rejectTimeout: ((err: Error) => void) | undefined;
-    const timeoutError = new Error(
-      `Gateway turn timed out after ${Math.round(this.turnTimeoutMs / 1000)}s.`,
+    let rejectAbortRace: ((err: Error) => void) | undefined;
+    const idleTimeoutError = new Error(
+      `Model stopped responding (idle timeout after ${formatDurationShort(this.idleTimeoutMs)}).`,
     );
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      rejectTimeout = reject;
+    const ceilingTimeoutError = new Error(
+      `Reached maximum execution ceiling (${formatDurationShort(this.maxTotalTimeoutMs)}).`,
+    );
+    const promoteTimeError = new Error(
+      `Foreground time budget reached (${formatDurationShort(this.foregroundPromoteAfterMs)}); promoting to background.`,
+    );
+    const abortRacePromise = new Promise<never>((_resolve, reject) => {
+      rejectAbortRace = reject;
     });
-    // Prevent unhandled rejection if the turn finishes normally before the timer fires.
-    timeoutPromise.catch(() => undefined);
+    // Prevent unhandled rejection if the turn finishes normally before timers fire.
+    abortRacePromise.catch(() => undefined);
 
-    const timeoutTimer = setTimeout(() => {
-      if (!activeHandle.reason) {
-        activeHandle.reason = 'timeout';
-        turnAbort.abort(timeoutError);
-        rejectTimeout?.(timeoutError);
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let inToolBatch = false;
+    let hasObservedProgress = false;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
       }
-    }, this.turnTimeoutMs);
+    };
+
+    const armIdleTimer = (): void => {
+      clearIdleTimer();
+      if (activeHandle.reason || inToolBatch) return;
+      idleTimer = setTimeout(() => {
+        if (!activeHandle.reason && !inToolBatch) {
+          activeHandle.reason = 'idle_timeout';
+          turnAbort.abort(idleTimeoutError);
+          rejectAbortRace?.(idleTimeoutError);
+        }
+      }, this.idleTimeoutMs);
+    };
+
+    armIdleTimer();
+
+    const ceilingTimer = setTimeout(() => {
+      if (!activeHandle.reason) {
+        activeHandle.reason = 'ceiling_timeout';
+        turnAbort.abort(ceilingTimeoutError);
+        rejectAbortRace?.(ceilingTimeoutError);
+      }
+    }, this.maxTotalTimeoutMs);
+    ceilingTimer.unref?.();
+
+    let promoteTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearPromoteTimer = (): void => {
+      if (promoteTimer !== undefined) {
+        clearTimeout(promoteTimer);
+        promoteTimer = undefined;
+      }
+    };
+    if (this.foregroundPromoteAfterMs > 0 && !isInternalBgEvent) {
+      promoteTimer = setTimeout(() => {
+        if (!activeHandle.reason && hasObservedProgress) {
+          activeHandle.reason = 'promote_time';
+          turnAbort.abort(promoteTimeError);
+          rejectAbortRace?.(promoteTimeError);
+        }
+      }, this.foregroundPromoteAfterMs);
+    }
 
     let deliveredHistoryIds: string[] = [];
     let turnStarted = false;
@@ -976,51 +1160,175 @@ export class AgentGateway implements GatewayInboundSink {
       channelId: envelope.channelId,
       chatId: envelope.chatId,
       senderId: envelope.senderId,
-      data: { timeoutMs: this.turnTimeoutMs },
+      data: {
+        idleTimeoutMs: this.idleTimeoutMs,
+        toolTimeoutMs: this.toolTimeoutMs,
+        maxTotalTimeoutMs: this.maxTotalTimeoutMs,
+        foregroundPromoteAfterMs: this.foregroundPromoteAfterMs,
+      },
     });
 
-    let hasViewOnceImages = false;
+    let hasEphemeralMedia = false;
+    let savedCheckpointForPromo: LoopState | null = null;
+    let initialMessagesForPromo: Message[] | undefined;
+    let attributedTextForPromo = envelope.text;
+    let modelTargetForPromo: string | undefined;
+    let scopedMemoryForPromo: MemoryManager | undefined;
+    const turnCompletedNonRepeatable: string[] = [];
+    let lastAssistantSnippet = '';
+    const turnFeedback = !isInternalBgEvent
+      ? this.adapters.get(envelope.channelId)?.beginTurnFeedback?.(envelope)
+      : undefined;
+    let turnFeedbackOutcome: 'ok' | 'error' | 'promoted' | 'cancelled' = 'error';
 
     const scrubViewOnceImagesFromCheckpoint = async (): Promise<void> => {
-      if (!hasViewOnceImages) return;
+      if (!hasEphemeralMedia) return;
       try {
         const latest = await this.engine.checkpointStore.load(sessionId);
         if (!latest) return;
-        let changed = false;
-        const scrubbedMessages = latest.messages.map((msg) => {
-          let msgChanged = false;
-          const nextContent = msg.content.map((block): ContentBlock => {
-            if (
-              block.type === 'image' &&
-              typeof block.label === 'string' &&
-              block.label.endsWith('(view-once)')
-            ) {
-              msgChanged = true;
-              changed = true;
-              return {
-                type: 'text',
-                text: wrapInSystemReminder(
-                  `View-once image "${block.label}" was shown ephemerally on that turn and discarded — not saved to disk.`,
-                ),
-              };
-            }
-            return block;
-          });
-          return msgChanged ? { ...msg, content: nextContent } : msg;
-        });
-        if (changed) {
-          await this.engine.checkpointStore.save(sessionId, {
-            ...latest,
-            messages: scrubbedMessages,
-          });
+        const scrubbed = scrubEphemeralMediaFromState(latest);
+        if (scrubbed.changed) {
+          await this.engine.checkpointStore.save(sessionId, scrubbed.state);
         }
       } catch {
-        // Best-effort post-turn scrubbing of ephemeral view-once image bytes.
+        // Best-effort post-turn scrubbing of ephemeral view-once media bytes.
       }
+    };
+
+    const promoteActiveTurnToBackground = async (
+      reason: 'steps' | 'time',
+      terminalState?: LoopState,
+      partialFinalText?: string,
+    ): Promise<void> => {
+      const latestCheckpoint =
+        terminalState ?? (await this.engine.checkpointStore.load(sessionId).catch(() => null));
+
+      const rawBaseState: LoopState =
+        latestCheckpoint ??
+        savedCheckpointForPromo ?? {
+          ...createInitialLoopState(sessionId),
+          messages:
+            initialMessagesForPromo && initialMessagesForPromo.length > 0
+              ? [...initialMessagesForPromo]
+              : [
+                  {
+                    role: 'user',
+                    content: [{ type: 'text', text: attributedTextForPromo }],
+                    timestamp: turnWallStart,
+                  },
+                ],
+        };
+      // Strict privacy boundary: ALWAYS scrub view-once image & media blocks before
+      // handing a checkpoint to a background worker or re-saving foreground state.
+      const baseState = scrubEphemeralMediaFromState(rawBaseState).state;
+
+      const extractedFromCheckpoint = extractCompletedNonRepeatableActions(
+        baseState.messages,
+        (toolName) => this.engine.toolRegistry.get(toolName)?.isReadOnly,
+      );
+      const mergedActions = Array.from(
+        new Set([...extractedFromCheckpoint, ...turnCompletedNonRepeatable]),
+      ).slice(-20);
+
+      const partialSummary = (partialFinalText?.trim() || lastAssistantSnippet.trim() || undefined);
+      const rawGoal = envelope.text.replace(/\s+/g, ' ').trim();
+      const shortDesc =
+        rawGoal.length > 80 ? `${rawGoal.slice(0, 77)}...` : rawGoal || 'Continued task';
+      const workerModel = await this.resolveWorkerModelTarget().catch(() => modelTargetForPromo);
+
+      const promo = await this.backgroundTasks.launchFromForeground({
+        origin: {
+          sessionId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          canonicalChatId: envelope.canonicalChatId?.trim() || envelope.chatId,
+          isGroup: Boolean(envelope.isGroup),
+          groupName: envelope.groupName,
+          senderId: envelope.senderId,
+          senderName: envelope.senderName,
+          replyToMessageId: envelope.messageId,
+          isSelfChat: envelope.isSelfChat,
+          agentName: envelope.agentName || 'Skye',
+        },
+        description: shortDesc,
+        prompt: attributedTextForPromo || envelope.text,
+        checkpointState: baseState,
+        promotionReason: reason,
+        completedNonRepeatableActions: mergedActions,
+        partialSummary,
+        modelTarget: workerModel ?? modelTargetForPromo,
+        timeoutMs: this.maxTotalTimeoutMs,
+        idleTimeoutMs: this.idleTimeoutMs,
+        toolTimeoutMs: this.toolTimeoutMs,
+        memoryManager: scopedMemoryForPromo,
+      });
+
+      const handoffReply =
+        promo.status === 'accepted'
+          ? [
+              partialSummary ? `${partialSummary}\n\n` : '',
+              `Still working on this — I moved it to the background (${promo.taskId}) with your context saved`,
+              mergedActions.length > 0
+                ? ' so completed actions will not be repeated'
+                : '',
+              '. Ask "how far?" or keep chatting normally while I finish.',
+            ].join('')
+          : [
+              partialSummary ? `${partialSummary}\n\n` : '',
+              `I saved partial progress so far, though background task slots are currently full (${promo.error ?? 'limit reached'}). Finish or stop a task, or ask me to continue shortly.`,
+            ].join('');
+
+      // Reset foreground checkpoint cleanly onto an assistant turn so live follow-up
+      // messages ("how far?", new questions) keep flowing without re-entering the tool loop.
+      const cleanForeground = sanitizeLoopStateForResume(
+        baseState,
+        Date.now(),
+        handoffReply,
+      );
+      const cleanMsgs = [...cleanForeground.state.messages];
+      if (cleanMsgs.length === 0 || cleanMsgs[cleanMsgs.length - 1]!.role !== 'assistant') {
+        cleanMsgs.push({
+          role: 'assistant',
+          content: [{ type: 'text', text: handoffReply }],
+          timestamp: Date.now(),
+        });
+      }
+      await this.engine.checkpointStore.save(sessionId, {
+        ...cleanForeground.state,
+        sessionId,
+        messages: cleanMsgs,
+      });
+
+      await this.deliverMessage(
+        envelope,
+        {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: handoffReply,
+        },
+        corrId,
+      );
+      turnSucceeded = promo.status === 'accepted';
+      const totalMs = Date.now() - turnWallStart;
+      this.logger.recordTiming('total', totalMs);
+      this.logger.log('turn_complete', {
+        corrId,
+        channelId: envelope.channelId,
+        chatId: envelope.chatId,
+        durationMs: totalMs,
+        data: {
+          reason: `promoted_${reason}`,
+          promotedTaskId: promo.taskId,
+          succeeded: turnSucceeded,
+        },
+      });
+      await markHistoryOnce();
     };
 
     const executeTurnBody = async (): Promise<void> => {
       const modelTarget = await this.resolveModelTarget();
+      modelTargetForPromo = modelTarget;
       const slash = modelTarget.indexOf('/');
       const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
       const modelId = slash === -1 ? modelTarget : modelTarget.slice(slash + 1);
@@ -1030,41 +1338,48 @@ export class AgentGateway implements GatewayInboundSink {
           : undefined;
       const visionEnabled = modelInfo?.capabilities.vision !== false;
 
-      const stagedRefs: UploadedFileRef[] = [];
+      const channelAttachmentRefs: UploadedFileRef[] = [];
       const ephemeralBlocks: ContentBlock[] = [];
       const attachmentErrors: string[] = [];
+      const isGeminiModel = modelTarget.toLowerCase().startsWith('gemini/');
+      const channelMaxBytes =
+        typeof this.mediaMaxMb === 'number' && Number.isFinite(this.mediaMaxMb) && this.mediaMaxMb > 0
+          ? Math.floor(this.mediaMaxMb * 1024 * 1024)
+          : DEFAULT_CHANNEL_MEDIA_MAX_MB * 1024 * 1024;
 
       for (const att of envelope.attachments ?? []) {
+        const safeName = sanitizeUntrustedDisplayName(att.filename || 'attachment', 'attachment');
         if (att.viewOnce) {
           // Strict privacy boundary: NEVER write view-once media to uploads/, uploads-meta.json, or workspace.
           const detected = detectMagicSignature(att.data);
+          const cleanMime = (att.mimeType.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream');
           const isImage =
             att.kind === 'image' ||
+            att.kind === 'sticker' ||
             detected.kind === 'image' ||
-            att.mimeType.toLowerCase().startsWith('image/');
+            cleanMime.startsWith('image/');
           if (isImage) {
             const processed = await processImageForModel(att.data, {
               hintMimeType:
                 detected.kind === 'image'
                   ? detected.mimeType
-                  : ((att.mimeType.split(';')[0]?.trim().toLowerCase() as ImageMediaType) ||
-                    'image/jpeg'),
+                  : ((cleanMime as ImageMediaType) || 'image/jpeg'),
             });
             if (!processed.ok) {
               ephemeralBlocks.push({
                 type: 'text',
                 text: wrapInSystemReminder(
-                  `View-once image "${att.filename}" could not be processed in memory (${processed.message}). It was NOT saved to disk.`,
+                  `View-once image "${safeName}" could not be processed in memory (${processed.message}). It was NOT saved to disk.`,
                 ),
               });
             } else {
-              hasViewOnceImages = true;
+              hasEphemeralMedia = true;
               ephemeralBlocks.push(
                 ...normalizeAttachmentToBlocks(
                   {
                     type: 'file_image',
                     path: '(view-once — in memory only)',
-                    displayName: att.filename,
+                    displayName: safeName,
                     mimeType: processed.mimeType,
                     sizeBytes: processed.processedBytes,
                     base64Data: processed.base64,
@@ -1084,35 +1399,85 @@ export class AgentGateway implements GatewayInboundSink {
             }
             continue;
           }
-          if (att.kind === 'video' || att.mimeType.toLowerCase().startsWith('video/')) {
-            ephemeralBlocks.push({
-              type: 'text',
-              text: formatViewOnceMediaReminder({
-                kind: 'video',
-                filename: att.filename,
-                mimeType: att.mimeType,
-                sizeBytes: att.data.byteLength,
-              }),
-            });
+          const isVideo = att.kind === 'video' || cleanMime.startsWith('video/');
+          if (isVideo) {
+            if (isGeminiModel && att.data.byteLength > 0 && att.data.byteLength <= DEFAULT_INLINE_MEDIA_MAX_BYTES) {
+              hasEphemeralMedia = true;
+              const videoMime = cleanMime.startsWith('video/') ? cleanMime : 'video/mp4';
+              ephemeralBlocks.push(
+                {
+                  type: 'text',
+                  text: wrapInSystemReminder(
+                    `VIEW-ONCE ${att.ptv ? 'video note' : 'video'} "${safeName}" (${videoMime}) is shown ephemerally in memory only — NOT saved to disk. Inspect it now; it will be discarded right after this turn.`,
+                  ),
+                },
+                {
+                  type: 'media',
+                  mediaKind: 'video',
+                  mimeType: videoMime,
+                  data: att.data.toString('base64'),
+                  filename: safeName,
+                  label: `${safeName} (view-once)`,
+                  ...(att.ptv ? { ptt: true } : {}),
+                  ephemeral: true,
+                },
+              );
+            } else {
+              ephemeralBlocks.push({
+                type: 'text',
+                text: formatViewOnceMediaReminder({
+                  kind: 'video',
+                  filename: safeName,
+                  mimeType: cleanMime,
+                  sizeBytes: att.data.byteLength,
+                }),
+              });
+            }
             continue;
           }
-          if (att.kind === 'audio' || att.mimeType.toLowerCase().startsWith('audio/')) {
-            ephemeralBlocks.push({
-              type: 'text',
-              text: formatViewOnceMediaReminder({
-                kind: 'audio',
-                filename: att.filename,
-                mimeType: att.mimeType,
-                sizeBytes: att.data.byteLength,
-                ptt: att.ptt,
-              }),
-            });
+          const isAudio = att.kind === 'audio' || cleanMime.startsWith('audio/');
+          if (isAudio) {
+            if (isGeminiModel && att.data.byteLength > 0 && att.data.byteLength <= DEFAULT_INLINE_MEDIA_MAX_BYTES) {
+              hasEphemeralMedia = true;
+              const audioMime = cleanMime.startsWith('audio/')
+                ? (cleanMime === 'audio/mp3' ? 'audio/mpeg' : cleanMime)
+                : 'audio/ogg';
+              ephemeralBlocks.push(
+                {
+                  type: 'text',
+                  text: wrapInSystemReminder(
+                    `VIEW-ONCE ${att.ptt ? 'voice note' : 'audio'} "${safeName}" (${audioMime}) is kept ephemerally in memory only — NOT saved to disk. Listen to it now; it will be discarded right after this turn.`,
+                  ),
+                },
+                {
+                  type: 'media',
+                  mediaKind: 'audio',
+                  mimeType: audioMime,
+                  data: att.data.toString('base64'),
+                  filename: safeName,
+                  label: `${safeName} (view-once)`,
+                  ...(att.ptt ? { ptt: true } : {}),
+                  ephemeral: true,
+                },
+              );
+            } else {
+              ephemeralBlocks.push({
+                type: 'text',
+                text: formatViewOnceMediaReminder({
+                  kind: 'audio',
+                  filename: safeName,
+                  mimeType: cleanMime,
+                  sizeBytes: att.data.byteLength,
+                  ptt: att.ptt,
+                }),
+              });
+            }
             continue;
           }
           ephemeralBlocks.push({
             type: 'text',
             text: wrapInSystemReminder(
-              `View-once media "${att.filename}" (${att.mimeType}) was received and kept strictly in memory (NOT saved to disk). This media type cannot be inspected directly.`,
+              `View-once media "${safeName}" (${cleanMime}) was received and kept strictly in memory (NOT saved to disk). This media type cannot be inspected directly.`,
             ),
           });
           continue;
@@ -1120,18 +1485,48 @@ export class AgentGateway implements GatewayInboundSink {
 
         try {
           const ref = await processAndStageUpload({
-            filename: att.filename,
-            mimeType: att.mimeType,
+            filename: att.filename || 'attachment',
+            mimeType: att.mimeType || 'application/octet-stream',
             data: att.data,
             env: this.engine.env,
             stateEnv: this.engine.stateEnv,
+            allowChannelMedia: true,
+            maxBytes: channelMaxBytes,
+            attachmentMeta: {
+              ...(att.ptt ? { ptt: true } : {}),
+              ...(att.ptv ? { ptv: true } : {}),
+              ...(att.animated ? { animated: true } : {}),
+            },
           });
-          stagedRefs.push(ref);
+          channelAttachmentRefs.push(ref);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          attachmentErrors.push(`Attachment "${att.filename}" could not be processed: ${msg}`);
+          attachmentErrors.push(
+            msg.includes('could not be processed')
+              ? msg
+              : `${msg.replace(/\.$/, '')} — could not be processed.`,
+          );
+          this.logger.log('error', {
+            corrId,
+            level: 'warn',
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            reason: 'attachment_stage_failed',
+            detail: msg.slice(0, 200),
+          });
         }
       }
+
+      const channelAttachmentBlocks: ContentBlock[] =
+        channelAttachmentRefs.length > 0
+          ? await buildAttachmentContext({
+              attachments: channelAttachmentRefs,
+              env: this.engine.env,
+              stateEnv: this.engine.stateEnv,
+              activeModelTarget: modelTarget,
+              visionEnabled,
+            })
+          : [];
 
       const speakerLabel = envelope.senderName
         ? `${envelope.senderName} (${envelope.senderId})`
@@ -1143,31 +1538,47 @@ export class AgentGateway implements GatewayInboundSink {
             ? `[${speakerLabel}]: ${envelope.text}`
             : envelope.text
           : '';
+      attributedTextForPromo = attributedText || envelope.text;
 
       const contentBlocks: ContentBlock[] = [];
       if (overflowSummary) {
         contentBlocks.push({ type: 'text', text: overflowSummary });
       }
-      if (attributedText.length > 0) {
-        contentBlocks.push({ type: 'text', text: attributedText });
+      if (envelope.replyContext && (envelope.replyContext.text || envelope.replyContext.mediaSummary)) {
+        const rc = envelope.replyContext;
+        const rcSender = sanitizeUntrustedDisplayName(
+          rc.participantName || rc.participant || 'message',
+          'message',
+        );
+        const rcDetails = [
+          rc.mediaSummary ? `[${escapeDelimiterTags(rc.mediaSummary)}]` : '',
+          rc.text ? escapeDelimiterTags(rc.text.slice(0, 600)) : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        if (rcDetails) {
+          contentBlocks.push({
+            type: 'text',
+            text: `[Replying to ${rcSender}]: ${rcDetails}`,
+          });
+        }
       }
       if (ephemeralBlocks.length > 0) {
         contentBlocks.push(...ephemeralBlocks);
       }
-      if (stagedRefs.length > 0) {
-        const attachmentBlocks = await buildAttachmentContext({
-          attachments: stagedRefs,
-          env: this.engine.env,
-          stateEnv: this.engine.stateEnv,
-          activeModelTarget: modelTarget,
-          visionEnabled,
-        });
-        contentBlocks.push(...attachmentBlocks);
+      if (channelAttachmentBlocks.length > 0) {
+        contentBlocks.push(...channelAttachmentBlocks);
+      }
+      if (attributedText.length > 0) {
+        contentBlocks.push({ type: 'text', text: attributedText });
       }
       if (attachmentErrors.length > 0) {
         contentBlocks.push({
           type: 'text',
-          text: `[System notice regarding inbound attachment]\n${attachmentErrors.join('\n')}`,
+          text: wrapInSystemReminder(
+            `Inbound attachment rejection notice:\n${attachmentErrors.join('\n')}\n` +
+              `Steering instructions: These attachment error(s) cannot be recovered automatically. Do NOT retry uploading/reading rejected files and do NOT launch a background task. Briefly tell the user why each file was rejected and what format or alternative to send instead.`,
+          ),
         });
       }
       if (contentBlocks.length === 0) {
@@ -1183,7 +1594,9 @@ export class AgentGateway implements GatewayInboundSink {
           await this.engine.checkpointStore.save(sessionId, savedCheckpoint);
         }
       }
+      savedCheckpointForPromo = savedCheckpoint;
       const scopedMemoryManager = this.resolveScopedMemoryManager(envelope);
+      scopedMemoryForPromo = scopedMemoryManager;
       const agentDisplayName = envelope.agentName || 'Skye';
 
       let initialMessagesForRun: Message[] | undefined;
@@ -1211,6 +1624,7 @@ export class AgentGateway implements GatewayInboundSink {
             },
           ];
         }
+        initialMessagesForPromo = initialMessagesForRun;
       } else if (envelope.undeliveredHistory && envelope.undeliveredHistory.length > 0) {
         const catchUp = buildUndeliveredHistoryBlocks({
           history: envelope.undeliveredHistory,
@@ -1327,13 +1741,18 @@ export class AgentGateway implements GatewayInboundSink {
       const fallbackModelTarget = await this.resolveFallbackModelTarget(modelTarget);
       const maxTransientRetries = fallbackModelTarget ? 1 : undefined;
 
-      const effectiveMaxTurns = (savedCheckpoint?.turnCount ?? 0) + this.maxTurnsPerTurn;
+      const effectiveMaxTurns = isInternalBgEvent
+        ? (savedCheckpoint?.turnCount ?? 0) + Math.max(this.maxTurnsPerTurn, 6)
+        : (savedCheckpoint?.turnCount ?? 0) + this.maxTurnsPerTurn;
       const setupMs = Date.now() - turnWallStart;
       this.logger.recordTiming('setup', setupMs);
       turnStarted = true;
       let modelReqAt = Date.now();
       let sawFirstToken = false;
       let toolBatchStartedAt: number | undefined;
+
+      const imageBlockCount = contentBlocks.filter((b) => b.type === 'image').length;
+      const mediaBlockCount = contentBlocks.filter((b) => b.type === 'media').length;
 
       this.logger.log('model_request', {
         corrId,
@@ -1344,6 +1763,11 @@ export class AgentGateway implements GatewayInboundSink {
           ...(fallbackModelTarget ? { fallbackModelTarget } : {}),
           setupMs,
           resumed: Boolean(savedCheckpoint),
+          visionEnabled,
+          attachmentCount: (envelope.attachments ?? []).length,
+          imageBlockCount,
+          mediaBlockCount,
+          attachmentErrorCount: attachmentErrors.length,
         },
       });
 
@@ -1354,6 +1778,7 @@ export class AgentGateway implements GatewayInboundSink {
             fallbackModel: fallbackModelTarget,
             maxTransientRetries,
             maxTurns: effectiveMaxTurns,
+            toolTimeoutMs: this.toolTimeoutMs,
             signal: turnAbort.signal,
             additionalSystemPrompt: channelContextPrompt,
             additionalSystemSections,
@@ -1368,6 +1793,7 @@ export class AgentGateway implements GatewayInboundSink {
             fallbackModel: fallbackModelTarget,
             maxTransientRetries,
             maxTurns: effectiveMaxTurns,
+            toolTimeoutMs: this.toolTimeoutMs,
             signal: turnAbort.signal,
             additionalSystemPrompt: channelContextPrompt,
             additionalSystemSections,
@@ -1390,23 +1816,47 @@ export class AgentGateway implements GatewayInboundSink {
       let terminalFinalText = '';
       let terminalReason: string | undefined;
       let terminalError: string | undefined;
+      let terminalState: LoopState | undefined;
       while (true) {
-        if (activeHandle.reason === 'timeout') {
-          throw timeoutError;
+        if (activeHandle.reason === 'idle_timeout') {
+          throw idleTimeoutError;
         }
-        const next = await Promise.race([generator.next(), timeoutPromise]);
+        if (activeHandle.reason === 'ceiling_timeout') {
+          throw ceilingTimeoutError;
+        }
+        if (activeHandle.reason === 'promote_time') {
+          throw promoteTimeError;
+        }
+        const next = await Promise.race([generator.next(), abortRacePromise]);
         if (next.done) {
           terminalFinalText = next.value.finalText;
           terminalReason = next.value.reason;
           terminalError = next.value.error;
+          terminalState = next.value.state;
+          clearIdleTimer();
           break;
         }
         const ev = next.value;
         if (ev.type === 'turn_start') {
+          inToolBatch = false;
+          if (ev.turnCount > 1) {
+            hasObservedProgress = true;
+          }
+          armIdleTimer();
           modelReqAt = Date.now();
           sawFirstToken = false;
-        } else if (ev.type === 'model_chunk' && !sawFirstToken) {
-          if (ev.chunk.type === 'text_delta' || ev.chunk.type === 'tool_call_start') {
+        } else if (ev.type === 'model_chunk') {
+          hasObservedProgress = true;
+          armIdleTimer();
+          if (ev.chunk.type === 'text_delta') {
+            lastAssistantSnippet = `${lastAssistantSnippet}${ev.chunk.delta}`.slice(-800);
+          } else if (ev.chunk.type === 'tool_call_start' && ev.chunk.toolName) {
+            turnFeedback?.onToolStart?.(ev.chunk.toolName);
+          }
+          if (
+            !sawFirstToken &&
+            (ev.chunk.type === 'text_delta' || ev.chunk.type === 'tool_call_start')
+          ) {
             sawFirstToken = true;
             const ttftMs = Date.now() - modelReqAt;
             this.logger.recordTiming('ttft', ttftMs);
@@ -1418,7 +1868,22 @@ export class AgentGateway implements GatewayInboundSink {
               data: { turnCount: ev.turnCount },
             });
           }
+        } else if (ev.type === 'tool_progress') {
+          hasObservedProgress = true;
+          if (ev.message) turnFeedback?.onStage?.(ev.message);
+        } else if (
+          ev.type === 'compaction' ||
+          ev.type === 'subagent_start' ||
+          ev.type === 'subagent_event' ||
+          ev.type === 'subagent_complete' ||
+          ev.type === 'checkpoint_saved'
+        ) {
+          hasObservedProgress = true;
+          armIdleTimer();
+          if (ev.type === 'compaction') turnFeedback?.onStage?.('Summarizing context');
         } else if (ev.type === 'recovery') {
+          hasObservedProgress = true;
+          armIdleTimer();
           this.logger.log('model_request', {
             corrId,
             level: 'warn',
@@ -1428,13 +1893,23 @@ export class AgentGateway implements GatewayInboundSink {
             detail: ev.detail,
           });
         } else if (ev.type === 'tool_batch_start') {
+          inToolBatch = true;
+          hasObservedProgress = true;
+          clearIdleTimer();
           toolBatchStartedAt = Date.now();
         } else if (ev.type === 'tool_result') {
+          hasObservedProgress = true;
+          armIdleTimer();
           const toolMs = ev.durationMs ?? (toolBatchStartedAt ? Date.now() - toolBatchStartedAt : undefined);
           if (toolMs !== undefined) this.logger.recordTiming('tools', toolMs);
           const isError =
             Array.isArray(ev.message.content) &&
             ev.message.content.some((b) => b.type === 'tool_result' && Boolean(b.isError));
+          if (!isError && this.engine.toolRegistry.get(ev.call.name)?.isReadOnly !== true) {
+            const args = JSON.stringify(ev.call.input ?? {});
+            const argPreview = args.length > 100 ? `${args.slice(0, 97)}...` : args;
+            turnCompletedNonRepeatable.push(`${ev.call.name}(${argPreview})`);
+          }
           this.logger.log('tool_call', {
             corrId,
             level: isError ? 'warn' : 'info',
@@ -1455,6 +1930,16 @@ export class AgentGateway implements GatewayInboundSink {
         activeHandle.reason === 'stop' ||
         activeHandle.reason === 'reset'
       ) {
+        turnFeedbackOutcome = 'cancelled';
+        return;
+      }
+
+      // Auto-promote foreground turns that exceed step budget (unless already announcing a background event).
+      if (terminalReason === 'max_turns' && !isInternalBgEvent) {
+        turnFeedbackOutcome = 'promoted';
+        clearPromoteTimer();
+        clearIdleTimer();
+        await promoteActiveTurnToBackground('steps', terminalState, terminalFinalText);
         return;
       }
 
@@ -1470,8 +1955,8 @@ export class AgentGateway implements GatewayInboundSink {
       }
 
       const replyText =
-        activeHandle.reason === 'timeout'
-          ? 'That request took too long and timed out — try again or break it into a smaller step.'
+        activeHandle.reason === 'idle_timeout'
+          ? 'The model stopped responding (idle timeout) — please try again shortly.'
           : terminalReason === 'error'
             ? terminalError
               ? `Sorry, I ran into an error: ${terminalError}`
@@ -1479,24 +1964,35 @@ export class AgentGateway implements GatewayInboundSink {
             : terminalFinalText.trim() ||
               (outboundAttachments.length > 0
                 ? `Attached ${outboundAttachments.length} file(s).`
-                : terminalReason === 'max_turns'
-                  ? 'I hit my step limit on that task before finishing. Send a follow-up if you want me to continue.'
-                  : '(Completed with no text output)');
+                : '(Completed with no text output)');
 
-      await this.deliverMessage(
-        envelope,
-        {
+      const outboundMsg: OutboundMessage = {
+        channelId: envelope.channelId,
+        chatId: envelope.chatId,
+        replyToMessageId: envelope.messageId,
+        text: replyText,
+        attachments: outboundAttachments.length > 0 ? outboundAttachments : undefined,
+      };
+      const editedInPlace =
+        outboundAttachments.length === 0 && turnFeedback?.onFinalReply
+          ? await turnFeedback.onFinalReply(outboundMsg).catch(() => false)
+          : false;
+      if (editedInPlace) {
+        this.logger.log('reply_send', {
+          corrId,
           channelId: envelope.channelId,
           chatId: envelope.chatId,
-          replyToMessageId: envelope.messageId,
-          text: replyText,
-          attachments: outboundAttachments.length > 0 ? outboundAttachments : undefined,
-        },
-        corrId,
-      );
+          data: { ok: true, attempt: 1, attachments: 0, editedDraft: true },
+        });
+      } else {
+        await this.deliverMessage(envelope, outboundMsg, corrId);
+      }
 
-      if (terminalReason !== 'error' && activeHandle.reason !== 'timeout') {
+      if (terminalReason !== 'error' && activeHandle.reason !== 'idle_timeout') {
         turnSucceeded = true;
+        turnFeedbackOutcome = 'ok';
+      } else {
+        turnFeedbackOutcome = 'error';
       }
       const totalMs = Date.now() - turnWallStart;
       this.logger.recordTiming('total', totalMs);
@@ -1512,26 +2008,38 @@ export class AgentGateway implements GatewayInboundSink {
     };
 
     try {
-      await Promise.race([executeTurnBody(), timeoutPromise]);
+      await Promise.race([executeTurnBody(), abortRacePromise]);
     } catch (err) {
       if (
         (this.sessionResetGenerations.get(sessionId) ?? 0) === turnGeneration &&
         activeHandle.reason !== 'stop' &&
         activeHandle.reason !== 'reset'
       ) {
-        const isTimeout = activeHandle.reason === 'timeout' || err === timeoutError;
-        this.logger.log(isTimeout ? 'turn_timeout' : 'error', {
+        if (
+          (activeHandle.reason === 'promote_time' || activeHandle.reason === 'ceiling_timeout') &&
+          !isInternalBgEvent
+        ) {
+          turnFeedbackOutcome = 'promoted';
+          await promoteActiveTurnToBackground('time').catch(() => undefined);
+          return;
+        }
+        turnFeedbackOutcome = 'error';
+        const isIdleTimeout =
+          activeHandle.reason === 'idle_timeout' ||
+          err === idleTimeoutError ||
+          err === ceilingTimeoutError;
+        this.logger.log(isIdleTimeout ? 'turn_timeout' : 'error', {
           corrId,
           channelId: envelope.channelId,
           chatId: envelope.chatId,
           senderId: envelope.senderId,
-          reason: isTimeout ? 'timeout' : 'turn_error',
+          reason: isIdleTimeout ? 'idle_timeout' : 'turn_error',
           durationMs: Date.now() - turnWallStart,
           detail: err instanceof Error ? err.message : String(err),
         });
         this.onTurnError?.(err, envelope);
-        const errMsg = isTimeout
-          ? 'That request took too long and timed out — please try again or break it into a smaller step.'
+        const errMsg = isIdleTimeout
+          ? 'The model stopped responding (idle timeout — timed out waiting for output). Please try again shortly.'
           : `Sorry, something went wrong while handling your message: ${err instanceof Error ? err.message : String(err)}`;
         await this.deliverMessage(
           envelope,
@@ -1545,9 +2053,16 @@ export class AgentGateway implements GatewayInboundSink {
         ).catch(() => undefined);
         // Ensure undelivered message IDs do not loop forever after an honest failure reply.
         await markHistoryOnce();
+      } else {
+        turnFeedbackOutcome = 'cancelled';
       }
     } finally {
-      clearTimeout(timeoutTimer);
+      clearTimeout(ceilingTimer);
+      clearIdleTimer();
+      clearPromoteTimer();
+      if (turnFeedback?.onComplete) {
+        await Promise.resolve(turnFeedback.onComplete(turnFeedbackOutcome)).catch(() => undefined);
+      }
       const withdrawnMail = activeHandle.steeringGate.close();
       if (this.activeSessionAborts.get(sessionId) === activeHandle) {
         this.activeSessionAborts.delete(sessionId);
@@ -1699,6 +2214,7 @@ export class AgentGateway implements GatewayInboundSink {
       text: internalInstruction,
       timestamp: Date.now(),
     };
+    this.internalBackgroundEnvelopes.add(synthEnvelope);
 
     void this.enqueueSession(
       sessionId,

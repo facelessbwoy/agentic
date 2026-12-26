@@ -33,8 +33,16 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.gz': 'application/gzip',
   '.mp3': 'audio/mpeg',
   '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg; codecs=opus',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.3gp': 'video/3gpp',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
@@ -44,6 +52,9 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 };
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const AUDIO_EXTS = new Set(['.mp3', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac', '.wav']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.3gp']);
+const VOICE_NOTE_EXTS = new Set(['.ogg', '.oga', '.opus']);
 
 /** Directory segments denied at ANY depth inside the workspace. */
 const DENIED_DIR_SEGMENTS = new Set([
@@ -93,6 +104,8 @@ const DENIED_BASENAME_PATTERNS: readonly RegExp[] = [
   /^session-[0-9_.]+\.json(\.bak)?$/i,
   /^device-list-.*\.json(\.bak)?$/i,
   /(^|[-_.])(creds|credentials|secret|secrets|api[-_]?key|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token)([-_.]|$)/i,
+  /whatsapp[-_]view[-_]once/i,
+  /(^|[-_.])view[-_]?once([-_.]|$)/i,
 ];
 
 function getExtension(filePath: string): string {
@@ -127,6 +140,9 @@ function checkSegmentsAndBasename(normalizedRelPath: string): string | undefined
   }
   const base = segments[segments.length - 1]!;
   const lowerBase = base.toLowerCase();
+  if (/whatsapp[-_]view[-_]once/i.test(base) || /(^|[-_.])view[-_]?once([-_.]|$)/i.test(base)) {
+    return `Sending view-once file "${base}" is refused for privacy.`;
+  }
   if (DENIED_BASENAMES.has(lowerBase)) {
     return `Sending credential or state file "${base}" is refused for security.`;
   }
@@ -279,16 +295,16 @@ export async function validateSendFilePath(
   }
 
   const relPosix = path.posix.relative(posixCwd, candidatePosix);
+  const deny = checkSegmentsAndBasename(relPosix);
+  if (deny) {
+    return { ok: false, reason: `Refused: ${deny}` };
+  }
+
   if (stateEnv?.cwd) {
     const statePosix = path.posix.resolve('/', stateEnv.cwd.replace(/\\/g, '/'));
     if (isContainedPosix(statePosix, candidatePosix)) {
       return { ok: false, reason: 'Refused: files inside the agent state directory cannot be sent.' };
     }
-  }
-
-  const deny = checkSegmentsAndBasename(relPosix);
-  if (deny) {
-    return { ok: false, reason: `Refused: ${deny}` };
   }
 
   if (typeof env.statFile === 'function') {
@@ -403,6 +419,8 @@ export function createSendFileTool(
         mimeType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
         data,
         isImage: IMAGE_EXTS.has(ext),
+        ...(AUDIO_EXTS.has(ext) ? { isAudio: true, ...(VOICE_NOTE_EXTS.has(ext) ? { ptt: true } : {}) } : {}),
+        ...(VIDEO_EXTS.has(ext) ? { isVideo: true } : {}),
         ...(caption ? { caption } : {}),
       });
 
@@ -454,6 +472,8 @@ export async function loadValidatedAttachments(
         mimeType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
         data,
         isImage: IMAGE_EXTS.has(ext),
+        ...(AUDIO_EXTS.has(ext) ? { isAudio: true, ...(VOICE_NOTE_EXTS.has(ext) ? { ptt: true } : {}) } : {}),
+        ...(VIDEO_EXTS.has(ext) ? { isVideo: true } : {}),
       });
     } catch {
       // Skip unreadable files.

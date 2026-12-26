@@ -12,6 +12,7 @@ import type {
   ChannelId,
   ChannelPairingSummary,
   DmPolicy,
+  GroupActivation,
   GroupPolicy,
   ObservedGroupEntry,
   PairingRequest,
@@ -29,6 +30,8 @@ interface PersistedPairingState {
   allowFrom: Record<string, string[]>;
   pending: PairingRequest[];
   groupPolicies: Record<string, GroupPolicy>;
+  groupActivations: Record<string, GroupActivation>;
+  groupAllowFrom: Record<string, string[]>;
   allowedGroups: Record<string, AllowedGroupEntry[]>;
   observedGroups: Record<string, ObservedGroupEntry[]>;
 }
@@ -98,6 +101,8 @@ export class PairingStore {
     allowFrom: {},
     pending: [],
     groupPolicies: {},
+    groupActivations: {},
+    groupAllowFrom: {},
     allowedGroups: {},
     observedGroups: {},
   };
@@ -130,6 +135,19 @@ export class PairingStore {
             parsed.groupPolicies && typeof parsed.groupPolicies === 'object'
               ? { ...parsed.groupPolicies }
               : {},
+          groupActivations:
+            parsed.groupActivations && typeof parsed.groupActivations === 'object'
+              ? { ...parsed.groupActivations }
+              : {},
+          groupAllowFrom:
+            parsed.groupAllowFrom && typeof parsed.groupAllowFrom === 'object'
+              ? Object.fromEntries(
+                  Object.entries(parsed.groupAllowFrom).map(([k, v]) => [
+                    k,
+                    Array.isArray(v) ? [...v] : [],
+                  ]),
+                )
+              : {},
           allowedGroups:
             parsed.allowedGroups && typeof parsed.allowedGroups === 'object'
               ? Object.fromEntries(
@@ -155,6 +173,8 @@ export class PairingStore {
           allowFrom: {},
           pending: [],
           groupPolicies: {},
+          groupActivations: {},
+          groupAllowFrom: {},
           allowedGroups: {},
           observedGroups: {},
         };
@@ -228,6 +248,88 @@ export class PairingStore {
     await this.ensureLoaded();
     this.state.groupPolicies[channelId] = policy;
     await this.persist();
+  }
+
+  public async getGroupActivation(
+    channelId: ChannelId,
+    chatId?: string,
+  ): Promise<GroupActivation> {
+    await this.ensureLoaded();
+    if (chatId) {
+      const norm = normalizeGroupKey(chatId);
+      const allowed = this.state.allowedGroups[channelId] ?? [];
+      const exact = allowed.find((g) => normalizeGroupKey(g.chatId) === norm);
+      if (exact?.activation) {
+        return exact.activation;
+      }
+      const perGroupKey = `${channelId}::${norm}`;
+      const override = this.state.groupActivations[perGroupKey];
+      if (override) {
+        return override;
+      }
+    }
+    return this.state.groupActivations[channelId] ?? 'mention';
+  }
+
+  public async setGroupActivation(
+    channelId: ChannelId,
+    activation: GroupActivation | null,
+    chatId?: string,
+  ): Promise<void> {
+    await this.ensureLoaded();
+    if (chatId?.trim()) {
+      const norm = normalizeGroupKey(chatId);
+      const current = this.state.allowedGroups[channelId] ?? [];
+      const idx = current.findIndex((g) => normalizeGroupKey(g.chatId) === norm);
+      if (idx >= 0) {
+        const nextEntry = { ...current[idx]! };
+        if (activation === null) {
+          delete nextEntry.activation;
+        } else {
+          nextEntry.activation = activation;
+        }
+        current[idx] = nextEntry;
+        this.state.allowedGroups[channelId] = [...current];
+      }
+      const perGroupKey = `${channelId}::${norm}`;
+      if (activation === null) {
+        delete this.state.groupActivations[perGroupKey];
+      } else {
+        this.state.groupActivations[perGroupKey] = activation;
+      }
+    } else if (activation !== null) {
+      this.state.groupActivations[channelId] = activation;
+    }
+    await this.persist();
+  }
+
+  public async listGroupAllowFrom(channelId: ChannelId): Promise<string[]> {
+    await this.ensureLoaded();
+    return [...(this.state.groupAllowFrom[channelId] ?? [])];
+  }
+
+  public async addToGroupAllowlist(channelId: ChannelId, senderId: string): Promise<boolean> {
+    await this.ensureLoaded();
+    const normalized = normalizeSenderKey(senderId);
+    if (!normalized) return false;
+    const current = this.state.groupAllowFrom[channelId] ?? [];
+    if (current.some((entry) => normalizeSenderKey(entry) === normalized)) {
+      return false;
+    }
+    this.state.groupAllowFrom[channelId] = [...current, senderId.trim()];
+    await this.persist();
+    return true;
+  }
+
+  public async removeFromGroupAllowlist(channelId: ChannelId, senderId: string): Promise<boolean> {
+    await this.ensureLoaded();
+    const normalized = normalizeSenderKey(senderId);
+    const current = this.state.groupAllowFrom[channelId] ?? [];
+    const next = current.filter((entry) => normalizeSenderKey(entry) !== normalized);
+    if (next.length === current.length) return false;
+    this.state.groupAllowFrom[channelId] = next;
+    await this.persist();
+    return true;
   }
 
   public async listAllowedGroups(channelId: ChannelId): Promise<AllowedGroupEntry[]> {
@@ -387,18 +489,14 @@ export class PairingStore {
         return { allowed: true, reason: 'allowlisted' };
       }
 
-      // If DM policy allows everyone ("open"), any sender in an allowlisted group is permitted too.
-      if ((this.state.policies[params.channelId] ?? 'pairing') === 'open') {
-        return { allowed: true, reason: 'open' };
-      }
-
+      // OpenClaw-style strict separation: NEVER fall back to DM `allowFrom` or `dmPolicy: 'open'`.
       const candidateKeys = new Set<string>(
         [params.senderId, ...(params.senderAliases ?? [])]
           .map((id) => normalizeSenderKey(id))
           .filter(Boolean),
       );
-      const allowedList = this.state.allowFrom[params.channelId] ?? [];
-      const senderAllowed = allowedList.some(
+      const groupAllowedSenders = this.state.groupAllowFrom[params.channelId] ?? [];
+      const senderAllowed = groupAllowedSenders.some(
         (entry) => entry === '*' || candidateKeys.has(normalizeSenderKey(entry)),
       );
       if (senderAllowed) {
@@ -555,16 +653,25 @@ export class PairingStore {
   public async getSummary(channelIds: readonly ChannelId[]): Promise<ChannelPairingSummary[]> {
     await this.ensureLoaded();
     this.pruneExpired();
-    return channelIds.map((channelId) => ({
-      channelId,
-      dmPolicy: this.state.policies[channelId] ?? 'pairing',
-      allowFrom: [...(this.state.allowFrom[channelId] ?? [])],
-      pendingCount: this.state.pending.filter((r) => r.channelId === channelId).length,
-      groupPolicy: this.state.groupPolicies[channelId] ?? 'allowlist',
-      allowedGroups: [...(this.state.allowedGroups[channelId] ?? [])],
-      observedGroups: [...(this.state.observedGroups[channelId] ?? [])].sort(
-        (a, b) => b.lastSeenAt - a.lastSeenAt,
-      ),
-    }));
+    return channelIds.map((channelId) => {
+      const allowedGroups = (this.state.allowedGroups[channelId] ?? []).map((g) => {
+        const override = this.state.groupActivations[`${channelId}::${normalizeGroupKey(g.chatId)}`];
+        const activation = g.activation ?? override;
+        return activation ? { ...g, activation } : { ...g };
+      });
+      return {
+        channelId,
+        dmPolicy: this.state.policies[channelId] ?? 'pairing',
+        allowFrom: [...(this.state.allowFrom[channelId] ?? [])],
+        pendingCount: this.state.pending.filter((r) => r.channelId === channelId).length,
+        groupPolicy: this.state.groupPolicies[channelId] ?? 'allowlist',
+        groupActivation: this.state.groupActivations[channelId] ?? 'mention',
+        groupAllowFrom: [...(this.state.groupAllowFrom[channelId] ?? [])],
+        allowedGroups,
+        observedGroups: [...(this.state.observedGroups[channelId] ?? [])].sort(
+          (a, b) => b.lastSeenAt - a.lastSeenAt,
+        ),
+      };
+    });
   }
 }

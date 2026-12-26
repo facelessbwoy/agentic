@@ -12,7 +12,10 @@ import type { HookRunner } from '../extensions/hooks/runner.js';
 import type { AutoCompactResult } from '../memory/compaction/autoCompact.js';
 import type { MicroCompactOptions } from '../memory/compaction/microCompact.js';
 import type { MemoryManager } from '../memory/index.js';
-import { formatImageUnavailableReminder } from '../prompts/attachments.js';
+import {
+  formatImageUnavailableReminder,
+  formatMediaUnavailableReminder,
+} from '../prompts/attachments.js';
 import { ocrImageBuffer } from '../utils/pdfAndOcr.js';
 import {
   DEFAULT_MAX_RETRIES,
@@ -88,6 +91,13 @@ export type LoopEvent =
       readonly batchCount: number;
     }
   | {
+      readonly type: 'tool_progress';
+      readonly turnCount: number;
+      readonly toolCallId: string;
+      readonly message: string;
+      readonly fraction?: number;
+    }
+  | {
       readonly type: 'tool_result';
       readonly turnCount: number;
       readonly call: ToolCall;
@@ -159,6 +169,7 @@ export interface QueryLoopParams {
   readonly maxOutputTokensRecoveries?: number;
   readonly maxTransientRetries?: number;
   readonly retryBaseDelayMs?: number;
+  readonly toolTimeoutMs?: number;
   readonly keepRecentMessages?: number;
   readonly microCompact?: MicroCompactOptions;
   readonly spill?: OutputSpillOptions;
@@ -201,23 +212,34 @@ function totalTokensFromUsage(usage: UsageMetrics): number {
   return usage.totalTokens ?? usage.inputTokens + usage.outputTokens;
 }
 
-function hasImageContent(messages: readonly Message[]): boolean {
-  for (const msg of messages) {
-    for (const block of msg.content) {
-      if (block.type === 'image') return true;
-      if (block.type === 'tool_result' && block.images && block.images.length > 0) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+export type ProviderMediaErrorKind =
+  | 'rate_limit'
+  | 'safety_blocked'
+  | 'unsupported_media'
+  | 'payload_too_large'
+  | 'invalid_request'
+  | 'upstream_error'
+  | 'fatal'
+  | 'other';
 
-function isImageOrSafetyProviderError(err: NormalizedProviderError): boolean {
-  if (err.code === 'authentication' || err.code === 'model_not_found' || err.code === 'aborted') {
-    return false;
+export function classifyProviderMediaError(err: NormalizedProviderError): ProviderMediaErrorKind {
+  if (err.code === 'model_not_found' || err.code === 'aborted') {
+    return 'fatal';
   }
   const msg = err.message.toLowerCase();
+  if (
+    err.code === 'rate_limit' ||
+    err.statusCode === 429 ||
+    msg.includes('rate limit') ||
+    msg.includes('rate_limit') ||
+    msg.includes('too many requests') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('quota exhausted') ||
+    msg.includes('throttl')
+  ) {
+    return 'rate_limit';
+  }
   if (
     msg.includes('safety screening') ||
     msg.includes('content safety') ||
@@ -225,6 +247,32 @@ function isImageOrSafetyProviderError(err: NormalizedProviderError): boolean {
     msg.includes('content filter') ||
     msg.includes('content_filter') ||
     msg.includes('moderation') ||
+    msg.includes('policy') ||
+    msg.includes('prohibited') ||
+    msg.includes('harassment') ||
+    msg.includes('recitation') ||
+    msg.includes('blocked') ||
+    msg.includes('unsafe')
+  ) {
+    return 'safety_blocked';
+  }
+  if (err.code === 'authentication' || err.statusCode === 401) {
+    return 'fatal';
+  }
+  if (err.statusCode === 403) {
+    return 'safety_blocked';
+  }
+  if (
+    err.statusCode === 413 ||
+    msg.includes('payload too large') ||
+    msg.includes('request too large') ||
+    msg.includes('too large') ||
+    msg.includes('exceeds') && (msg.includes('size') || msg.includes('limit') || msg.includes('bytes'))
+  ) {
+    return 'payload_too_large';
+  }
+  if (
+    err.statusCode === 415 ||
     msg.includes('image_url') ||
     msg.includes('inlinedata') ||
     msg.includes('inline_data') ||
@@ -232,22 +280,53 @@ function isImageOrSafetyProviderError(err: NormalizedProviderError): boolean {
     /image.*(not support|unsupported|invalid|cannot|unable|disabled|failed|unavailable|rejected|too large|modality)/i.test(
       err.message,
     ) ||
-    /vision.*(not support|unsupported|disabled|unavailable)/i.test(err.message)
+    /vision.*(not support|unsupported|disabled|unavailable)/i.test(err.message) ||
+    /(document|pdf|audio|video).*(not support|unsupported|invalid|disabled|unavailable|modality|inlinedata)/i.test(
+      err.message,
+    )
   ) {
-    return true;
+    return 'unsupported_media';
   }
-  // When image blocks are present, recover from request/media/upstream failures
-  // so the user still gets a helpful response instead of a dead turn.
-  return (
-    err.code === 'invalid_request' ||
-    err.code === 'server_error' ||
-    err.statusCode === 400 ||
-    err.statusCode === 415 ||
-    err.statusCode === 422 ||
-    err.statusCode === 500 ||
-    err.statusCode === 502 ||
-    err.statusCode === 503
-  );
+  if (err.code === 'invalid_request' || err.statusCode === 400 || err.statusCode === 422) {
+    return 'invalid_request';
+  }
+  if (err.code === 'server_error' || err.statusCode === 500 || err.statusCode === 502 || err.statusCode === 503) {
+    return 'upstream_error';
+  }
+  return 'other';
+}
+
+export function formatProviderErrorForSteering(
+  err: NormalizedProviderError,
+  kind: ProviderMediaErrorKind,
+): string {
+  if (kind === 'rate_limit') {
+    return `Provider rate limit or quota exceeded (${err.provider}): ${err.message}. Please wait a moment and retry, or switch to another model/provider (e.g. Gemini) for immediate replies.`;
+  }
+  if (kind === 'safety_blocked') {
+    return `Provider security/safety filter blocked this request (${err.provider}): ${err.message}. Try switching to another model/provider or sending a text summary.`;
+  }
+  if (kind === 'payload_too_large') {
+    return `Attachment or request exceeded the provider size limit (${err.provider}): ${err.message}. Try sending a smaller file, fewer pages, or switching to another model/provider.`;
+  }
+  if (kind === 'unsupported_media') {
+    return `The active model provider (${err.provider}) does not support this attachment type: ${err.message}. Switch to a multimodal model (e.g. Gemini) or send text.`;
+  }
+  return err.message;
+}
+
+function hasMediaOrDocumentContent(messages: readonly Message[]): boolean {
+  for (const msg of messages) {
+    for (const block of msg.content) {
+      if (block.type === 'image' || block.type === 'document' || block.type === 'media') {
+        return true;
+      }
+      if (block.type === 'tool_result' && block.images && block.images.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 async function tryExtractOcrText(base64Data: string): Promise<string | undefined> {
@@ -261,12 +340,18 @@ async function tryExtractOcrText(base64Data: string): Promise<string | undefined
   }
 }
 
-async function replaceImagesWithReminders(
+async function replaceMediaWithReminders(
   messages: readonly Message[],
   errorMessage: string,
+  errorKind: ProviderMediaErrorKind,
 ): Promise<{ readonly messages: Message[]; readonly strippedCount: number; readonly ocrCount: number }> {
   let strippedCount = 0;
   let ocrCount = 0;
+  const lowerError = errorMessage.toLowerCase();
+  const isScreeningOutage =
+    lowerError.includes('safety screening') && lowerError.includes('unavailable');
+  const skipOcr =
+    errorKind === 'rate_limit' || (errorKind === 'safety_blocked' && !isScreeningOutage);
   const updated: Message[] = [];
 
   for (const msg of messages) {
@@ -276,7 +361,7 @@ async function replaceImagesWithReminders(
       if (block.type === 'image') {
         changed = true;
         strippedCount++;
-        const ocrText = await tryExtractOcrText(block.data);
+        const ocrText = skipOcr ? undefined : await tryExtractOcrText(block.data);
         if (ocrText) ocrCount++;
         nextContent.push({
           type: 'text',
@@ -289,12 +374,39 @@ async function replaceImagesWithReminders(
         });
         continue;
       }
+      if (block.type === 'document') {
+        changed = true;
+        strippedCount++;
+        nextContent.push({
+          type: 'text',
+          text: formatMediaUnavailableReminder({
+            kind: 'document',
+            label: block.filename ?? block.path ?? block.mimeType,
+            path: block.path,
+            errorMessage,
+          }),
+        });
+        continue;
+      }
+      if (block.type === 'media') {
+        changed = true;
+        strippedCount++;
+        nextContent.push({
+          type: 'text',
+          text: formatMediaUnavailableReminder({
+            kind: block.mediaKind,
+            label: block.filename ?? block.label ?? block.mimeType,
+            errorMessage,
+          }),
+        });
+        continue;
+      }
       if (block.type === 'tool_result' && block.images && block.images.length > 0) {
         changed = true;
         strippedCount += block.images.length;
         const reminders: string[] = [];
         for (const img of block.images) {
-          const ocrText = await tryExtractOcrText(img.data);
+          const ocrText = skipOcr ? undefined : await tryExtractOcrText(img.data);
           if (ocrText) ocrCount++;
           reminders.push(
             formatImageUnavailableReminder({
@@ -548,6 +660,7 @@ export async function* queryLoop(
       {
         hookRunner: params.hookRunner,
         spill: params.spill,
+        toolTimeoutMs: params.toolTimeoutMs,
       },
     );
 
@@ -558,6 +671,16 @@ export async function* queryLoop(
     ): LoopEvent | null => {
       if (item.kind === 'nested_event') {
         if (item.event && typeof item.event === 'object' && 'type' in item.event) {
+          const ev = item.event as Record<string, unknown>;
+          if (ev.type === 'tool_progress' && typeof ev.turnCount !== 'number') {
+            return {
+              type: 'tool_progress',
+              turnCount: currentTurn,
+              toolCallId: String(ev.toolCallId ?? ''),
+              message: String(ev.message ?? ''),
+              ...(typeof ev.fraction === 'number' ? { fraction: ev.fraction } : {}),
+            };
+          }
           return item.event as LoopEvent;
         }
         return null;
@@ -733,18 +856,27 @@ export async function* queryLoop(
         continue;
       }
 
-      // If this turn contains image attachment(s) and the provider failed (e.g.
-      // content safety screening unavailable, vision unsupported, or media error),
-      // replace image blocks with <system-reminder> guidance once so the LLM can
-      // explain what happened and suggest next steps instead of killing the turn.
+      const mediaErrorKind = classifyProviderMediaError(providerError);
+
+      // If this turn contains image/document/media attachment(s) and the provider rejected
+      // them (safety filter, unsupported modality, payload too large, invalid request, or
+      // upstream media error), replace those blocks with <system-reminder> steering guidance
+      // once so the LLM can respond cleanly instead of killing the turn.
+      // Never loop back onto the exact same provider for fatal/rate_limit errors.
       if (
         !hasAttemptedImageFallback &&
-        hasImageContent(state.messages) &&
-        isImageOrSafetyProviderError(providerError)
+        mediaErrorKind !== 'fatal' &&
+        mediaErrorKind !== 'rate_limit' &&
+        mediaErrorKind !== 'other' &&
+        hasMediaOrDocumentContent(state.messages)
       ) {
         hasAttemptedImageFallback = true;
         transientRetryCount = 0;
-        const replaced = await replaceImagesWithReminders(state.messages, providerError.message);
+        const replaced = await replaceMediaWithReminders(
+          state.messages,
+          providerError.message,
+          mediaErrorKind,
+        );
         if (replaced.strippedCount > 0) {
           state = {
             ...state,
@@ -758,13 +890,14 @@ export async function* queryLoop(
             type: 'recovery',
             kind: 'image_fallback',
             attempt: 1,
-            detail: `${providerError.message} (${replaced.strippedCount} image${replaced.strippedCount === 1 ? '' : 's'} replaced with reminder${ocrNote})`,
+            detail: `${providerError.message} (${replaced.strippedCount} attachment${replaced.strippedCount === 1 ? '' : 's'} replaced with steering reminder${ocrNote})`,
           };
           continue;
         }
       }
 
-      const done = await finish('error', providerError.message);
+      const steeringError = formatProviderErrorForSteering(providerError, mediaErrorKind);
+      const done = await finish('error', steeringError);
       yield { type: 'loop_complete', reason: done.reason, state: done.state, error: done.error };
       return done;
     }

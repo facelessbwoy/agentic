@@ -27,10 +27,11 @@ type DetailProps =
 
 const CHANNEL_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {
   whatsapp: [
-    '8-character Baileys phone number pairing (XXXX-XXXX)',
-    'Safe self-chat "Message Yourself" + outbound echo loop prevention',
-    'Inbound photos & documents staged via Phase 9A magic-byte & ZIP guard',
-    'Outbound generated workspace files attached automatically',
+    '8-character Baileys phone number pairing (XXXX-XXXX) or live QR code',
+    'Safe self-chat "Message Yourself", groups with phone/LID @mentions, and echo loop prevention',
+    'Inbound media & view-once privacy; non-ephemeral uploads routed through unified /v1/files pipeline',
+    'Quoted reply threading, sanitized document filenames, debounced status reactions & live editable progress drafts',
+    'Explicit send_file delivery with path/symlink confinement (no automatic workspace dumps)',
   ],
   telegram: [
     'Long-polling Bot API (getUpdates) or secret-verified Webhook mode',

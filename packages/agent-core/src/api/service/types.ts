@@ -48,7 +48,7 @@ export interface OpenAICustomAgentInput {
   readonly skills?: readonly string[];
 }
 
-export type UploadedFileCategory = 'image' | 'pdf' | 'text' | 'zip';
+export type UploadedFileCategory = 'image' | 'pdf' | 'text' | 'zip' | 'audio' | 'video' | 'office';
 
 export interface UploadedFileRef {
   readonly id: string;
@@ -64,6 +64,9 @@ export interface UploadedFileRef {
   readonly isScanned?: boolean;
   readonly extractedDir?: string;
   readonly extractedFiles?: readonly string[];
+  readonly ptt?: boolean;
+  readonly ptv?: boolean;
+  readonly animated?: boolean;
 }
 
 export interface OpenAIChatCompletionRequest {

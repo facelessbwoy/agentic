@@ -34,6 +34,66 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function sanitizeUntrustedDisplayName(
+  raw: string | null | undefined,
+  fallback = 'attachment',
+): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/[\0\r\n\t]+/g, ' ')
+    .replace(/<\s*\/?\s*(?:file|system-reminder)\b[^>]*>/gi, '')
+    .trim()
+    .slice(0, 180);
+  return cleaned || fallback;
+}
+
+export function escapeDelimiterTags(content: string): string {
+  return content
+    .replace(/<\s*\/\s*file\s*>/gi, '&lt;/file&gt;')
+    .replace(/<\s*file\b/gi, '&lt;file')
+    .replace(/<\s*\/\s*system-reminder\s*>/gi, '&lt;/system-reminder&gt;')
+    .replace(/<\s*system-reminder\b/gi, '&lt;system-reminder');
+}
+
+/**
+ * Mirrors OpenClaw's `renderFileContextBlock`: sanitizes untrusted filenames and
+ * escapes `<file>` / `</file>` / `<system-reminder>` boundaries so external
+ * attachments cannot spoof system delimiters.
+ */
+export function renderSafeFileContextBlock(params: {
+  readonly filename?: string | null;
+  readonly fallbackName?: string;
+  readonly mimeType?: string | null;
+  readonly content: string;
+  readonly surroundContentWithNewlines?: boolean;
+}): string {
+  const safeName = sanitizeUntrustedDisplayName(
+    params.filename,
+    params.fallbackName?.trim() || 'attachment',
+  );
+  const safeContent = escapeDelimiterTags(params.content);
+  const mime = typeof params.mimeType === 'string' ? params.mimeType.trim() : '';
+  const attrs = [
+    `name="${escapeXmlAttr(safeName)}"`,
+    mime ? `mime="${escapeXmlAttr(mime)}"` : undefined,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (params.surroundContentWithNewlines === false) {
+    return `<file ${attrs}>${safeContent}</file>`;
+  }
+  return `<file ${attrs}>\n${safeContent}\n</file>`;
+}
+
 export function isSystemReminderWrapped(text: string): boolean {
   return text.startsWith(SYSTEM_REMINDER_OPEN);
 }
@@ -111,6 +171,24 @@ export function formatPdfReferenceNotice(params: {
   );
 }
 
+export function formatLargeScannedPdfReferenceNotice(params: {
+  readonly path: string;
+  readonly pageCount: number;
+  readonly sizeBytes: number;
+  readonly maxPagesPerRead?: number;
+}): string {
+  const maxPages = params.maxPagesPerRead ?? DEFAULT_MAX_PDF_PAGES_PER_REQUEST;
+  const nextEnd = Math.min(params.pageCount, 1 + Math.min(5, maxPages));
+  return (
+    `Scanned PDF file: ${params.path} (${params.pageCount} pages, ${formatFileSize(params.sizeBytes)}). ` +
+    `To speed up responses and reduce payload size, ONLY page 1 has been processed with local OCR below ` +
+    `(no multi-page images attached, so text-only models work seamlessly too). ` +
+    `You MUST use the read tool with the pages parameter (e.g., pages: "2-${nextEnd}") to run local OCR on the remaining pages as needed. ` +
+    `Do NOT call read without the pages parameter. ` +
+    `Maximum ${maxPages} pages per request.`
+  );
+}
+
 export function formatTruncatedFileNotice(params: {
   readonly path: string;
   readonly shownLines?: number;
@@ -179,9 +257,30 @@ export function formatImageUnavailableReminder(params: {
   return wrapInSystemReminder(
     `Image attachment "${params.label}"${pathLine} could not be processed by the model provider on this turn.\n` +
       `Provider error: ${params.errorMessage}${ocrSection}\n` +
-      `Respond naturally and helpfully to the user: explain briefly that the image could not be analyzed visually right now ` +
-      `(mentioning the provider error clearly), suggest practical next steps (such as retrying shortly, ` +
-      `switching to another vision-capable model, or sharing a text description), and continue helping with the rest of their request.`,
+      `Steering instructions: Do NOT retry sending the image blindly and do NOT launch a background task for this. ` +
+      `Explain briefly to the user why the image could not be processed (mentioning the provider error clearly), ` +
+      `suggest practical next steps (switching to a vision-capable provider such as Gemini, retrying shortly if rate-limited, or sharing text), ` +
+      `and continue helping with the rest of their message.`,
+  );
+}
+
+export function formatMediaUnavailableReminder(params: {
+  readonly kind: 'document' | 'audio' | 'video';
+  readonly label: string;
+  readonly path?: string;
+  readonly errorMessage: string;
+}): string {
+  const safeLabel = sanitizeUntrustedDisplayName(params.label, params.kind);
+  const pathLine = params.path
+    ? ` (saved at ${sanitizeUntrustedDisplayName(params.path, params.path)})`
+    : '';
+  const safeErr = escapeDelimiterTags(params.errorMessage);
+  return wrapInSystemReminder(
+    `${params.kind === 'document' ? 'Document' : params.kind === 'audio' ? 'Audio' : 'Video'} attachment "${safeLabel}"${pathLine} could not be processed by the model provider on this turn.\n` +
+      `Provider error: ${safeErr}\n` +
+      `Steering instructions: Do NOT retry attaching this file blindly and do NOT launch a background task. ` +
+      `Tell the user clearly what went wrong on the provider side and suggest practical next steps ` +
+      `(retrying shortly if rate-limited, switching to a provider that supports this media type such as Gemini, or sending text/smaller pages).`,
   );
 }
 
@@ -194,10 +293,33 @@ export function formatViewOnceMediaReminder(params: {
 }): string {
   const mediaLabel =
     params.kind === 'video' ? 'video' : params.ptt ? 'voice note' : 'audio message';
+  const safeName = sanitizeUntrustedDisplayName(params.filename, `view-once-${params.kind}`);
   return wrapInSystemReminder(
-    `View-once ${mediaLabel} received (${params.filename}, ${params.mimeType}, ${formatFileSize(params.sizeBytes)}). ` +
+    `View-once ${mediaLabel} received (${safeName}, ${escapeDelimiterTags(params.mimeType)}, ${formatFileSize(params.sizeBytes)}). ` +
       `Privacy notice: this media was kept strictly in memory and NOT saved to disk — never save it or echo it back. ` +
       `Direct ${params.kind} decoding is not currently supported in this turn, so let the user know honestly that you received the view-once ${mediaLabel} but cannot play or inspect its ${params.kind} contents directly right now.`,
+  );
+}
+
+export function formatMediaUnsupportedModelReminder(params: {
+  readonly mediaKind: 'audio' | 'video';
+  readonly label?: string;
+  readonly path?: string;
+  readonly mimeType?: string;
+  readonly ptt?: boolean;
+  readonly ephemeral?: boolean;
+}): string {
+  const mediaLabel =
+    params.mediaKind === 'video' ? 'video' : params.ptt ? 'voice note' : 'audio message';
+  const safeLabel = sanitizeUntrustedDisplayName(params.label, mediaLabel);
+  const location = params.ephemeral
+    ? 'kept in memory only — NOT saved to disk'
+    : params.path
+      ? `saved at ${sanitizeUntrustedDisplayName(params.path, params.path)}`
+      : 'no local path available';
+  const mimePart = params.mimeType ? `, ${escapeDelimiterTags(params.mimeType)}` : '';
+  return wrapInSystemReminder(
+    `[${params.ephemeral ? 'View-once ' : ''}${mediaLabel} "${safeLabel}"${mimePart} (${location}). Active model does not support direct ${params.mediaKind} input in this request.]`,
   );
 }
 
@@ -370,6 +492,7 @@ export type HarnessAttachment =
       readonly textFallback?: string;
       readonly notice?: string;
       readonly maxPagesPerRead?: number;
+      readonly suppressReferenceNotice?: boolean;
     }
   | {
       readonly type: 'pdf_reference';
@@ -441,6 +564,7 @@ export function normalizeAttachmentToBlocks(
         ? ' This was sent as a VIEW-ONCE image: analyze/answer for this turn only; never save it, claim to keep it permanently, or re-send/echo it back.'
         : '';
 
+      const safeDisplay = sanitizeUntrustedDisplayName(attachment.displayName, 'image');
       if (!visionEnabled || !attachment.base64Data) {
         const reason = !visionEnabled
           ? 'Active model does not support vision.'
@@ -449,7 +573,7 @@ export function normalizeAttachmentToBlocks(
           {
             type: 'text',
             text: wrapInSystemReminder(
-              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${attachment.displayName} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} ${reason}`,
+              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${safeDisplay} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} ${reason}`,
             ),
           },
         ];
@@ -460,7 +584,7 @@ export function normalizeAttachmentToBlocks(
           {
             type: 'text',
             text: wrapInSystemReminder(
-              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${attachment.displayName}${locationPart}.${viewOnceNotice} ${sizeCheck.message}`,
+              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${safeDisplay}${locationPart}.${viewOnceNotice} ${sizeCheck.message}`,
             ),
           },
         ];
@@ -469,14 +593,14 @@ export function normalizeAttachmentToBlocks(
         {
           type: 'text',
           text: wrapInSystemReminder(
-            `${attachment.viewOnce ? 'View-once image received' : 'Image file read'}: ${attachment.displayName} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} The image contents follow visually.`,
+            `${attachment.viewOnce ? 'View-once image received' : 'Image file read'}: ${safeDisplay} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} The image contents follow visually.`,
           ),
         },
         {
           type: 'image',
           mimeType: attachment.mimeType,
           data: attachment.base64Data,
-          label: attachment.viewOnce ? `${attachment.displayName} (view-once)` : attachment.displayName,
+          label: attachment.viewOnce ? `${safeDisplay} (view-once)` : safeDisplay,
           ...(isEphemeral ? {} : { path: attachment.path }),
         },
       ];
@@ -509,7 +633,10 @@ export function normalizeAttachmentToBlocks(
     case 'pdf_pages': {
       const blocks: ContentBlock[] = [];
       const headerLines: string[] = [];
-      if (attachment.pageCount > (attachment.endPage - attachment.startPage + 1)) {
+      if (
+        !attachment.suppressReferenceNotice &&
+        attachment.pageCount > attachment.endPage - attachment.startPage + 1
+      ) {
         headerLines.push(
           formatPdfReferenceNotice({
             path: attachment.path,
@@ -589,10 +716,11 @@ export function normalizeAttachmentToBlocks(
           },
         ];
       }
-      const header = `File attached: ${attachment.displayName} (${formatFileSize(attachment.sizeBytes)}${attachment.totalLines !== undefined ? `, ${attachment.totalLines} lines` : ''}, path: ${attachment.path})`;
+      const safeDisplay = sanitizeUntrustedDisplayName(attachment.displayName, 'file');
+      const header = `File attached: ${safeDisplay} (${formatFileSize(attachment.sizeBytes)}${attachment.totalLines !== undefined ? `, ${attachment.totalLines} lines` : ''}, path: ${escapeDelimiterTags(attachment.path)})`;
       if (attachment.truncated || attachment.content === undefined) {
         const note = formatTruncatedFileNotice({
-          path: attachment.path,
+          path: escapeDelimiterTags(attachment.path),
           shownLines: attachment.shownLines,
           maxChars: attachment.maxChars,
         });
@@ -606,7 +734,7 @@ export function normalizeAttachmentToBlocks(
       return [
         {
           type: 'text',
-          text: wrapInSystemReminder(`${header}\n\n${attachment.content}`),
+          text: wrapInSystemReminder(`${header}\n\n${escapeDelimiterTags(attachment.content)}`),
         },
       ];
     }

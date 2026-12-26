@@ -6,10 +6,13 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ExecutionEnvironment } from '../../../types/tools.js';
+import type { StatusReactionMode } from '../../types.js';
 
 const WHATSAPP_AUTH_SUBPATH = path.join('gateway', 'whatsapp-auth', 'default');
 const WHATSAPP_META_PATH = 'gateway/whatsapp-meta.json';
 export const DEFAULT_WHATSAPP_AGENT_NAME = 'Skye';
+export const DEFAULT_WHATSAPP_STATUS_REACTIONS: StatusReactionMode = 'status';
+export const DEFAULT_WHATSAPP_PROGRESS_DRAFTS = true;
 
 export interface WhatsappPersistedMeta {
   readonly phoneNumber?: string;
@@ -17,6 +20,15 @@ export interface WhatsappPersistedMeta {
   readonly linkedLid?: string;
   readonly linkedAt?: number;
   readonly agentName?: string;
+  readonly statusReactions?: StatusReactionMode;
+  readonly progressDrafts?: boolean;
+}
+
+export function sanitizeStatusReactionMode(raw?: unknown): StatusReactionMode {
+  if (raw === 'off' || raw === 'ack' || raw === 'status') {
+    return raw;
+  }
+  return DEFAULT_WHATSAPP_STATUS_REACTIONS;
 }
 
 export function sanitizeWhatsappAgentName(raw?: string): string {

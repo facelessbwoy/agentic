@@ -317,6 +317,23 @@ export function BackgroundTasksPanel({
             ) : null}
           </div>
 
+          {selectedTask.promotedFromForeground ? (
+            <div className="bg-task-callout warn">
+              <strong>Auto-promoted from foreground chat:</strong> Context and checkpoint were preserved automatically so long work finishes without timing out or repeating finished actions.
+            </div>
+          ) : null}
+
+          {selectedTask.completedNonRepeatableActions && selectedTask.completedNonRepeatableActions.length > 0 ? (
+            <div className="bg-task-section">
+              <h3>Completed non-repeatable actions (guarded)</h3>
+              <ul className="hint mono">
+                {selectedTask.completedNonRepeatableActions.map((act) => (
+                  <li key={act}>{act}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
           {selectedTask.nonIdempotentWarning ? (
             <div className="bg-task-callout warn">
               <strong>Recovery notice:</strong> {selectedTask.nonIdempotentWarning}
@@ -563,6 +580,9 @@ export function BackgroundTasksPanel({
                   <div className="bg-tasks-row-title">
                     <span className="bg-tasks-id mono tabular-nums">{task.taskId}</span>
                     <span className="bg-tasks-desc">{task.description}</span>
+                    {task.promotedFromForeground ? (
+                      <span className="bg-task-flag">Auto-promoted</span>
+                    ) : null}
                     {task.pendingQuestion ? (
                       <span className="bg-task-flag">Needs answer</span>
                     ) : null}
@@ -603,16 +623,34 @@ export function BackgroundTasksPanel({
                       <span>{isBusy ? 'Stopping...' : 'Stop'}</span>
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      disabled={isBusy}
-                      aria-label={`Dismiss task "${task.description}"`}
-                      title="Dismiss"
-                      onClick={() => void handleDismiss(task)}
-                    >
-                      <X size={14} />
-                    </button>
+                    <>
+                      {task.canContinue ||
+                      task.status === 'paused_limit' ||
+                      task.status === 'timed_out' ||
+                      task.status === 'failed' ||
+                      task.status === 'interrupted' ? (
+                        <button
+                          type="button"
+                          className="btn bg-tasks-action-btn"
+                          disabled={isBusy}
+                          aria-label={`Continue task "${task.description}"`}
+                          onClick={() => void handleContinue(task)}
+                        >
+                          <Play size={12} />
+                          <span>{isBusy ? 'Starting...' : 'Continue'}</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        disabled={isBusy}
+                        aria-label={`Dismiss task "${task.description}"`}
+                        title="Dismiss"
+                        onClick={() => void handleDismiss(task)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </>
                   )}
 
                   <button

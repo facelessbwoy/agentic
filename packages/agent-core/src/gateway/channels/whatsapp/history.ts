@@ -80,11 +80,14 @@ export interface WhatsappHistoryRecord extends InboundHistoryMessage {
   readonly chatId: string;
 }
 
+const MAX_BOT_SENT_IDS = 5_000;
+
 interface PersistedDirectoryState {
   lidToPn: Record<string, string>;
   contactNames: Record<string, string>;
   groups: Record<string, WhatsappStoredGroupRecord>;
   deliveredIds: Record<string, string[]>;
+  botSentIds: string[];
   onDemandSyncedChats: string[];
 }
 
@@ -111,6 +114,7 @@ export class WhatsappHistoryStore {
     contactNames: {},
     groups: {},
     deliveredIds: {},
+    botSentIds: [],
     onDemandSyncedChats: [],
   };
 
@@ -144,6 +148,7 @@ export class WhatsappHistoryStore {
                   ]),
                 )
               : {},
+          botSentIds: Array.isArray(parsed.botSentIds) ? [...parsed.botSentIds] : [],
           onDemandSyncedChats: Array.isArray(parsed.onDemandSyncedChats)
             ? [...parsed.onDemandSyncedChats]
             : [],
@@ -154,6 +159,7 @@ export class WhatsappHistoryStore {
           contactNames: {},
           groups: {},
           deliveredIds: {},
+          botSentIds: [],
           onDemandSyncedChats: [],
         };
       }
@@ -628,6 +634,19 @@ export class WhatsappHistoryStore {
       byChat.set(r.chatId, list);
     }
 
+    let botIdsChanged = false;
+    const botSet = new Set(this.directory.botSentIds);
+    for (const r of records) {
+      if (r.sentByBot === true && r.id && !botSet.has(r.id)) {
+        botSet.add(r.id);
+        botIdsChanged = true;
+      }
+    }
+    if (botIdsChanged) {
+      this.directory.botSentIds = Array.from(botSet).slice(-MAX_BOT_SENT_IDS);
+      await this.persistDirectory();
+    }
+
     for (const [chatId, batch] of byChat.entries()) {
       const existing = await this.loadChatMessages(chatId);
       const byId = new Map<string, WhatsappHistoryRecord>();
@@ -696,6 +715,21 @@ export class WhatsappHistoryStore {
     }
   }
 
+  public async wasSentByBot(messageId?: string | null): Promise<boolean> {
+    const id = messageId?.trim();
+    if (!id) return false;
+    await this.ensureLoaded();
+    return this.directory.botSentIds.includes(id);
+  }
+
+  public async wasDelivered(chatId: string, messageId?: string | null): Promise<boolean> {
+    const id = messageId?.trim();
+    if (!id || !chatId) return false;
+    await this.ensureLoaded();
+    const delivered = this.directory.deliveredIds[chatId];
+    return Array.isArray(delivered) ? delivered.includes(id) : false;
+  }
+
   public async needsOnDemandSync(chatId: string): Promise<boolean> {
     await this.ensureLoaded();
     if (this.directory.onDemandSyncedChats.includes(chatId)) {
@@ -753,6 +787,7 @@ export class WhatsappHistoryStore {
       contactNames: {},
       groups: {},
       deliveredIds: {},
+      botSentIds: [],
       onDemandSyncedChats: [],
     };
     if (typeof this.stateEnv.listFiles === 'function' && typeof this.stateEnv.deleteFile === 'function') {

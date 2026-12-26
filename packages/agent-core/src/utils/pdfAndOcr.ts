@@ -146,12 +146,28 @@ function createNodeCanvasFactory(canvas: CanvasModule) {
   };
 }
 
+export const MAX_PDF_EXTRACT_PAGES = 100;
+
+/**
+ * Checks whether a PDF trailer/header declares an `/Encrypt` dictionary
+ * (password-protected or DRM-locked PDF).
+ */
+export function isEncryptedPdfBuffer(buffer: Uint8Array): boolean {
+  if (buffer.byteLength === 0) return false;
+  const text = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).toString('latin1');
+  return /\/Encrypt\s+\d+\s+\d+\s+R\b/.test(text) || /\/Encrypt\s*<</.test(text);
+}
+
 /**
  * Extracts exact page count and per-page embedded text using Mozilla `pdfjs-dist`.
  */
 export async function extractPdfTextWithPdfJs(
   buffer: Buffer,
+  options: { readonly maxPages?: number } = {},
 ): Promise<PdfJsTextResult | UtilityFailure> {
+  if (isEncryptedPdfBuffer(buffer)) {
+    return { ok: false, reason: 'PDF is password-protected or encrypted and cannot be read automatically.' };
+  }
   const pdfjs = await loadPdfJs();
   if (!pdfjs) {
     return { ok: false, reason: 'pdfjs-dist is unavailable.' };
@@ -169,9 +185,10 @@ export async function extractPdfTextWithPdfJs(
     });
     const doc = await loadingTask.promise;
     const pageCount = Math.max(1, doc.numPages);
+    const maxPages = Math.min(pageCount, options.maxPages ?? MAX_PDF_EXTRACT_PAGES);
     const pageTexts: string[] = [];
 
-    for (let p = 1; p <= pageCount; p++) {
+    for (let p = 1; p <= maxPages; p++) {
       const page = await doc.getPage(p);
       const textContent = await page.getTextContent();
       const lines: string[] = [];
@@ -257,11 +274,12 @@ export async function renderPdfPagesToPng(
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, target.canvas.width, target.canvas.height);
 
-      await page.render({
-        canvas: target.canvas as unknown as HTMLCanvasElement,
-        canvasContext: ctx as unknown as CanvasRenderingContext2D,
+      const renderParams = {
+        canvas: target.canvas,
+        canvasContext: ctx,
         viewport,
-      }).promise;
+      } as unknown as Parameters<typeof page.render>[0];
+      await page.render(renderParams).promise;
 
       const rawPng = target.canvas.toBuffer('image/png');
       page.cleanup();

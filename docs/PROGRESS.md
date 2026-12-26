@@ -47,10 +47,122 @@
 - Added `packages/agent-core/src/gateway/acceptance.test.ts` covering coordinator handoff while running, concurrent chat replies, real milestone status without pausing worker, `send_to_task` delivery into final result, single Core completion announcement, hung provider timeout + recovery, checkpoint restart recovery & honest uncheckpointed interruption, strict cross-chat isolation, and `send_file` path rejection.
 - Passed **40/40** gateway tests and **23/23** core/loop/coordinator/API/file-security tests (**63/63 total**).
 
+### Phase 1 (WhatsApp Reliability Series): Long Tasks Must Not Die
+- Replaced the 180s wall-clock kill timer in `packages/agent-core/src/gateway/router.ts` and 2h wall-clock timer in `packages/agent-core/src/gateway/backgroundTasks.ts` with three separate controls:
+  - **Model idle timeout** (`DEFAULT_TASK_IDLE_TIMEOUT_MS = 120s`, configurable via `AGENT_IDLE_TIMEOUT_MS`): stops only silent/unresponsive model requests, resets on `turn_start`, `model_chunk`, `tool_progress`, `tool_result`, `compaction`, `recovery`, `subagent_*`, `checkpoint_saved`, and pauses during active `tool_batch_start`.
+  - **Per-tool inactivity timeout** (`DEFAULT_TOOL_TIMEOUT_MS = 120s`, configurable via `AGENT_TOOL_TIMEOUT_MS`) in `packages/agent-core/src/tools/orchestrator.ts` & `streamingExecutor.ts`: aborts hung tools cleanly and resets on `onProgress(...)` callbacks so active slow tools continue and `queryLoop` recovers from hung tools.
+  - **Generous 48h ceiling** (`DEFAULT_TASK_TIMEOUT_MS = 48h`, configurable via `AGENT_MAX_TOTAL_TIMEOUT_MS`) and configurable soft foreground promotion budget (`AGENT_FOREGROUND_PROMOTE_MS`, default 90s).
+- Implemented automatic foreground-to-background promotion (`BackgroundTaskManager.launchFromForeground` and `router.ts` auto-promotion on `maxTurnsPerTurn` or `foregroundPromoteAfterMs` with activity): preserves checkpoint and extracts completed non-repeatable actions (`extractCompletedNonRepeatableActions`) so workers never redo completed side effects and the core chat lane immediately frees up for follow-ups (`"how far?"`, live messages) without `"timed out"` or `"hit my step limit"` replies.
+- Added `continue_background_task` tool (`backgroundTasks.ts`), `/continue [taskId] [note]` chat command (`router.ts`, `inboundDebouncer.ts`), partial-result checkpoint summaries on paused/ceiling tasks (`extractPartialResultsSummary`), checkpoint dangling-tool sanitization (`sanitizeLoopStateForResume`), automatic task restoration in `createDefaultGateway().restoreAll()` (`gateway/index.ts`), and Web UI support (`BackgroundTasksPanel`, `types.ts`).
+- Verified with fake `LLMProvider` (tested with fakes; not yet tested on real WhatsApp):
+  - **54/54** passed across `phase1-long-tasks.test.ts`, `backgroundTasks.test.ts`, `acceptance.test.ts`, `reliability.test.ts`, `gateway.test.ts`, `streaming-orchestration.test.ts`, and `packages/platform/web/src/lib/api.test.ts`.
+  - **143/143** passed in `npm --prefix packages/agent-core test`.
+  - **0** new TypeScript errors (`web` `tsc --noEmit` = 0, root `npm run lint` = 0, Vite `npm run build` = 0; only pre-existing `packages/agent-core/src/utils/pdfAndOcr.ts` lines 261-262 canvas types remain for Phase 4).
+
+### Phase 2 (WhatsApp Reliability Series): Groups
+- **Fixed real symptom (`"@Skye hi"` getting no reply in a 2-member group)**:
+  1. `groupSubjectCache` was populated prematurely by `messaging-history.set` and `groups.update` without loading participants, suppressing `sock.groupMetadata()` in `resolveGroupInfo()`. Split metadata freshness into `groupMetadataLoadedAt` (only set when participant metadata is fetched).
+  2. LID-only group participant entries (`{ id: '<lid>:<device>@lid' }` without `phoneNumber`) failed bot alias detection when `sock.user.lid` wasn't set. Added `enrichParticipantsWithLidMappings()` via `historyStore.getPnForLid()` and `sock.signalRepository.lidMapping.getPNForLID()`.
+  3. Mention token regexes in `media.ts` and `whatsapp/index.ts` missed `@+<digits>` and `@<digits>:<device>` forms; updated to support phone, `+phone`, LID, and `:device` variants plus standalone `/activation` and quoted-bot-reply detection (both `loopGuard.wasSentByAgent` and persistent `historyStore.wasSentByBot`).
+  4. Decoupled group access from DM pairing: added separate `groupAllowFrom` and `groupActivation` (`'mention' | 'always'`, per-channel and per-group) in `PairingStore` (`pairing.ts`) so DM `allowFrom`, `dmPolicy: 'open'`, and DM pairing approvals never authorize groups; added `group_activation`, `group_allow`, and `remove_group_allow` HTTP actions in `routes/gateway.ts`, `/activation mention|always` in `router.ts`/`inboundDebouncer.ts`, and matching Web UI controls in `PairingApprovalList` (`packages/platform/web/src/components/apps/pairingApprovalList.tsx`, `lib/types.ts`, `lib/api.ts`).
+- **Context, isolation, attribution, and anti-loop hardening**:
+  - Unmentioned group messages are recorded with `wasMentioned: false`, formatted with `- unmentioned` and `[Unmentioned / ... group messages ... (background context only)]:` headers in `router.ts`, and strictly scoped per group session (`gw:whatsapp:<groupJid>`) with zero DM memory (`MEMORY.md`, `topics/`, scoped DM memory) or cross-chat history leakage.
+  - Sender names resolve via `pushName -> directory -> groupMetadata.participants` fallback; manual `fromMe` phone-owner messages in groups are stored in `user` role as `[Owner (sent from phone)]` / `Account owner (phone)` and never impersonate `agentName`, nor auto-trigger `'always'` mode (`!key?.fromMe` + `owner_phone_message_not_mentioned`).
+  - Dropped group messages now log structured `dropped` reasons via `GatewayLogger` (`broadcast_ignored`, `agent_echo_suppressed`, `self_sender_ignored`, `history_replay_ignored`, `group_disabled`, `group_not_allowlisted`, `group_sender_not_allowlisted`, `not_mentioned`, `owner_phone_message_not_mentioned`, `empty_message`), and early `preAccess` rejection runs before downloading attachments or sending `composing` presence.
+  - Persistent bot-sent IDs (`botSentIds`, cap 5,000 in `history.ts`), `5,000`-ID `loopGuard.ts` cache + 20-minute normalized outbound text echo TTL, `@status` broadcast filtering, 60-second `append` replay cutoff, and inbound `messageId` deduplication (`processedInboundIds` + `wasDelivered`) prevent self-replies and post-reconnect spam.
+- Verified **with fakes** (not yet tested on real WhatsApp):
+  - `packages/agent-core/src/gateway/phase2-groups.test.ts` (written failing-first for each bug, then verified passing): **4/4** passed.
+  - Combined `phase2-groups.test.ts` + `gateway.test.ts`: **28/28** passed.
+  - `npm --prefix packages/agent-core test`: **147/147** passed (`0` failures).
+  - `npx tsc -p packages/platform/web/tsconfig.json --noEmit`: `0` errors; `packages/agent-core/tsconfig.json`: `0` new errors (only pre-existing `pdfAndOcr.ts:261-262`).
+
+### Phase 3 (WhatsApp Reliability Series): View-once, Media, and Files
+- **Wrapper, media type, and quoted-reply extraction (`packages/agent-core/src/gateway/channels/whatsapp/media.ts`)**:
+  - Unwraps `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `documentWithCaptionMessage`, `protocolMessage` edits (`type: 14`), `groupStatusMessage` / `V2`, `pollCreationOptionImageMessage`, `botInvokeMessage`, `associatedChildMessage`, `audioStickerMessage`, and `buttonsMessage` / `templateMessage` / `interactiveMessage.header` (preserving header media).
+  - Supports image, video (including `ptvMessage`), audio/voice notes (`ptt`), document, sticker (`stickerMessage`, `animated`), contact/location summaries, and recursive quoted message + quoted media extraction (`fromQuoted: true`, preserving `viewOnce`/`ephemeral`).
+  - Added `downloadWhatsappAttachmentsDetailed()` with bounded size (`mediaMaxMb`, default 50 MB), 4-minute timeout, `reuploadRequest` (`sock.updateMediaMessage`), non-media URL host guard, direct-to-quoted fallback, and `[whatsapp attachment unavailable: ...]` notice so failed media-only messages are never silently dropped.
+  - Added native outbound WhatsApp delivery for `{ sticker }`, `{ audio, ptt }` (with caption sent separately), `{ video }`, `{ image }`, and `{ document }`.
+- **Strict view-once privacy**:
+  - `whatsapp/index.ts` skips `WhatsappHistoryStore.recordMessages` for all view-once messages (captions and placeholders never persisted).
+  - `router.ts` keeps view-once images and (on Gemini, ≤ 20 MiB) view-once audio/video strictly in memory (`ephemeral: true`), never writing to `uploads/`, `uploads-meta.json`, or `uploads/channel-media/`.
+  - `scrubEphemeralMediaFromState()` scrubs both view-once `image` blocks and `ephemeral: true` `media` blocks post-turn AND inside `promoteActiveTurnToBackground()` before handing checkpoints to background workers or re-saving foreground state.
+  - `sendFile.ts` explicitly refuses view-once filenames (`whatsapp-view-once*`, `view-once`) with a privacy refusal before directory/state checks.
+- **Unified uploads & live image-path fixes (post-Phase 3, before Phase 4)**:
+  - Retired the separate `packages/agent-core/src/gateway/mediaStaging.ts` (`uploads/channel-media/`) pipeline and routed all non-view-once WhatsApp/gateway uploads directly through **`processAndStageUpload` + `buildAttachmentContext`** in `packages/agent-core/src/api/service/files.ts` → **`uploads/` + `uploads-meta.json`** (same pipeline as Web `/v1/files`).
+  - Added opt-in `allowChannelMedia`, `maxBytes`, and `attachmentMeta` (`ptt`, `ptv`, `animated`) to `processAndStageUpload` and `'audio' | 'video' | 'office'` support to `UploadedFileCategory` + `buildAttachmentContext`. Default Web `/v1/files` rejections (`file-security.test.ts`) remain 100% strict and unchanged; executables, double-executable extensions, SQLite blobs, non-Office CFBF, and unsupported archives remain blocked in both modes.
+  - When `allowChannelMedia: true`, mismatched image/PDF extensions from WhatsApp (e.g. PNG/WebP bytes named `.jpg`) are rewritten to match detected magic bytes instead of throwing HTTP 415.
+  - Fixed a **real crash bug in `gateway/channels/whatsapp/media.ts`**: Baileys calls `ctx.logger.info(...)` before invoking `ctx.reuploadRequest(msg)` on HTTP 404/410 media responses (common for forwarded/expired photos); omitting `logger` caused `TypeError: Cannot read properties of undefined (reading 'info')`. Added `createBaileysDownloadContext()` with a safe pino-compatible no-op `logger` and lowered `DEFAULT_WHATSAPP_DOWNLOAD_TIMEOUT_MS` from 4 minutes to 45 seconds.
+  - Reordered `router.ts` content blocks so attached media/images appear **before** user caption text (matching `api/service/routes/chat.ts`), added privacy-safe `visionEnabled` / `imageBlockCount` / `mediaBlockCount` / `attachmentErrorCount` metadata to `model_request` logs, and added concise WhatsApp prompt guidance to answer attached photo questions directly in one reply.
+  - View-once media remains strictly in memory (never written to `uploads/` or `uploads-meta.json`, scrubbed from checkpoints and background promotions).
+- Verified **with fakes** (not yet tested on real WhatsApp):
+  - `packages/agent-core/src/gateway/whatsapp-uploads.test.ts` (new failing-first suite for unified `uploads/` + `uploads-meta.json`, mismatched image ext, 1-turn fresh & resumed image Q&A, strict Web vs channel mode, and Baileys `reuploadRequest` logger safety): **3/3** passed.
+  - `packages/agent-core/src/gateway/phase3-media-files.test.ts`: **6/6** passed.
+  - `npm --prefix packages/agent-core test`: **156/156** passed (`0` failures).
+  - `npx tsc -p packages/platform/web/tsconfig.json --noEmit`: `0` errors; `packages/agent-core/tsconfig.json`: `0` new errors (only pre-existing `memory/tokenEstimator.ts:39` and `utils/pdfAndOcr.ts:261-262`).
+
+### Phase 4: PDFs & Office Documents via Worker + Non-Recoverable Provider Error Steering
+- **Blank state reset**: Cleared `.agent-state/.agent/checkpoints`, `.agent-state/.agent/memory`, `.agent-state/.agent-tmp`, `.agent-state/uploads-meta.json`, `.agent-state/gateway/background-tasks.json`, `.agent-state/gateway/whatsapp-history`, and `uploads/*` (kept WhatsApp auth & pairing config intact).
+- **Non-recoverable provider & upload error steering (`prompts/attachments.ts`, `loop/queryLoop.ts`, `gateway/router.ts`)**:
+  - Added `classifyProviderMediaError()` (`rate_limit`, `safety_blocked`, `unsupported_media`, `payload_too_large`, `invalid_request`, `upstream_error`, `fatal`) and `formatProviderErrorForSteering()` in `queryLoop.ts`. Checks `rate_limit` and `safety_blocked` signals before `authentication` so HTTP 403 safety/policy blocks are recovered properly instead of treated as auth failures.
+  - Generalized fallback recovery from images-only to `image`, `document` (PDF), `media` (audio/video), and `tool_result.images`, adding `formatMediaUnavailableReminder()` with explicit steering instructions not to retry blindly or launch background tasks. Skips slow offline OCR on `rate_limit`/`safety_blocked` errors.
+  - Exhausted `429` rate limits return a clean steering error message (without spinning on the same rate-limited provider).
+  - Wrapped `attachmentErrors` in `router.ts` inside `<system-reminder>` steering instructions.
+- **Document worker & Office extraction (`utils/pdfAndOcr.ts`, `utils/documentExtract.ts`, `utils/documentWorkerEntry.ts`, `utils/documentWorker.ts`, `tools/primitives/read/pdfReader.ts`, `api/service/files.ts`)**:
+  - Fixed the 2 pre-existing `tsc` errors in `pdfAndOcr.ts(261-262)` (`HTMLCanvasElement`/`CanvasRenderingContext2D`).
+  - Added `isEncryptedPdfBuffer()` and bounded `MAX_PDF_EXTRACT_PAGES = 100`; `pdfReader.ts` now returns an explicit encrypted/password-protected message on `/Encrypt` PDFs.
+  - Added pure-TS bounded Office OpenXML / OpenDocument text extractor (`documentExtract.ts`) for `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, and `.odp`, reusing `zipReader.ts`.
+  - Added dedicated Node.js `worker_threads` document worker (`documentWorkerEntry.ts` + `documentWorker.ts`) with per-job timeouts (`30s` PDF, `15s` Office), hung-worker termination, `1.5s` idle auto-shutdown timer (clean process exit), and `tsx`/compiled `dist/` resolution; wired `pdfReader.ts` and `api/service/files.ts` (`buildAttachmentContext` for `category: 'office'`) to run through the worker off the main event loop.
+  - **Large scanned PDFs (`>= 5` pages)**: On initial upload/context build, bypasses `pdftoppm` and bulky multi-page image blocks, runs local OCR in the worker on **page 1 only**, sends text-only OCR output (so text-only models work seamlessly too), and instructs the LLM via `<system-reminder>` to use `read({ path, pages: "2-6" })` (max 10 pages per call) to run local OCR on the remaining pages as needed. Follow-up `read` calls with `pages` ranges on those PDFs also return local OCR text only. Regular image uploads still go directly to vision-capable LLMs (with OCR fallback).
+- **Verified with fakes** (Gemini tested live by user for media/uploads; Phase 4 worker/steering/large-scanned-PDF not yet tested on real WhatsApp):
+  - `packages/agent-core/src/gateway/phase4-documents-worker.test.ts`: **5/5** passed (including real 6-page scanned PDF OCR on page 1 + follow-up page 2 range read).
+  - `npm --prefix packages/agent-core test`: **161/161** passed (`0` failures, clean exit in ~27s).
+  - `npx tsc -p packages/agent-core/tsconfig.json --noEmit`: `pdfAndOcr.ts` errors eliminated; only pre-existing `memory/tokenEstimator.ts:39` remains.
+
+### Phase 5 (WhatsApp Reliability Series): Status, Delivery & Progress Drafts
+- **OpenClaw reference note**: Raw GitHub files (`extensions/whatsapp/src/auto-reply/deliver-reply.ts`, `auto-reply/monitor/{ack-reaction,status-reaction,process-message}.ts`, `inbound/send-api.ts`, `document-filename.ts`, `docs/concepts/progress-drafts.md`) could not be fetched directly from this offline container; designs follow OpenClaw doc/issue summaries (group reaction `key.participant` preservation, single active emoji reaction replacement, single rolling editable progress draft).
+- **Document filename sanitization & quoted reply threading (`packages/agent-core/src/gateway/channels/whatsapp/media.ts`)**:
+  - Added `sanitizeWhatsappDocumentFilename(rawFilename, mimeType)`: strips path traversal/control characters, appends default extension from MIME type when missing, and caps length at 120 chars while preserving the extension.
+  - Added `sendWithOptionalQuote()` and optional `quotedMessage?: WAMessage` on `sendWhatsappOutbound` so replies quote the triggering message on the first chunk/attachment/poll and cleanly fall back without `{ quoted }` if Baileys rejects quoting.
+- **Debounced status reactions & editable progress drafts (`packages/agent-core/src/gateway/channels/whatsapp/status.ts`, `types.ts`, `pairingAuth.ts`, `whatsapp/index.ts`, `router.ts`)**:
+  - Added `StatusReactionMode = 'off' | 'ack' | 'status'` (default `'status'`) and `progressDrafts: boolean` (default `true`), persisted in `whatsapp-meta.json`.
+  - Added `createWhatsappStatusReactionController()` (default `delayMs = 800`, serialized queue, preserves full `WAMessage['key']` including `participant` for groups, avoids flicker on fast turns) and `createWhatsappProgressDraftController()` (default `delayMs = 4_000`, `minEditIntervalMs = 2_000`, edits one `{ text, edit: draftKey }` message in place, finalizes with final text without duplicates).
+  - Bounded `recentInboundMessages` cache (`500` entries) and wired `beginTurnFeedback()` on `AgentGateway` (`onToolStart` using `ToolCallStartChunk.toolName`, `onStage` on `tool_progress`/`compaction`, single-chunk text-only in-place draft edit on `onFinalReply` logged with `editedDraft: true`, and `onComplete` outcome in `finally`).
+  - Fixed a real bug caught by `tsc`/`lint_applet` in `router.ts` (`ev.chunk.name` → `ev.chunk.toolName` on `tool_call_start` chunks).
+- **API & Web UI (`packages/agent-core/src/api/service/routes/gateway.ts`, `packages/platform/web/src/lib/types.ts`, `components/apps/whatsappPairingCard.tsx`, `components/apps/appDetailView.tsx`)**:
+  - `POST /v1/gateway/channels/whatsapp/connect` validates and persists `statusReactions` (`off | ack | status`) and `progressDrafts` (`boolean`) without restarting an active socket on metadata-only updates.
+  - Added connected-state Status Reactions and Live Progress Drafts controls in `WhatsappPairingCard` and updated `CHANNEL_CAPABILITIES.whatsapp` in `appDetailView.tsx` to match Phase 1–5 behavior.
+- **Verified with fakes** (not yet tested on real WhatsApp):
+  - `packages/agent-core/src/gateway/phase5-status-delivery.test.ts` (written failing-first before creating `status.ts`): **5/5** passed (filename sanitization, quoted reply + fallback, group-safe status reactions with `participant`, editable progress draft lifecycle, `AgentGateway` `tool_call_start`→`onToolStart` / `onFinalReply` / `onComplete` + persisted settings round-trip).
+  - `npm --prefix packages/agent-core test`: **166/166** passed (`0` failures, exited cleanly in ~25.8s).
+  - `npx tsc -p packages/agent-core/tsconfig.json --noEmit`: `0` new errors (only pre-existing `memory/tokenEstimator.ts:39`).
+  - `npx tsc -p packages/platform/web/tsconfig.json --noEmit`: `0` errors (`WEB_TSC_OK`).
+  - `compile_applet` succeeded (`Build succeeded`).
+
+### Phase 6 (WhatsApp Reliability Series): Repo Cleanup, Scripts & Module Splits
+- **Fixed last TypeScript error in repo (`packages/agent-core/src/memory/tokenEstimator.ts`)**:
+  - Handled `case 'media':` in `estimateContentBlockTokens()` for audio/video `MediaContentBlock`s (`IMAGE_PLACEHOLDER_TOKENS` for audio, `2x` for video + metadata text), eliminating the pre-existing `TS2366` error so root `lint` and full workspace `typecheck` pass with **0 errors**.
+  - Extended `packages/agent-core/src/memory/memory.test.ts` to assert audio and video `media` token estimation.
+- **Scripts, gitignore, barrel exports & test hygiene**:
+  - Added `uploads/` to `.gitignore` alongside `.agent-state/`.
+  - Added `"test"` script to `packages/platform/web/package.json` (`tsx --test src/**/*.test.ts`).
+  - Added root `"typecheck"` (`agent-core` + `web` + root `tsc --noEmit`) and `"test"` (`agent-core` + `web`) scripts in `package.json`.
+  - Exported `./channels/whatsapp/outbound.js` and `./channels/whatsapp/status.js` from `packages/agent-core/src/gateway/index.ts`.
+  - Added `maxRetries: 5, retryDelay: 50` to `rm(..., { recursive: true, force: true })` cleanup calls in `packages/agent-core/src/gateway/gateway.test.ts` to prevent intermittent `ENOTEMPTY` teardown races.
+- **Clean zero-regression module splits (100% re-exports preserved)**:
+  - Extracted `packages/agent-core/src/gateway/channels/whatsapp/outbound.ts` (mention rewriting, document filename sanitization, quoted reply threading, chunked text/media/poll delivery) from `whatsapp/media.ts` (1,170 → ~790 lines), removing dead duplicate helpers.
+  - Extracted `packages/agent-core/src/gateway/backgroundTaskTools.ts` (`createBackgroundTaskTools`, `formatDurationShort`) from `backgroundTasks.ts` (2,319 → ~2,010 lines) with zero circular runtime dependencies.
+- **Verification (with fakes; not yet tested on real WhatsApp)**:
+  - `npm test`: **169/169** passed (**166/166** `@harness/agent-core` + **3/3** `@harness/platform-web`, `0` failures).
+  - `npm run typecheck`: **0 errors** across `agent-core`, `web`, and root.
+  - `compile_applet` & `lint_applet`: **0 errors**.
+
 ## Next / Manual Follow-ups
-- Run `git rm -r --cached .agent-state` in your local git clone (no `.git` directory is present in this container). **Git history still holds old `.agent-state/` files** — rotate any leaked WhatsApp credentials and purge history if sharing the repo.
-- Live-test with a real WhatsApp account and LLM provider using the manual test script (could not be tested inside this container without live WhatsApp Baileys network/phone access).
+- All 6 phases of the WhatsApp reliability & cleanup series are complete.
+- Run `git rm -r --cached .agent-state uploads` in your local git clone if previously tracked (no `.git` directory is present in this container). **Git history still holds old `.agent-state/` files** — rotate any leaked WhatsApp credentials and purge history if sharing the repo.
+- Live-test Phase 4 PDF/Office extraction and Phase 5 quoted replies, group reactions, sanitized filenames, and editable progress drafts on real WhatsApp.
 
 ## Open Problems
-- Pre-existing occasional `ENOTEMPTY` teardown race on `rm(rootDir)` in `gateway.test.ts` ("WhatsAppChannelAdapter debounces DM bursts...") when fire-and-forget history writes outlive test teardown (did not occur in the final 40/40 pass).
-- Real WhatsApp network delivery, pairing QR/code flow, and live LLM tool-calling behavior cannot be verified in this offline container.
+- Large orchestration modules (`backgroundTasks.ts`, `whatsapp/index.ts`, `router.ts`, `api/service/files.ts`) remain >1,000 lines and can be decomposed further in future focused refactors if desired.
+- OpenClaw path `extensions/whatsapp/src/inbound/quoted-message.ts` returned HTTP 404 (real path inspected: `extensions/whatsapp/src/quoted-message.ts`). Phase 5 OpenClaw raw GitHub files were not directly fetchable in this container (summary-only).
+- Live WhatsApp delivery, group reactions, and editable progress drafts cannot be verified in this offline container.
+

@@ -3,26 +3,25 @@
  * Workspace File Upload.
  */
 
-import { randomBytes } from 'node:crypto';
 import {
   downloadMediaMessage,
+  extractMessageContent,
   getContentType,
   normalizeMessageContent,
   type WAMessage,
   type WASocket,
   type proto,
 } from '@whiskeysockets/baileys';
-import type {
-  InboundAttachment,
-  InboundParticipantInfo,
-  OutboundMessage,
-} from '../../types.js';
-import { chunkTextByLimit } from '../chunker.js';
-import { formatMarkdownForWhatsapp } from './format.js';
-import { normalizeJidDigits, type SentMessageLoopGuard } from './loopGuard.js';
-import { extractOutboundPollsFromText, type WhatsappPollStore } from './polls.js';
+import type { InboundAttachment, InboundParticipantInfo } from '../../types.js';
+import { normalizeJidDigits } from './loopGuard.js';
 
-export const WHATSAPP_MAX_TEXT_CHARS = 3_800;
+export {
+  WHATSAPP_MAX_TEXT_CHARS,
+  resolveWhatsappOutboundMentions,
+  sanitizeWhatsappDocumentFilename,
+  sendWhatsappOutbound,
+  type WhatsappSendSocket,
+} from './outbound.js';
 
 export interface ExtractedPollCreation {
   readonly question: string;
@@ -31,20 +30,78 @@ export interface ExtractedPollCreation {
   readonly messageSecret?: Uint8Array | null;
 }
 
+export interface ExtractedWhatsappMedia {
+  readonly kind: 'image' | 'video' | 'document' | 'audio' | 'sticker';
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly viewOnce?: boolean;
+  readonly ephemeral?: boolean;
+  readonly ptt?: boolean;
+  readonly ptv?: boolean;
+  readonly animated?: boolean;
+  readonly fromQuoted?: boolean;
+}
+
+export interface ExtractedQuotedWhatsappMessage {
+  readonly stanzaId?: string;
+  readonly participant?: string;
+  readonly remoteJid?: string;
+  readonly text?: string;
+  readonly media?: ExtractedWhatsappMedia;
+  readonly rawQuotedMessage?: proto.IMessage;
+}
+
 export interface ExtractedWhatsappMessage {
   readonly text: string;
   readonly mentionedJids?: readonly string[];
   readonly quotedParticipant?: string;
   readonly quotedStanzaId?: string;
+  readonly quoted?: ExtractedQuotedWhatsappMessage;
   readonly pollCreation?: ExtractedPollCreation;
   readonly pollUpdate?: proto.Message.IPollUpdateMessage;
-  readonly media?: {
-    readonly kind: 'image' | 'video' | 'document' | 'audio';
-    readonly filename: string;
-    readonly mimeType: string;
-    readonly viewOnce?: boolean;
-    readonly ephemeral?: boolean;
-    readonly ptt?: boolean;
+  readonly media?: ExtractedWhatsappMedia;
+  readonly isViewOnce?: boolean;
+  readonly isEphemeral?: boolean;
+}
+
+const NON_MEDIA_URL_HOSTS = new Set(['a.whatsapp.net', 'web.whatsapp.net']);
+export const DEFAULT_WHATSAPP_MEDIA_MAX_MB = 50;
+export const DEFAULT_WHATSAPP_DOWNLOAD_TIMEOUT_MS = 45_000;
+
+export interface BaileysNoopLogger {
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+  debug(...args: unknown[]): void;
+  trace(...args: unknown[]): void;
+  fatal(...args: unknown[]): void;
+  child(bindings?: unknown): BaileysNoopLogger;
+}
+
+const BAILEYS_NOOP_LOGGER: BaileysNoopLogger = {
+  info() {},
+  warn() {},
+  error() {},
+  debug() {},
+  trace() {},
+  fatal() {},
+  child() {
+    return BAILEYS_NOOP_LOGGER;
+  },
+};
+
+/**
+ * Builds the Baileys `downloadMediaMessage` context object.
+ * Baileys calls `ctx.logger.info(...)` before invoking `ctx.reuploadRequest(msg)`
+ * on HTTP 404/410 media responses, so omitting `logger` causes a TypeError crash.
+ */
+export function createBaileysDownloadContext(
+  reuploadRequest?: (message: WAMessage) => Promise<WAMessage>,
+): { readonly reuploadRequest: (message: WAMessage) => Promise<WAMessage>; readonly logger: BaileysNoopLogger } | undefined {
+  if (!reuploadRequest) return undefined;
+  return {
+    reuploadRequest,
+    logger: BAILEYS_NOOP_LOGGER,
   };
 }
 
@@ -56,10 +113,9 @@ interface UnwrappedWhatsappEnvelope {
 
 /**
  * Inspects outer WhatsApp wrapper layers to capture `viewOnce` / `ephemeral`
- * flags BEFORE normalizing via Baileys' `normalizeMessageContent()`, because
- * Baileys strips `viewOnceMessage` / `viewOnceMessageV2` /
- * `viewOnceMessageV2Extension` wrappers without copying `viewOnce: true` onto
- * the inner message object.
+ * flags BEFORE normalizing via Baileys' `normalizeMessageContent()` and
+ * `extractMessageContent()`, because Baileys strips wrappers without copying
+ * `viewOnce: true` onto the inner message object.
  */
 function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappEnvelope {
   if (!msg) {
@@ -72,6 +128,7 @@ function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappE
   const maxDepth = 16;
 
   for (let i = 0; i < maxDepth && cursor; i++) {
+    const rec = cursor as Record<string, { message?: proto.IMessage | null; editedMessage?: proto.IMessage | null; type?: number; protocolMessage?: { editedMessage?: proto.IMessage | null } | null } | undefined>;
     if (cursor.ephemeralMessage?.message) {
       isEphemeral = true;
       cursor = cursor.ephemeralMessage.message;
@@ -104,6 +161,22 @@ function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappE
       cursor = cursor.associatedChildMessage.message;
       continue;
     }
+    if (rec.groupStatusMessage?.message) {
+      cursor = rec.groupStatusMessage.message;
+      continue;
+    }
+    if (rec.groupStatusMessageV2?.message) {
+      cursor = rec.groupStatusMessageV2.message;
+      continue;
+    }
+    if (rec.pollCreationOptionImageMessage?.message) {
+      cursor = rec.pollCreationOptionImageMessage.message;
+      continue;
+    }
+    if (rec.audioStickerMessage?.message) {
+      cursor = rec.audioStickerMessage.message;
+      continue;
+    }
     if (cursor.editedMessage?.message?.protocolMessage?.editedMessage) {
       cursor = cursor.editedMessage.message.protocolMessage.editedMessage;
       continue;
@@ -112,16 +185,39 @@ function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappE
       cursor = cursor.editedMessage.message;
       continue;
     }
+    if (cursor.protocolMessage?.editedMessage && (cursor.protocolMessage.type === 14 || cursor.protocolMessage.type === undefined)) {
+      cursor = cursor.protocolMessage.editedMessage;
+      continue;
+    }
     break;
   }
 
-  const normalized = normalizeMessageContent(cursor ?? msg) ?? cursor;
+  let normalized = normalizeMessageContent(cursor ?? msg) ?? cursor;
   if (normalized) {
-    const type = getContentType(normalized);
-    if (type) {
-      const node = (normalized as Record<string, { viewOnce?: boolean } | undefined>)[type];
-      if (node?.viewOnce === true) {
+    const outerType = getContentType(normalized);
+    if (outerType) {
+      const outerNode = (normalized as Record<string, { viewOnce?: boolean } | undefined>)[outerType];
+      if (outerNode?.viewOnce === true) {
         isViewOnce = true;
+      }
+    }
+    const extracted = extractMessageContent(normalized);
+    if (extracted && extracted !== normalized) {
+      const exType = getContentType(extracted);
+      if (exType) {
+        const exNode = (extracted as Record<string, { viewOnce?: boolean } | undefined>)[exType];
+        if (exNode?.viewOnce === true) {
+          isViewOnce = true;
+        }
+      }
+      // Prefer extracted only when it preserves media/body content (e.g. interactiveMessage.header).
+      const hasInteractiveHeaderMedia = Boolean(
+        normalized.interactiveMessage?.header?.imageMessage ||
+          normalized.interactiveMessage?.header?.videoMessage ||
+          normalized.interactiveMessage?.header?.documentMessage,
+      );
+      if (!hasInteractiveHeaderMedia) {
+        normalized = extracted;
       }
     }
   }
@@ -129,17 +225,236 @@ function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappE
   return { content: normalized, isViewOnce, isEphemeral };
 }
 
-function extractContextInfo(inner: proto.IMessage): proto.IContextInfo | null | undefined {
-  return (
-    inner.extendedTextMessage?.contextInfo ??
-    inner.imageMessage?.contextInfo ??
-    inner.documentMessage?.contextInfo ??
-    inner.videoMessage?.contextInfo ??
-    inner.audioMessage?.contextInfo ??
-    inner.buttonsResponseMessage?.contextInfo ??
-    inner.listResponseMessage?.contextInfo ??
-    inner.templateButtonReplyMessage?.contextInfo
-  );
+function extractContextInfo(
+  rawMsg: proto.IMessage | null | undefined,
+  inner: proto.IMessage,
+): proto.IContextInfo | null | undefined {
+  const candidates: Array<proto.IMessage | null | undefined> = [inner, rawMsg];
+  for (const msg of candidates) {
+    if (!msg) continue;
+    const direct =
+      msg.extendedTextMessage?.contextInfo ??
+      msg.imageMessage?.contextInfo ??
+      msg.documentMessage?.contextInfo ??
+      msg.videoMessage?.contextInfo ??
+      msg.ptvMessage?.contextInfo ??
+      msg.audioMessage?.contextInfo ??
+      msg.stickerMessage?.contextInfo ??
+      msg.buttonsResponseMessage?.contextInfo ??
+      msg.listResponseMessage?.contextInfo ??
+      msg.templateButtonReplyMessage?.contextInfo ??
+      msg.interactiveResponseMessage?.contextInfo ??
+      msg.interactiveMessage?.contextInfo ??
+      msg.buttonsMessage?.contextInfo ??
+      msg.listMessage?.contextInfo ??
+      msg.locationMessage?.contextInfo ??
+      msg.liveLocationMessage?.contextInfo ??
+      msg.contactMessage?.contextInfo ??
+      msg.contactsArrayMessage?.contextInfo;
+    if (direct) return direct;
+
+    for (const val of Object.values(msg)) {
+      if (!val || typeof val !== 'object') continue;
+      if ('contextInfo' in val && (val as { contextInfo?: proto.IContextInfo }).contextInfo) {
+        return (val as { contextInfo?: proto.IContextInfo }).contextInfo;
+      }
+    }
+  }
+  return undefined;
+}
+
+function formatContactSummary(inner: proto.IMessage): string | undefined {
+  if (inner.contactMessage) {
+    const name = inner.contactMessage.displayName?.trim();
+    const vcardName = inner.contactMessage.vcard?.match(/^FN:(.+)$/im)?.[1]?.trim();
+    const phone = inner.contactMessage.vcard?.match(/^TEL[^:]*:(.+)$/im)?.[1]?.trim();
+    const label = name || vcardName || 'Contact';
+    return `[Shared contact: ${label}${phone ? ` (${phone})` : ''}]`;
+  }
+  if (inner.contactsArrayMessage?.contacts?.length) {
+    const count = inner.contactsArrayMessage.contacts.length;
+    const names = inner.contactsArrayMessage.contacts
+      .map((c) => c.displayName?.trim())
+      .filter((n): n is string => Boolean(n))
+      .slice(0, 5);
+    return `[Shared ${count} contact${count === 1 ? '' : 's'}${names.length > 0 ? `: ${names.join(', ')}` : ''}]`;
+  }
+  return undefined;
+}
+
+function formatLocationSummary(inner: proto.IMessage): string | undefined {
+  const loc = inner.liveLocationMessage ?? inner.locationMessage;
+  if (!loc) return undefined;
+  const lat = loc.degreesLatitude;
+  const lng = loc.degreesLongitude;
+  if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return undefined;
+  }
+  const name = 'name' in loc ? loc.name?.trim() : undefined;
+  const address = 'address' in loc ? loc.address?.trim() : undefined;
+  const caption = 'caption' in loc ? loc.caption?.trim() : undefined;
+  const prefix = inner.liveLocationMessage ? 'Live location' : 'Location';
+  const details = [name, address, `${lat}, ${lng}`, caption].filter(Boolean).join(' — ');
+  return `[${prefix}: ${details}]`;
+}
+
+function extractNativeFlowText(
+  response: proto.Message.IInteractiveResponseMessage | null | undefined,
+): string | undefined {
+  const paramsJson = response?.nativeFlowResponseMessage?.paramsJson;
+  if (!paramsJson) return undefined;
+  try {
+    const parsed = JSON.parse(paramsJson) as Record<string, unknown>;
+    if (typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
+    if (typeof parsed.id === 'string' && parsed.id.trim()) return parsed.id.trim();
+  } catch {
+    // Ignore malformed JSON.
+  }
+  return undefined;
+}
+
+function extractMediaAndTextFromInner(
+  inner: proto.IMessage,
+  isViewOnce: boolean,
+  isEphemeral: boolean,
+): { readonly text: string; readonly media?: ExtractedWhatsappMedia } {
+  const contentType = getContentType(inner);
+  const privacyMeta = {
+    ...(isViewOnce ? { viewOnce: true } : {}),
+    ...(isEphemeral ? { ephemeral: true } : {}),
+  };
+
+  // Interactive/template/buttons header media
+  const interactiveHeader = inner.interactiveMessage?.header;
+  const interactiveBodyText = [
+    interactiveHeader?.title?.trim(),
+    inner.interactiveMessage?.body?.text?.trim(),
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const imageNode =
+    contentType === 'imageMessage' || inner.imageMessage
+      ? inner.imageMessage
+      : interactiveHeader?.imageMessage ?? inner.buttonsMessage?.imageMessage ?? inner.templateMessage?.hydratedTemplate?.imageMessage;
+  if (imageNode) {
+    const mime = imageNode.mimetype || 'image/jpeg';
+    const ext = mime.includes('png')
+      ? 'png'
+      : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('gif')
+          ? 'gif'
+          : 'jpg';
+    const vo = isViewOnce || Boolean(imageNode.viewOnce);
+    return {
+      text: imageNode.caption?.trim() || interactiveBodyText || inner.buttonsMessage?.contentText?.trim() || '',
+      media: {
+        kind: 'image',
+        filename: vo ? `whatsapp-view-once.${ext}` : `whatsapp-image.${ext}`,
+        mimeType: mime,
+        ...privacyMeta,
+        ...(vo ? { viewOnce: true } : {}),
+      },
+    };
+  }
+
+  const ptvNode = contentType === 'ptvMessage' || inner.ptvMessage ? inner.ptvMessage : undefined;
+  const videoNode =
+    ptvNode ??
+    (contentType === 'videoMessage' || inner.videoMessage
+      ? inner.videoMessage
+      : interactiveHeader?.videoMessage ?? inner.buttonsMessage?.videoMessage ?? inner.templateMessage?.hydratedTemplate?.videoMessage);
+  if (videoNode) {
+    const mime = videoNode.mimetype || 'video/mp4';
+    const ext = mime.includes('webm') ? 'webm' : mime.includes('quicktime') ? 'mov' : 'mp4';
+    const vo = isViewOnce || Boolean(videoNode.viewOnce);
+    return {
+      text: videoNode.caption?.trim() || interactiveBodyText || inner.buttonsMessage?.contentText?.trim() || '',
+      media: {
+        kind: 'video',
+        filename: vo ? `whatsapp-view-once.${ext}` : `whatsapp-video.${ext}`,
+        mimeType: mime,
+        ...privacyMeta,
+        ...(ptvNode ? { ptv: true } : {}),
+        ...(vo ? { viewOnce: true } : {}),
+      },
+    };
+  }
+
+  const docNode =
+    contentType === 'documentMessage' || inner.documentMessage
+      ? inner.documentMessage
+      : interactiveHeader?.documentMessage ?? inner.buttonsMessage?.documentMessage ?? inner.templateMessage?.hydratedTemplate?.documentMessage;
+  if (docNode) {
+    const rawFile = docNode.fileName?.trim() || 'whatsapp-document';
+    return {
+      text: docNode.caption?.trim() || interactiveBodyText || inner.buttonsMessage?.contentText?.trim() || '',
+      media: {
+        kind: 'document',
+        filename: isViewOnce ? `whatsapp-view-once-${rawFile}` : rawFile,
+        mimeType: docNode.mimetype || 'application/octet-stream',
+        ...privacyMeta,
+      },
+    };
+  }
+
+  if (contentType === 'audioMessage' || inner.audioMessage) {
+    const aud = inner.audioMessage!;
+    const mime = aud.mimetype || 'audio/ogg; codecs=opus';
+    const ext = mime.includes('mp4') || mime.includes('m4a')
+      ? 'm4a'
+      : mime.includes('mpeg')
+        ? 'mp3'
+        : mime.includes('wav')
+          ? 'wav'
+          : 'ogg';
+    const vo = isViewOnce || Boolean(aud.viewOnce);
+    return {
+      text: '',
+      media: {
+        kind: 'audio',
+        filename: vo ? `whatsapp-view-once.${ext}` : `whatsapp-audio.${ext}`,
+        mimeType: mime,
+        ...(aud.ptt ? { ptt: true } : {}),
+        ...privacyMeta,
+        ...(vo ? { viewOnce: true } : {}),
+      },
+    };
+  }
+
+  if (contentType === 'stickerMessage' || inner.stickerMessage) {
+    const stk = inner.stickerMessage!;
+    const mime = stk.mimetype || 'image/webp';
+    return {
+      text: '',
+      media: {
+        kind: 'sticker',
+        filename: isViewOnce ? 'whatsapp-view-once.webp' : 'whatsapp-sticker.webp',
+        mimeType: mime,
+        ...(stk.isAnimated ? { animated: true } : {}),
+        ...privacyMeta,
+      },
+    };
+  }
+
+  const text =
+    inner.conversation ||
+    inner.extendedTextMessage?.text ||
+    interactiveBodyText ||
+    inner.buttonsResponseMessage?.selectedDisplayText ||
+    inner.buttonsResponseMessage?.selectedButtonId ||
+    inner.listResponseMessage?.title ||
+    inner.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    inner.templateButtonReplyMessage?.selectedDisplayText ||
+    inner.templateButtonReplyMessage?.selectedId ||
+    inner.interactiveResponseMessage?.body?.text ||
+    extractNativeFlowText(inner.interactiveResponseMessage) ||
+    formatContactSummary(inner) ||
+    formatLocationSummary(inner) ||
+    '';
+
+  return { text: text.trim() };
 }
 
 export function extractWhatsappMessageParts(
@@ -150,94 +465,48 @@ export function extractWhatsappMessageParts(
     return { text: '' };
   }
 
-  const contentType = getContentType(inner);
-  const contextInfo = extractContextInfo(inner);
+  const contextInfo = extractContextInfo(msg.message, inner);
   const mentionedJids = (contextInfo?.mentionedJid ?? []).filter(
     (jid): jid is string => typeof jid === 'string' && jid.trim().length > 0,
   );
   const quotedParticipant = contextInfo?.participant?.trim() || undefined;
   const quotedStanzaId = contextInfo?.stanzaId?.trim() || undefined;
+  const quotedRemoteJid = contextInfo?.remoteJid?.trim() || undefined;
+
+  let quoted: ExtractedQuotedWhatsappMessage | undefined;
+  if (contextInfo?.quotedMessage) {
+    const qUnwrapped = unwrapWhatsappEnvelope(contextInfo.quotedMessage);
+    const qParts = qUnwrapped.content
+      ? extractMediaAndTextFromInner(
+          qUnwrapped.content,
+          qUnwrapped.isViewOnce,
+          qUnwrapped.isEphemeral,
+        )
+      : { text: '' };
+    quoted = {
+      ...(quotedStanzaId ? { stanzaId: quotedStanzaId } : {}),
+      ...(quotedParticipant ? { participant: quotedParticipant } : {}),
+      ...(quotedRemoteJid ? { remoteJid: quotedRemoteJid } : {}),
+      ...(qParts.text ? { text: qParts.text } : {}),
+      ...(qParts.media ? { media: { ...qParts.media, fromQuoted: true } } : {}),
+      rawQuotedMessage: contextInfo.quotedMessage,
+    };
+  } else if (quotedStanzaId || quotedParticipant) {
+    quoted = {
+      ...(quotedStanzaId ? { stanzaId: quotedStanzaId } : {}),
+      ...(quotedParticipant ? { participant: quotedParticipant } : {}),
+      ...(quotedRemoteJid ? { remoteJid: quotedRemoteJid } : {}),
+    };
+  }
+
   const mentionMeta = {
     ...(mentionedJids.length > 0 ? { mentionedJids } : {}),
     ...(quotedParticipant ? { quotedParticipant } : {}),
     ...(quotedStanzaId ? { quotedStanzaId } : {}),
+    ...(quoted ? { quoted } : {}),
+    ...(isViewOnce ? { isViewOnce: true } : {}),
+    ...(isEphemeral ? { isEphemeral: true } : {}),
   };
-  const privacyMeta = {
-    ...(isViewOnce ? { viewOnce: true } : {}),
-    ...(isEphemeral ? { ephemeral: true } : {}),
-  };
-
-  if (contentType === 'imageMessage' || inner.imageMessage) {
-    const img = inner.imageMessage!;
-    const mime = img.mimetype || 'image/jpeg';
-    const ext = mime.includes('png')
-      ? 'png'
-      : mime.includes('webp')
-        ? 'webp'
-        : mime.includes('gif')
-          ? 'gif'
-          : 'jpg';
-    return {
-      text: img.caption?.trim() ?? '',
-      ...mentionMeta,
-      media: {
-        kind: 'image',
-        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-image.${ext}`,
-        mimeType: mime,
-        ...privacyMeta,
-        ...(img.viewOnce ? { viewOnce: true } : {}),
-      },
-    };
-  }
-
-  if (contentType === 'videoMessage' || inner.videoMessage) {
-    const vid = inner.videoMessage!;
-    const mime = vid.mimetype || 'video/mp4';
-    const ext = mime.includes('webm') ? 'webm' : mime.includes('quicktime') ? 'mov' : 'mp4';
-    return {
-      text: vid.caption?.trim() ?? '',
-      ...mentionMeta,
-      media: {
-        kind: 'video',
-        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-video.${ext}`,
-        mimeType: mime,
-        ...privacyMeta,
-        ...(vid.viewOnce ? { viewOnce: true } : {}),
-      },
-    };
-  }
-
-  if (contentType === 'documentMessage' || inner.documentMessage) {
-    const doc = inner.documentMessage!;
-    return {
-      text: doc.caption?.trim() ?? '',
-      ...mentionMeta,
-      media: {
-        kind: 'document',
-        filename: doc.fileName?.trim() || 'whatsapp-document',
-        mimeType: doc.mimetype || 'application/octet-stream',
-        ...privacyMeta,
-      },
-    };
-  }
-
-  if (contentType === 'audioMessage' || inner.audioMessage) {
-    const aud = inner.audioMessage!;
-    const mime = aud.mimetype || 'audio/ogg; codecs=opus';
-    const ext = mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'ogg';
-    return {
-      text: '',
-      ...mentionMeta,
-      media: {
-        kind: 'audio',
-        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-audio.${ext}`,
-        mimeType: mime,
-        ...(aud.ptt ? { ptt: true } : {}),
-        ...privacyMeta,
-        ...(aud.viewOnce ? { viewOnce: true } : {}),
-      },
-    };
-  }
 
   const pollCreationRaw =
     inner.pollCreationMessage ??
@@ -282,26 +551,12 @@ export function extractWhatsappMessageParts(
     };
   }
 
-  const text =
-    inner.conversation ||
-    inner.extendedTextMessage?.text ||
-    inner.buttonsResponseMessage?.selectedDisplayText ||
-    inner.listResponseMessage?.title ||
-    inner.templateButtonReplyMessage?.selectedDisplayText ||
-    '';
-
+  const extracted = extractMediaAndTextFromInner(inner, isViewOnce, isEphemeral);
   return {
-    text: text.trim(),
+    text: extracted.text,
     ...mentionMeta,
+    ...(extracted.media ? { media: extracted.media } : {}),
   };
-}
-
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function extractJidUserToken(jid: string): string {
-  return jid.split('@')[0]?.split(':')[0] ?? jid;
 }
 
 export interface ResolveInboundMentionsOptions {
@@ -371,7 +626,7 @@ export function resolveInboundWhatsappMentions(
   text = text.replace(/`[^`\n]+`/g, (m) => stash(m));
 
   text = text.replace(
-    /@[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*(\d{6,16})\b/g,
+    /@[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*\+?(\d{6,16})(?::\d+)?(?=$|\D)/g,
     (full, digits: string) => {
       const label = labelByDigits.get(digits);
       return label ? `@${label}` : full;
@@ -383,249 +638,162 @@ export function resolveInboundWhatsappMentions(
   });
 }
 
-/**
- * Resolves `@Name` or `@<digits>` references inside an outbound WhatsApp message
- * against known group participants, rewriting `@Name` to `@<jidUser>` and
- * returning deduplicated Baileys `mentions` JIDs. Code blocks are untouched.
- */
-export function resolveWhatsappOutboundMentions(
-  inputText: string,
-  participants: readonly InboundParticipantInfo[] = [],
-): { readonly text: string; readonly mentions: string[] } {
-  if (!inputText || participants.length === 0) {
-    return { text: inputText, mentions: [] };
-  }
-
-  const placeholders: string[] = [];
-  const stash = (raw: string): string => {
-    const idx = placeholders.length;
-    placeholders.push(raw);
-    return `\u0000WA_MENTION_CODE_${idx}\u0000`;
-  };
-
-  let text = inputText.replace(/```[\s\S]*?```/g, (m) => stash(m));
-  text = text.replace(/`[^`\n]+`/g, (m) => stash(m));
-
-  const byDigits = new Map<string, InboundParticipantInfo>();
-  const firstWordCounts = new Map<string, number>();
-  for (const p of participants) {
-    const jidDigits = normalizeJidDigits(p.jid);
-    const senderDigits = normalizeJidDigits(p.senderId);
-    if (jidDigits) byDigits.set(jidDigits, p);
-    if (senderDigits) byDigits.set(senderDigits, p);
-    const firstWord = p.name?.trim().split(/\s+/)[0]?.toLowerCase();
-    if (firstWord && firstWord.length >= 2) {
-      firstWordCounts.set(firstWord, (firstWordCounts.get(firstWord) ?? 0) + 1);
-    }
-  }
-
-  const nameAliases: Array<{ readonly alias: string; readonly participant: InboundParticipantInfo }> = [];
-  for (const p of participants) {
-    const fullName = p.name?.trim();
-    if (!fullName || fullName.length < 2) continue;
-    nameAliases.push({ alias: fullName, participant: p });
-    const firstWord = fullName.split(/\s+/)[0];
-    if (
-      firstWord &&
-      firstWord.length >= 2 &&
-      firstWord.toLowerCase() !== fullName.toLowerCase() &&
-      firstWordCounts.get(firstWord.toLowerCase()) === 1
-    ) {
-      nameAliases.push({ alias: firstWord, participant: p });
-    }
-  }
-  nameAliases.sort((a, b) => b.alias.length - a.alias.length);
-
-  const mentionJids = new Set<string>();
-
-  // 1. Resolve explicit @<digits>
-  text = text.replace(/@(\d{6,15})\b/g, (full, digits: string) => {
-    const match = byDigits.get(digits);
-    if (!match) return full;
-    mentionJids.add(match.jid);
-    return `@${extractJidUserToken(match.jid)}`;
-  });
-
-  // 2. Resolve explicit @<Name>
-  for (const { alias, participant } of nameAliases) {
-    const regex = new RegExp(
-      `(^|[\\s,([{"'])@${escapeRegExp(alias)}(?=$|[\\s.,!?:;)\\]}'"/])`,
-      'gi',
-    );
-    text = text.replace(regex, (_full, prefix: string) => {
-      mentionJids.add(participant.jid);
-      return `${prefix}@${extractJidUserToken(participant.jid)}`;
-    });
-  }
-
-  text = text.replace(/\u0000WA_MENTION_CODE_(\d+)\u0000/g, (_m, idxStr: string) => {
-    return placeholders[Number(idxStr)] ?? '';
-  });
-
-  return { text, mentions: Array.from(mentionJids) };
+export interface DownloadWhatsappAttachmentsResult {
+  readonly attachments: InboundAttachment[];
+  readonly unavailableNotice?: string;
 }
 
-export async function downloadWhatsappAttachments(params: {
+export interface DownloadWhatsappAttachmentsParams {
   readonly msg: WAMessage;
   readonly extracted: ExtractedWhatsappMessage;
   readonly downloadMedia?: (msg: WAMessage) => Promise<Buffer>;
-}): Promise<InboundAttachment[]> {
-  if (!params.extracted.media) return [];
+  readonly reuploadRequest?: WASocket['updateMediaMessage'];
+  readonly mediaMaxMb?: number;
+  readonly timeoutMs?: number;
+  readonly mediaHost?: string;
+}
+
+function getMediaUrlHost(msg: proto.IMessage | null | undefined): string | undefined {
+  if (!msg) return undefined;
+  const unwrapped = unwrapWhatsappEnvelope(msg).content;
+  const media =
+    unwrapped?.imageMessage ??
+    unwrapped?.videoMessage ??
+    unwrapped?.ptvMessage ??
+    unwrapped?.documentMessage ??
+    unwrapped?.audioMessage ??
+    unwrapped?.stickerMessage;
+  const rawUrl = media?.url;
+  if (!rawUrl) return undefined;
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+async function runBoundedMediaDownload(params: {
+  readonly target: WAMessage;
+  readonly downloader: (m: WAMessage) => Promise<Buffer>;
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+}): Promise<{ readonly ok: true; readonly data: Buffer } | { readonly ok: false; readonly reason: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const data = await Promise.race([
+      params.downloader(params.target),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timed out after ${params.timeoutMs}ms`)),
+          params.timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+    if (!data || data.byteLength === 0) {
+      return { ok: false, reason: 'empty media response' };
+    }
+    if (data.byteLength > params.maxBytes) {
+      return {
+        ok: false,
+        reason: `exceeds ${Math.round(params.maxBytes / (1024 * 1024))} MB limit`,
+      };
+    }
+    return { ok: true, data };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function downloadWhatsappAttachmentsDetailed(
+  params: DownloadWhatsappAttachmentsParams,
+): Promise<DownloadWhatsappAttachmentsResult> {
+  const directMedia = params.extracted.media;
+  const quoted = params.extracted.quoted;
+  const targetMedia = directMedia ?? quoted?.media;
+  if (!targetMedia) {
+    return { attachments: [] };
+  }
+
+  const maxMb =
+    typeof params.mediaMaxMb === 'number' &&
+    Number.isFinite(params.mediaMaxMb) &&
+    params.mediaMaxMb > 0
+      ? params.mediaMaxMb
+      : DEFAULT_WHATSAPP_MEDIA_MAX_MB;
+  const maxBytes = Math.floor(maxMb * 1024 * 1024);
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' &&
+    Number.isFinite(params.timeoutMs) &&
+    params.timeoutMs > 0
+      ? params.timeoutMs
+      : DEFAULT_WHATSAPP_DOWNLOAD_TIMEOUT_MS;
+
+  const isQuoted = !directMedia && Boolean(quoted?.media && quoted.rawQuotedMessage);
+  const targetMessage: WAMessage = isQuoted
+    ? ({
+        key: {
+          id: quoted?.stanzaId,
+          remoteJid: quoted?.remoteJid ?? params.msg.key?.remoteJid,
+          participant: quoted?.participant,
+          fromMe: false,
+        },
+        message: quoted!.rawQuotedMessage,
+        messageTimestamp: params.msg.messageTimestamp,
+      } as WAMessage)
+    : params.msg;
+
   const downloader =
     params.downloadMedia ??
     (async (m: WAMessage) => {
-      const buf = await downloadMediaMessage(m, 'buffer', {});
+      const host = getMediaUrlHost(m.message);
+      const options =
+        host && NON_MEDIA_URL_HOSTS.has(host) && params.mediaHost
+          ? { host: params.mediaHost }
+          : {};
+      const ctx = createBaileysDownloadContext(params.reuploadRequest);
+      const buf = await downloadMediaMessage(m, 'buffer', options as never, ctx as never);
       return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
     });
 
-  try {
-    const data = await downloader(params.msg);
-    if (!data || data.byteLength === 0) return [];
-    const m = params.extracted.media;
-    return [
+  const outcome = await runBoundedMediaDownload({
+    target: targetMessage,
+    downloader,
+    maxBytes,
+    timeoutMs,
+  });
+
+  if (!outcome.ok) {
+    const label = isQuoted ? 'whatsapp quoted attachment unavailable' : 'whatsapp attachment unavailable';
+    return {
+      attachments: [],
+      unavailableNotice: `[${label}: ${targetMedia.kind} (${outcome.reason})]`,
+    };
+  }
+
+  return {
+    attachments: [
       {
-        filename: m.filename,
-        mimeType: m.mimeType,
-        data,
-        kind: m.kind,
-        ...(m.viewOnce ? { viewOnce: true } : {}),
-        ...(m.ephemeral ? { ephemeral: true } : {}),
-        ...(m.ptt ? { ptt: true } : {}),
+        filename: targetMedia.filename,
+        mimeType: targetMedia.mimeType,
+        data: outcome.data,
+        kind: targetMedia.kind,
+        ...(targetMedia.viewOnce ? { viewOnce: true } : {}),
+        ...(targetMedia.ephemeral ? { ephemeral: true } : {}),
+        ...(targetMedia.ptt ? { ptt: true } : {}),
+        ...(targetMedia.ptv ? { ptv: true } : {}),
+        ...(targetMedia.animated ? { animated: true } : {}),
+        ...(isQuoted || targetMedia.fromQuoted ? { fromQuoted: true } : {}),
       },
-    ];
-  } catch {
-    return [];
-  }
+    ],
+  };
 }
 
-export interface WhatsappSendSocket {
-  sendMessage: WASocket['sendMessage'];
-}
-
-export async function sendWhatsappOutbound(params: {
-  readonly sock: WhatsappSendSocket;
-  readonly message: OutboundMessage;
-  readonly loopGuard: SentMessageLoopGuard;
-  readonly participants?: readonly InboundParticipantInfo[];
-  readonly pollStore?: WhatsappPollStore;
-  readonly botJid?: string;
-  readonly onBotMessageSent?: (info: {
-    readonly messageId?: string;
-    readonly chatId: string;
-    readonly text: string;
-    readonly timestamp: number;
-  }) => Promise<void> | void;
-}): Promise<void> {
-  const { sock, message, loopGuard, participants, pollStore, botJid, onBotMessageSent } = params;
-  const formattedText = formatMarkdownForWhatsapp(message.text);
-  const { cleanText, polls } = extractOutboundPollsFromText(formattedText);
-  const chunks = cleanText ? chunkTextByLimit(cleanText, WHATSAPP_MAX_TEXT_CHARS) : [];
-  const attachments = message.attachments ?? [];
-
-  if (attachments.length === 0) {
-    const toSend = chunks.length > 0 ? chunks : polls.length === 0 ? ['(Empty reply)'] : [];
-    for (const chunk of toSend) {
-      const resolved = resolveWhatsappOutboundMentions(chunk, participants);
-      loopGuard.recordOutboundText(message.chatId, resolved.text);
-      const sent = await sock.sendMessage(message.chatId, {
-        text: resolved.text,
-        ...(resolved.mentions.length > 0 ? { mentions: resolved.mentions } : {}),
-      });
-      loopGuard.recordOutboundId(sent?.key?.id);
-      if (onBotMessageSent) {
-        await Promise.resolve(
-          onBotMessageSent({
-            messageId: sent?.key?.id ?? undefined,
-            chatId: message.chatId,
-            text: chunk,
-            timestamp: Date.now(),
-          }),
-        ).catch(() => undefined);
-      }
-    }
-  } else {
-    const [firstCaption, ...remainingText] = chunks;
-    for (let i = 0; i < attachments.length; i++) {
-      const att = attachments[i]!;
-      const rawCaption = att.caption ?? (i === 0 ? firstCaption : undefined);
-      const resolvedCap = rawCaption
-        ? resolveWhatsappOutboundMentions(rawCaption, participants)
-        : undefined;
-      if (resolvedCap?.text) loopGuard.recordOutboundText(message.chatId, resolvedCap.text);
-      const sent = att.isImage
-        ? await sock.sendMessage(message.chatId, {
-            image: att.data,
-            mimetype: att.mimeType,
-            caption: resolvedCap?.text,
-            ...(resolvedCap && resolvedCap.mentions.length > 0
-              ? { mentions: resolvedCap.mentions }
-              : {}),
-          })
-        : await sock.sendMessage(message.chatId, {
-            document: att.data,
-            mimetype: att.mimeType,
-            fileName: att.filename,
-            caption: resolvedCap?.text,
-            ...(resolvedCap && resolvedCap.mentions.length > 0
-              ? { mentions: resolvedCap.mentions }
-              : {}),
-          });
-      loopGuard.recordOutboundId(sent?.key?.id);
-      if (onBotMessageSent && rawCaption) {
-        await Promise.resolve(
-          onBotMessageSent({
-            messageId: sent?.key?.id ?? undefined,
-            chatId: message.chatId,
-            text: rawCaption,
-            timestamp: Date.now(),
-          }),
-        ).catch(() => undefined);
-      }
-    }
-
-    for (const extra of remainingText) {
-      const resolved = resolveWhatsappOutboundMentions(extra, participants);
-      loopGuard.recordOutboundText(message.chatId, resolved.text);
-      const sent = await sock.sendMessage(message.chatId, {
-        text: resolved.text,
-        ...(resolved.mentions.length > 0 ? { mentions: resolved.mentions } : {}),
-      });
-      loopGuard.recordOutboundId(sent?.key?.id);
-      if (onBotMessageSent) {
-        await Promise.resolve(
-          onBotMessageSent({
-            messageId: sent?.key?.id ?? undefined,
-            chatId: message.chatId,
-            text: extra,
-            timestamp: Date.now(),
-          }),
-        ).catch(() => undefined);
-      }
-    }
-  }
-
-  for (const poll of polls) {
-    const messageSecret = randomBytes(32);
-    const selectableCount = poll.multiple ? 0 : 1;
-    const sent = await sock.sendMessage(message.chatId, {
-      poll: {
-        name: poll.question,
-        values: [...poll.options],
-        selectableCount,
-        messageSecret,
-      },
-    });
-    loopGuard.recordOutboundId(sent?.key?.id);
-    if (sent?.key?.id && pollStore) {
-      pollStore.recordPollCreation({
-        pollId: sent.key.id,
-        chatId: message.chatId,
-        creatorJid: botJid || message.chatId,
-        question: poll.question,
-        options: poll.options,
-        selectableCount,
-        messageSecret,
-      });
-    }
-  }
+export async function downloadWhatsappAttachments(
+  params: DownloadWhatsappAttachmentsParams,
+): Promise<InboundAttachment[]> {
+  const res = await downloadWhatsappAttachmentsDetailed(params);
+  return res.attachments;
 }

@@ -28,7 +28,9 @@ import type {
   AppConnectorType,
   ConnectConnectorInput,
   DmPolicy,
+  GroupActivation,
   GroupPolicy,
+  StatusReactionMode,
 } from '../../../gateway/types.js';
 import {
   ApiHttpError,
@@ -41,6 +43,8 @@ import type { AgentApiServiceContext } from '../types.js';
 
 const VALID_DM_POLICIES: readonly DmPolicy[] = ['pairing', 'allowlist', 'open'];
 const VALID_GROUP_POLICIES: readonly GroupPolicy[] = ['allowlist', 'open', 'disabled'];
+const VALID_GROUP_ACTIVATIONS: readonly GroupActivation[] = ['mention', 'always'];
+const VALID_STATUS_REACTIONS: readonly StatusReactionMode[] = ['off', 'ack', 'status'];
 const VALID_CONNECTOR_TYPES: readonly AppConnectorType[] = ['openapi', 'github', 'notion', 'mcp'];
 
 function ensureGateway(ctx: AgentApiServiceContext): DefaultGatewayBundle {
@@ -75,6 +79,30 @@ function parseGroupPolicy(raw: unknown): GroupPolicy | undefined {
     );
   }
   return raw as GroupPolicy;
+}
+
+function parseGroupActivation(raw: unknown): GroupActivation | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !VALID_GROUP_ACTIVATIONS.includes(raw as GroupActivation)) {
+    throw new ApiHttpError(
+      400,
+      `Invalid groupActivation "${String(raw)}". Expected one of: mention, always.`,
+      { param: 'groupActivation', code: 'invalid_group_activation' },
+    );
+  }
+  return raw as GroupActivation;
+}
+
+function parseStatusReactions(raw: unknown): StatusReactionMode | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !VALID_STATUS_REACTIONS.includes(raw as StatusReactionMode)) {
+    throw new ApiHttpError(
+      400,
+      `Invalid statusReactions "${String(raw)}". Expected one of: off, ack, status.`,
+      { param: 'statusReactions', code: 'invalid_status_reactions' },
+    );
+  }
+  return raw as StatusReactionMode;
 }
 
 async function readRawBody(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<Buffer> {
@@ -228,7 +256,13 @@ export async function handleChannelConnectRoute(
     if (channelId === 'whatsapp') {
       const phone = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
       const agentName = typeof body.agentName === 'string' ? body.agentName.trim() : undefined;
+      const statusReactions = parseStatusReactions(body.statusReactions);
+      const progressDrafts =
+        typeof body.progressDrafts === 'boolean' ? body.progressDrafts : undefined;
       if (phone) {
+        if (statusReactions !== undefined || progressDrafts !== undefined) {
+          await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts });
+        }
         const resPair = await gw.whatsapp.startPairing(phone, policy, agentName);
         sendJson(
           res,
@@ -241,11 +275,17 @@ export async function handleChannelConnectRoute(
       if (agentName !== undefined) {
         await gw.whatsapp.setAgentName(agentName);
       }
+      if (statusReactions !== undefined || progressDrafts !== undefined) {
+        await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts });
+      }
       if (policy) {
         await gw.pairing.setDmPolicy('whatsapp', policy);
       }
+      const hasMetaOnlyUpdate =
+        (agentName !== undefined || statusReactions !== undefined || progressDrafts !== undefined) &&
+        !policy;
       const curStatus = gw.whatsapp.getStatus().status;
-      if (agentName !== undefined && !policy && (curStatus === 'connected' || curStatus === 'connecting')) {
+      if (hasMetaOnlyUpdate && (curStatus === 'connected' || curStatus === 'connecting')) {
         sendJson(res, 200, { channel: gw.whatsapp.getStatus() }, corsHeaders);
         return;
       }
@@ -396,10 +436,14 @@ export async function handleGatewayPairingApproveRoute(
       | 'allow'
       | 'remove_allow'
       | 'group_policy'
+      | 'group_activation'
+      | 'group_allow'
+      | 'remove_group_allow'
       | 'allow_group'
       | 'remove_group';
     dmPolicy?: DmPolicy;
     groupPolicy?: GroupPolicy;
+    groupActivation?: GroupActivation | 'default';
   }>(req, ctx.maxBodyBytes);
 
   const channelId = body.channelId?.trim();
@@ -430,6 +474,53 @@ export async function handleGatewayPairingApproveRoute(
     }
     await gw.pairing.setGroupPolicy(channelId, groupPolicy);
     sendJson(res, 200, { updated: true, channelId, groupPolicy }, corsHeaders);
+    return;
+  }
+
+  if (action === 'group_activation') {
+    const chatId = body.chatId?.trim() || undefined;
+    if (body.groupActivation === 'default' && chatId) {
+      await gw.pairing.setGroupActivation(channelId, null, chatId);
+      sendJson(res, 200, { updated: true, channelId, chatId, groupActivation: 'default' }, corsHeaders);
+      return;
+    }
+    const groupActivation = parseGroupActivation(body.groupActivation);
+    if (!groupActivation) {
+      throw new ApiHttpError(400, 'Group activation update requires "groupActivation".', {
+        param: 'groupActivation',
+      });
+    }
+    await gw.pairing.setGroupActivation(channelId, groupActivation, chatId);
+    sendJson(
+      res,
+      200,
+      { updated: true, channelId, ...(chatId ? { chatId } : {}), groupActivation },
+      corsHeaders,
+    );
+    return;
+  }
+
+  if (action === 'group_allow') {
+    const senderId = body.senderId?.trim();
+    if (!senderId) {
+      throw new ApiHttpError(400, 'Group allowlist add requires "senderId".', {
+        param: 'senderId',
+      });
+    }
+    const added = await gw.pairing.addToGroupAllowlist(channelId, senderId);
+    sendJson(res, 200, { added, channelId, senderId }, corsHeaders);
+    return;
+  }
+
+  if (action === 'remove_group_allow') {
+    const senderId = body.senderId?.trim();
+    if (!senderId) {
+      throw new ApiHttpError(400, 'Group allowlist remove requires "senderId".', {
+        param: 'senderId',
+      });
+    }
+    const removed = await gw.pairing.removeFromGroupAllowlist(channelId, senderId);
+    sendJson(res, 200, { removed, channelId, senderId }, corsHeaders);
     return;
   }
 

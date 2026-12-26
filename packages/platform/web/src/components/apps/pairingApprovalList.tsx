@@ -5,6 +5,7 @@ import type {
   ChannelId,
   ChannelPairingSummary,
   DmPolicy,
+  GroupActivation,
   GroupPolicy,
   PairingRequest,
 } from '../../lib/types.ts';
@@ -19,6 +20,7 @@ interface Props {
 export function PairingApprovalList({ channelFilter, policies, pending, onRefresh }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [manualSender, setManualSender] = useState('');
+  const [manualGroupSender, setManualGroupSender] = useState('');
   const [manualGroup, setManualGroup] = useState('');
   const [error, setError] = useState('');
 
@@ -124,7 +126,7 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
         return (
         <div key={pol.channelId} className="apps-subsection">
           <div className="apps-policy-row">
-            <h4>{displayChannel} Policy &amp; Allowlist</h4>
+            <h4>{displayChannel} 1-to-1 DM Policy &amp; Allowlist</h4>
             <select
               aria-label={`DM policy for ${pol.channelId}`}
               value={pol.dmPolicy}
@@ -142,12 +144,15 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
               <option value="open">Open</option>
             </select>
           </div>
+          <p className="hint">
+            Applies only to 1-to-1 direct messages; DM pairing does not grant group access.
+          </p>
 
           {channelFilter ? (
             <div className="apps-allow-add">
               <input
                 type="text"
-                placeholder="Add sender ID or phone (e.g. 14155550199)"
+                placeholder="Add DM sender ID or phone (e.g. 14155550199)"
                 value={manualSender}
                 onChange={(e) => setManualSender(e.target.value)}
               />
@@ -198,7 +203,8 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
 
           {pol.channelId === 'whatsapp' ||
           pol.allowedGroups.length > 0 ||
-          pol.observedGroups.length > 0 ? (
+          pol.observedGroups.length > 0 ||
+          pol.groupAllowFrom.length > 0 ? (
             <div className="apps-subsection">
               <div className="apps-policy-row">
                 <h4>{displayChannel} Group Chat Policy</h4>
@@ -214,15 +220,91 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
                     })
                   }
                 >
-                  <option value="allowlist">Allowlist (mentions + approved senders)</option>
+                  <option value="allowlist">Allowlist (approved groups + group senders)</option>
                   <option value="disabled">Disabled in groups</option>
-                  <option value="open">Open in any group (mentions only)</option>
+                  <option value="open">Open in any group (any member)</option>
+                </select>
+              </div>
+              <div className="apps-policy-row">
+                <h4>Default Group Activation</h4>
+                <select
+                  aria-label={`Default group activation for ${pol.channelId}`}
+                  value={pol.groupActivation}
+                  disabled={busyId === `gact:${pol.channelId}`}
+                  onChange={(e) =>
+                    void handleAction(`gact:${pol.channelId}`, {
+                      channelId: pol.channelId,
+                      action: 'group_activation',
+                      groupActivation: e.target.value as GroupActivation,
+                    })
+                  }
+                >
+                  <option value="mention">When @mentioned or replied to</option>
+                  <option value="always">Respond to all group messages</option>
                 </select>
               </div>
               <p className="hint">
-                Group sessions stay isolated from 1-to-1 DMs and respond when the agent is @tagged or replied to.
+                Group sessions stay isolated from 1-to-1 DMs and other groups. You can also send /activation mention or /activation always in a group.
               </p>
 
+              <h4>Approved Group Senders ({pol.groupAllowFrom.length})</h4>
+              <p className="hint">
+                Separate from DM pairing. Group members must be listed here (or group policy set to Open) before the agent responds in allowlisted groups.
+              </p>
+              {channelFilter ? (
+                <div className="apps-allow-add">
+                  <input
+                    type="text"
+                    placeholder="Add group sender phone or LID (e.g. 256760997092)"
+                    value={manualGroupSender}
+                    onChange={(e) => setManualGroupSender(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!manualGroupSender.trim() || busyId === `addgsender:${pol.channelId}`}
+                    onClick={async () => {
+                      const target = manualGroupSender.trim();
+                      setManualGroupSender('');
+                      await handleAction(`addgsender:${pol.channelId}`, {
+                        channelId: pol.channelId,
+                        senderId: target,
+                        action: 'group_allow',
+                      });
+                    }}
+                  >
+                    <Plus size={13} /> Add Group Sender
+                  </button>
+                </div>
+              ) : null}
+
+              {pol.groupAllowFrom.length > 0 ? (
+                <ul className="apps-allow-list">
+                  {pol.groupAllowFrom.map((sender) => (
+                    <li key={sender} className="apps-allow-item">
+                      <span className="mono">{sender}</span>
+                      <button
+                        type="button"
+                        className="icon-btn small"
+                        aria-label={`Remove ${sender} from group allowlist`}
+                        onClick={() =>
+                          void handleAction(`rmgsender:${pol.channelId}:${sender}`, {
+                            channelId: pol.channelId,
+                            senderId: sender,
+                            action: 'remove_group_allow',
+                          })
+                        }
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="hint">No approved group sender IDs yet.</p>
+              )}
+
+              <h4>Allowed Groups ({pol.allowedGroups.length})</h4>
               {channelFilter ? (
                 <div className="apps-allow-add">
                   <input
@@ -258,20 +340,39 @@ export function PairingApprovalList({ channelFilter, policies, pending, onRefres
                         <strong>{grp.name || grp.chatId}</strong>
                         <span className="hint mono">{grp.chatId}</span>
                       </div>
-                      <button
-                        type="button"
-                        className="icon-btn small"
-                        aria-label={`Remove ${grp.name || grp.chatId} from allowed groups`}
-                        onClick={() =>
-                          void handleAction(`rmgrp:${pol.channelId}:${grp.chatId}`, {
-                            channelId: pol.channelId,
-                            chatId: grp.chatId,
-                            action: 'remove_group',
-                          })
-                        }
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                      <div className="apps-pairing-actions">
+                        <select
+                          aria-label={`Activation mode for ${grp.name || grp.chatId}`}
+                          value={grp.activation ?? 'default'}
+                          disabled={busyId === `grpact:${pol.channelId}:${grp.chatId}`}
+                          onChange={(e) =>
+                            void handleAction(`grpact:${pol.channelId}:${grp.chatId}`, {
+                              channelId: pol.channelId,
+                              chatId: grp.chatId,
+                              action: 'group_activation',
+                              groupActivation: e.target.value as GroupActivation | 'default',
+                            })
+                          }
+                        >
+                          <option value="default">Default ({pol.groupActivation})</option>
+                          <option value="mention">Mention</option>
+                          <option value="always">Always</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="icon-btn small"
+                          aria-label={`Remove ${grp.name || grp.chatId} from allowed groups`}
+                          onClick={() =>
+                            void handleAction(`rmgrp:${pol.channelId}:${grp.chatId}`, {
+                              channelId: pol.channelId,
+                              chatId: grp.chatId,
+                              action: 'remove_group',
+                            })
+                          }
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>

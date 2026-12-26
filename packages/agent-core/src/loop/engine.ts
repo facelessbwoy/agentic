@@ -93,6 +93,7 @@ export interface AgentRunParams {
   readonly maxOutputTokensRecoveries?: number;
   readonly maxTransientRetries?: number;
   readonly retryBaseDelayMs?: number;
+  readonly toolTimeoutMs?: number;
   readonly keepRecentMessages?: number;
   readonly defaultContextWindowTokens?: number;
   /** Explicit context window override taking precedence over ModelCatalog metadata. */
@@ -359,6 +360,7 @@ export class AgentEngine {
       readonly maxOutputTokensRecoveries?: number;
       readonly maxTransientRetries?: number;
       readonly retryBaseDelayMs?: number;
+      readonly toolTimeoutMs?: number;
       readonly keepRecentMessages?: number;
       readonly defaultContextWindowTokens?: number;
       readonly contextWindowOverride?: number;
@@ -409,6 +411,7 @@ export class AgentEngine {
       maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
       maxTransientRetries: params.maxTransientRetries,
       retryBaseDelayMs: params.retryBaseDelayMs,
+      toolTimeoutMs: params.toolTimeoutMs,
       keepRecentMessages: params.keepRecentMessages,
       defaultContextWindowTokens: params.defaultContextWindowTokens,
       contextWindowOverride: params.contextWindowOverride,
@@ -480,6 +483,7 @@ export class AgentEngine {
       maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
       maxTransientRetries: params.maxTransientRetries,
       retryBaseDelayMs: params.retryBaseDelayMs,
+      toolTimeoutMs: params.toolTimeoutMs,
       keepRecentMessages: params.keepRecentMessages,
       defaultContextWindowTokens: params.defaultContextWindowTokens,
       contextWindowOverride: params.contextWindowOverride,
@@ -551,6 +555,7 @@ export class AgentEngine {
       maxOutputTokensRecoveries: params.maxOutputTokensRecoveries,
       maxTransientRetries: params.maxTransientRetries,
       retryBaseDelayMs: params.retryBaseDelayMs,
+      toolTimeoutMs: params.toolTimeoutMs,
       keepRecentMessages: params.keepRecentMessages,
       defaultContextWindowTokens: params.defaultContextWindowTokens,
       contextWindowOverride: params.contextWindowOverride,

@@ -49,6 +49,11 @@ export function estimateContentBlockTokens(block: ContentBlock): number {
       const pageAllowance = Math.max(1, block.pageCount ?? 1) * 300;
       return estimateTextTokens(meta) + Math.min(pageAllowance, 6_000);
     }
+    case 'media': {
+      const meta = [block.label, block.filename, block.path, block.mimeType].filter(Boolean).join(' ');
+      const baseTokens = block.mediaKind === 'video' ? IMAGE_PLACEHOLDER_TOKENS * 2 : IMAGE_PLACEHOLDER_TOKENS;
+      return baseTokens + estimateTextTokens(meta);
+    }
     case 'tool_use':
       return 6 + estimateTextTokens(block.name) + estimateJsonTokens(block.input);
     case 'tool_result': {

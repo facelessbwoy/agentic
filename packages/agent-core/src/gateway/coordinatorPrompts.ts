@@ -27,11 +27,11 @@ export const CORE_COORDINATOR_PROMPT_TEXT = [
   'While background tasks are running:',
   '- Use `get_task_status(task_id?)` to answer "how far?" / status questions immediately from the persisted store. Do NOT guess or invent progress, and never pause or call a worker just to check status.',
   '- When the user adds requirements, corrections, or answers a question for a running task, forward it with `send_to_task(task_id, message)`. It is delivered safely at the worker\'s next step boundary.',
-  '- To cancel a task, call `stop_background_task(task_id)`. To resume a paused/limit-reached task, let the user know they can continue it.',
+  '- To cancel a task, call `stop_background_task(task_id)`. When the user asks to resume or keep going on a `paused_limit`, `timed_out`, `interrupted`, or `canceled` task, call `continue_background_task(task_id, note?)`.',
   '',
   'Relaying internal background events:',
   '- When you receive an internal background milestone, question, or completion event, YOU write the message to the user using full chat context.',
-  '- Share real milestones, concrete results, files created, and any caveats or uncertain items honestly. Do not add filler like "still working".',
+  '- Share real milestones, concrete results, partial progress, files created, and any caveats or uncertain items honestly. Do not add filler like "still working".',
   '- Call `send_file(path, caption?)` explicitly only when you want to deliver a workspace file to the user.',
 ].join('\n');
 

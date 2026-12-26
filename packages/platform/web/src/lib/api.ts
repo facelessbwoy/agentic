@@ -9,6 +9,7 @@ import type {
   GatewayHealthSnapshot,
   GatewayPairingSnapshot,
   GatewayStatusResponse,
+  GroupActivation,
   GroupPolicy,
   Health,
   MarketplaceSkill,
@@ -335,10 +336,14 @@ export const updatePairingAction = (body: {
     | 'allow'
     | 'remove_allow'
     | 'group_policy'
+    | 'group_activation'
+    | 'group_allow'
+    | 'remove_group_allow'
     | 'allow_group'
     | 'remove_group';
   dmPolicy?: DmPolicy;
   groupPolicy?: GroupPolicy;
+  groupActivation?: GroupActivation | 'default';
 }) =>
   json<Record<string, unknown>>('/v1/gateway/pairing/approve', {
     method: 'POST',

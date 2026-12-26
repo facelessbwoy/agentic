@@ -4,7 +4,10 @@
  * `NvidiaNimProvider`.
  */
 
-import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
+import {
+  formatImageUnsupportedModelReminder,
+  formatMediaUnsupportedModelReminder,
+} from '../../prompts/attachments.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
   LLMStreamParams,
@@ -207,6 +210,17 @@ export function translateMessagesToOpenAI(
           textParts.push(
             `[PDF document "${b.filename ?? b.path ?? 'document.pdf'}"${b.pageCount ? ` (${b.pageCount} pages)` : ''} — use read({ path, pages }) to inspect contents on OpenAI-compatible providers.]`,
           );
+        } else if (b.type === 'media') {
+          textParts.push(
+            formatMediaUnsupportedModelReminder({
+              mediaKind: b.mediaKind,
+              label: b.label ?? b.filename ?? b.path ?? b.mediaKind,
+              path: b.path,
+              mimeType: b.mimeType,
+              ptt: b.ptt,
+              ephemeral: b.ephemeral,
+            }),
+          );
         }
       }
       out.push({
@@ -230,6 +244,18 @@ export function translateMessagesToOpenAI(
         parts.push({
           type: 'text',
           text: `[PDF document "${b.filename ?? b.path ?? 'document.pdf'}"${b.pageCount ? ` (${b.pageCount} pages)` : ''} — use read({ path, pages }) to inspect contents on OpenAI-compatible providers.]`,
+        });
+      } else if (b.type === 'media') {
+        parts.push({
+          type: 'text',
+          text: formatMediaUnsupportedModelReminder({
+            mediaKind: b.mediaKind,
+            label: b.label ?? b.filename ?? b.path ?? b.mediaKind,
+            path: b.path,
+            mimeType: b.mimeType,
+            ptt: b.ptt,
+            ephemeral: b.ephemeral,
+          }),
         });
       }
     }

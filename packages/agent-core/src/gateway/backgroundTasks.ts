@@ -28,16 +28,27 @@ import type { MemoryManager } from '../memory/index.js';
 import type { PromptSection } from '../prompts/defaults.js';
 import { LocalExecutionEnvironment } from '../tools/environments/local.js';
 import { InMemoryExecutionEnvironment } from '../tools/environments/memory.js';
+import type {
+  ContentBlock,
+  Message,
+  ToolUseBlock,
+} from '../types/messages.js';
+import type { LoopState } from '../types/state.js';
+import { getDefaultToolTimeoutMs } from '../tools/orchestrator.js';
 import type { AgentTool, ExecutionEnvironment, ToolExecutionResult } from '../types/tools.js';
 import { atomicWriteFile } from './atomicWrite.js';
 import { buildBackgroundWorkerPromptSection } from './coordinatorPrompts.js';
 import { SteeringGate } from './lanes.js';
 import type { ChannelId } from './types.js';
+import { formatDurationShort } from './backgroundTaskTools.js';
+
+export { createBackgroundTaskTools, formatDurationShort } from './backgroundTaskTools.js';
 
 export const BACKGROUND_TASKS_STORE_PATH = 'gateway/background-tasks.json';
 export const DEFAULT_MAX_TASKS_PER_CHAT = 3;
 export const DEFAULT_MAX_TASKS_GLOBAL = 6;
-export const DEFAULT_TASK_TIMEOUT_MS = 2 * 60 * 60 * 1000; // 2 hours (configurable, multi-hour supported)
+export const DEFAULT_TASK_TIMEOUT_MS = 48 * 60 * 60 * 1000; // 48 hours generous total ceiling
+export const DEFAULT_TASK_IDLE_TIMEOUT_MS = 120_000; // 120s idle timeout when no tokens/activity arrive
 export const DEFAULT_TASK_MAX_TURNS = 60;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 120_000; // Max 1 proactive update per 2 minutes
 export const MAX_PERSISTED_TASKS = 200;
@@ -48,6 +59,7 @@ export const WORKER_EXCLUDED_TOOL_NAMES: readonly string[] = [
   'send_file',
   'start_background_task',
   'send_to_task',
+  'continue_background_task',
   'stop_background_task',
   'get_task_status',
   'list_background_tasks',
@@ -133,6 +145,10 @@ export interface BackgroundTaskRecord {
   readonly modelTarget?: string;
   readonly maxTurns: number;
   readonly timeoutMs: number;
+  readonly idleTimeoutMs?: number;
+  readonly toolTimeoutMs?: number;
+  readonly promotedFromForeground?: boolean;
+  readonly completedNonRepeatableActions?: readonly string[];
   readonly status: BackgroundTaskStatus;
   readonly createdAt: number;
   readonly startedAt?: number;
@@ -166,6 +182,24 @@ export interface BackgroundTaskLaunchRequest {
   readonly brief?: Partial<BackgroundTaskBrief>;
   readonly modelTarget?: string;
   readonly timeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly toolTimeoutMs?: number;
+  readonly maxTurns?: number;
+  readonly memoryManager?: MemoryManager;
+}
+
+export interface BackgroundTaskPromoteRequest {
+  readonly origin: BackgroundTaskOrigin;
+  readonly description: string;
+  readonly prompt: string;
+  readonly checkpointState: LoopState;
+  readonly promotionReason: 'steps' | 'time';
+  readonly completedNonRepeatableActions?: readonly string[];
+  readonly partialSummary?: string;
+  readonly modelTarget?: string;
+  readonly timeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly toolTimeoutMs?: number;
   readonly maxTurns?: number;
   readonly memoryManager?: MemoryManager;
 }
@@ -220,6 +254,8 @@ export interface BackgroundTaskManagerOptions {
   readonly maxPerChat?: number;
   readonly maxGlobal?: number;
   readonly defaultTimeoutMs?: number;
+  readonly defaultIdleTimeoutMs?: number;
+  readonly defaultToolTimeoutMs?: number;
   readonly defaultMaxTurns?: number;
   readonly progressIntervalMs?: number;
   readonly workdirPrefix?: string;
@@ -254,17 +290,6 @@ export function isTerminalTaskStatus(status: BackgroundTaskStatus): boolean {
 
 export function isActiveTaskStatus(status: BackgroundTaskStatus): boolean {
   return status === 'queued' || status === 'running';
-}
-
-export function formatDurationShort(ms: number): string {
-  const safe = Math.max(0, Math.round(ms / 1000));
-  if (safe < 60) return `${safe}s`;
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
 export function formatPendingTasksNotice(
@@ -371,6 +396,12 @@ function normalizePersistedRecord(raw: Partial<BackgroundTaskRecord>): Backgroun
     modelTarget: raw.modelTarget,
     maxTurns: raw.maxTurns ?? DEFAULT_TASK_MAX_TURNS,
     timeoutMs: raw.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
+    ...(typeof raw.idleTimeoutMs === 'number' ? { idleTimeoutMs: raw.idleTimeoutMs } : {}),
+    ...(typeof raw.toolTimeoutMs === 'number' ? { toolTimeoutMs: raw.toolTimeoutMs } : {}),
+    ...(raw.promotedFromForeground ? { promotedFromForeground: true } : {}),
+    ...(Array.isArray(raw.completedNonRepeatableActions)
+      ? { completedNonRepeatableActions: raw.completedNonRepeatableActions }
+      : {}),
     status: raw.status ?? 'interrupted',
     createdAt: raw.createdAt ?? Date.now(),
     startedAt: raw.startedAt,
@@ -396,6 +427,175 @@ function normalizePersistedRecord(raw: Partial<BackgroundTaskRecord>): Backgroun
     announcedAt: raw.announcedAt,
     announceDetail: raw.announceDetail,
   };
+}
+
+const KNOWN_READ_ONLY_TOOL_NAMES = new Set<string>([
+  'read_file',
+  'grep',
+  'search',
+  'glob',
+  'list_files',
+  'web_search',
+  'web_fetch',
+  'get_task_status',
+  'list_background_tasks',
+  'whatsapp_read_group_transcript',
+  'report_progress',
+  'ask_core',
+]);
+
+export function sanitizeLoopStateForResume(
+  state: LoopState,
+  nowMs = Date.now(),
+  interruptionNote = '(Previous tool task ended before completion. Respond directly to the user\'s next message without resuming the old task unless asked.)',
+): {
+  readonly state: LoopState;
+  readonly changed: boolean;
+} {
+  const msgs = state.messages;
+  if (msgs.length === 0) {
+    return { state, changed: false };
+  }
+  const last = msgs[msgs.length - 1]!;
+  if (last.role === 'tool') {
+    return {
+      changed: true,
+      state: {
+        ...state,
+        messages: [
+          ...msgs,
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: interruptionNote }],
+            timestamp: nowMs,
+          },
+        ],
+      },
+    };
+  }
+  if (last.role === 'assistant') {
+    const toolUses = last.content.filter((b): b is ToolUseBlock => b.type === 'tool_use');
+    if (toolUses.length > 0) {
+      return {
+        changed: true,
+        state: {
+          ...state,
+          messages: [
+            ...msgs,
+            {
+              role: 'tool',
+              content: toolUses.map((tu) => ({
+                type: 'tool_result' as const,
+                toolUseId: tu.id,
+                name: tu.name,
+                content: 'Previous run was interrupted before this tool finished.',
+                isError: true,
+              })),
+              timestamp: nowMs,
+            },
+            {
+              role: 'assistant',
+              content: [{ type: 'text', text: interruptionNote }],
+              timestamp: nowMs,
+            },
+          ],
+        },
+      };
+    }
+  }
+  return { state, changed: false };
+}
+
+export function extractCompletedNonRepeatableActions(
+  messages: readonly Message[],
+  isReadOnlyLookup?: (toolName: string) => boolean | undefined,
+): string[] {
+  const callById = new Map<string, ToolUseBlock>();
+  const completedActions: string[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      for (const block of msg.content) {
+        if (block.type === 'tool_use') {
+          callById.set(block.id, block);
+        }
+      }
+      continue;
+    }
+    if (msg.role === 'tool') {
+      for (const block of msg.content) {
+        if (block.type !== 'tool_result' || block.isError) continue;
+        const call = callById.get(block.toolUseId);
+        const toolName = call?.name || block.name || 'unknown_tool';
+        const knownReadOnly = isReadOnlyLookup
+          ? isReadOnlyLookup(toolName)
+          : KNOWN_READ_ONLY_TOOL_NAMES.has(toolName);
+        if (knownReadOnly === true || KNOWN_READ_ONLY_TOOL_NAMES.has(toolName)) {
+          continue;
+        }
+        let argsPreview = '';
+        if (call?.input && Object.keys(call.input).length > 0) {
+          const compact = JSON.stringify(call.input);
+          argsPreview = compact.length > 100 ? `${compact.slice(0, 97)}...` : compact;
+        }
+        const resultText =
+          typeof block.content === 'string'
+            ? block.content.trim()
+            : block.content
+                .map((b: ContentBlock) => (b.type === 'text' ? b.text : ''))
+                .join(' ')
+                .trim();
+        const resultPreview =
+          resultText.length > 90 ? `${resultText.slice(0, 87)}...` : resultText;
+        const entry = `${toolName}(${argsPreview})${resultPreview ? ` => ${resultPreview}` : ''}`;
+        if (!completedActions.includes(entry)) {
+          completedActions.push(entry);
+        }
+      }
+    }
+  }
+  return completedActions.slice(-20);
+}
+
+function extractPartialResultsSummary(params: {
+  readonly finalText: string;
+  readonly checkpoint?: LoopState | null;
+  readonly record: BackgroundTaskRecord;
+  readonly recentActions: readonly string[];
+}): string | undefined {
+  const parts: string[] = [];
+  if (params.finalText.trim()) {
+    parts.push(params.finalText.trim());
+  }
+  if (params.record.latestMilestone) {
+    const ms = params.record.latestMilestone;
+    parts.push(
+      `Latest milestone (${ms.stage}): Done: ${ms.done}. Next: ${ms.next}.`,
+    );
+  } else if (params.record.milestones.length > 0) {
+    const lastMs = params.record.milestones[params.record.milestones.length - 1]!;
+    parts.push(`Latest milestone (${lastMs.stage}): ${lastMs.done}.`);
+  }
+  if (!params.finalText.trim() && params.checkpoint) {
+    for (let i = params.checkpoint.messages.length - 1; i >= 0; i--) {
+      const m = params.checkpoint.messages[i]!;
+      if (m.role !== 'assistant') continue;
+      const txt = m.content
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map((b) => b.text.trim())
+        .filter((t) => t.length > 0 && !t.startsWith('(Previous'))
+        .join(' ');
+      if (txt) {
+        parts.push(txt.slice(0, 600));
+        break;
+      }
+    }
+  }
+  if (parts.length === 0 && params.recentActions.length > 0) {
+    parts.push(`Recent steps completed: ${params.recentActions.join(', ')}.`);
+  }
+  const combined = parts.join('\n').trim();
+  return combined.length > 0 ? combined : undefined;
 }
 
 function appendCapped<T>(list: readonly T[], item: T, cap: number): T[] {
@@ -514,7 +714,7 @@ interface ActiveWorkerHandle {
   readonly controller: AbortController;
   readonly steeringGate: SteeringGate<BackgroundTaskMailboxMessage>;
   promise: Promise<void>;
-  cancelReason?: 'canceled' | 'timed_out';
+  cancelReason?: 'canceled' | 'idle_timeout' | 'paused_ceiling';
 }
 
 export class BackgroundTaskManager {
@@ -523,6 +723,8 @@ export class BackgroundTaskManager {
   private readonly maxPerChat: number;
   private readonly maxGlobal: number;
   private readonly defaultTimeoutMs: number;
+  private readonly defaultIdleTimeoutMs: number;
+  private readonly defaultToolTimeoutMs: number;
   private readonly defaultMaxTurns: number;
   private readonly progressIntervalMs: number;
   private readonly workdirPrefix: string;
@@ -542,6 +744,14 @@ export class BackgroundTaskManager {
     this.maxPerChat = Math.max(1, options.maxPerChat ?? DEFAULT_MAX_TASKS_PER_CHAT);
     this.maxGlobal = Math.max(this.maxPerChat, options.maxGlobal ?? DEFAULT_MAX_TASKS_GLOBAL);
     this.defaultTimeoutMs = Math.max(100, options.defaultTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS);
+    this.defaultIdleTimeoutMs = Math.max(
+      20,
+      options.defaultIdleTimeoutMs ?? DEFAULT_TASK_IDLE_TIMEOUT_MS,
+    );
+    this.defaultToolTimeoutMs = Math.max(
+      20,
+      options.defaultToolTimeoutMs ?? getDefaultToolTimeoutMs(),
+    );
     this.defaultMaxTurns = Math.max(1, options.defaultMaxTurns ?? DEFAULT_TASK_MAX_TURNS);
     this.progressIntervalMs = Math.max(100, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS);
     this.workdirPrefix = (options.workdirPrefix ?? 'tasks').replace(/^\/+|\/+$/g, '');
@@ -576,13 +786,16 @@ export class BackgroundTaskManager {
     this.emit(eventType, record.taskId, record);
   }
 
-  private async createTaskEnvironment(workingDir: string): Promise<ExecutionEnvironment> {
+  private async createTaskEnvironment(record: BackgroundTaskRecord): Promise<ExecutionEnvironment> {
+    if (record.promotedFromForeground || record.workingDir === '.') {
+      return this.engine.env;
+    }
     if (this.engine.env instanceof InMemoryExecutionEnvironment) {
       return new InMemoryExecutionEnvironment({
-        cwd: path.posix.join(this.engine.env.cwd, workingDir),
+        cwd: path.posix.join(this.engine.env.cwd, record.workingDir),
       });
     }
-    const taskAbs = path.resolve(this.engine.env.cwd, workingDir);
+    const taskAbs = path.resolve(this.engine.env.cwd, record.workingDir);
     await mkdir(taskAbs, { recursive: true }).catch(() => undefined);
     return new LocalExecutionEnvironment({ cwd: taskAbs });
   }
@@ -595,8 +808,16 @@ export class BackgroundTaskManager {
 
     for (const task of this.store.listAll()) {
       if (isActiveTaskStatus(task.status) && !this.workers.has(task.taskId)) {
-        const checkpoint = await this.engine.checkpointStore.load(task.bgSessionId).catch(() => undefined);
-        if (checkpoint) {
+        const rawCheckpoint = await this.engine.checkpointStore.load(task.bgSessionId).catch(() => undefined);
+        if (rawCheckpoint) {
+          const sanitized = sanitizeLoopStateForResume(
+            rawCheckpoint,
+            ts,
+            '(Previous background worker was interrupted by a restart. Continue from this checkpoint carefully.)',
+          );
+          if (sanitized.changed) {
+            await this.engine.checkpointStore.save(task.bgSessionId, sanitized.state);
+          }
           const warning =
             'Recovered after server restart from checkpoint. Do NOT blindly repeat non-idempotent actions (external sends, deployments, deletes). Inspect existing files/state first and report any uncertain steps in your caveats.';
           const resumedRecord: BackgroundTaskRecord = {
@@ -735,6 +956,8 @@ export class BackgroundTaskManager {
     const runId = makeRunId();
     const now = this.now();
     const timeoutMs = Math.max(100, req.timeoutMs ?? this.defaultTimeoutMs);
+    const idleTimeoutMs = Math.max(20, req.idleTimeoutMs ?? this.defaultIdleTimeoutMs);
+    const toolTimeoutMs = Math.max(20, req.toolTimeoutMs ?? this.defaultToolTimeoutMs);
     const maxTurns = Math.max(1, req.maxTurns ?? this.defaultMaxTurns);
     const workingDir = `${this.workdirPrefix}/${taskId}`;
 
@@ -760,6 +983,8 @@ export class BackgroundTaskManager {
       modelTarget: req.modelTarget,
       maxTurns,
       timeoutMs,
+      idleTimeoutMs,
+      toolTimeoutMs,
       status: 'queued',
       createdAt: now,
       deadlineAt: now + timeoutMs,
@@ -793,6 +1018,133 @@ export class BackgroundTaskManager {
       description: record.description,
       workingDir,
       note: 'Task accepted and running asynchronously. Reply naturally in your own words without canned templates, and keep chatting normally while it runs.',
+    };
+  }
+
+  public async launchFromForeground(
+    req: BackgroundTaskPromoteRequest,
+  ): Promise<BackgroundTaskLaunchResult> {
+    await this.restore();
+
+    const activeForChat = this.getActiveCount(req.origin.sessionId);
+    if (activeForChat >= this.maxPerChat) {
+      return {
+        status: 'rejected',
+        error: `This chat already has ${activeForChat}/${this.maxPerChat} active background tasks.`,
+        note: 'Per-chat background task limit reached.',
+      };
+    }
+
+    const activeGlobal = this.getActiveCount();
+    if (activeGlobal >= this.maxGlobal) {
+      return {
+        status: 'rejected',
+        error: `Global background task capacity reached (${activeGlobal}/${this.maxGlobal}).`,
+        note: 'Global background task capacity reached.',
+      };
+    }
+
+    const taskId = makeTaskId();
+    const runId = makeRunId();
+    const bgSessionId = `bg:${taskId}`;
+    const now = this.now();
+    const timeoutMs = Math.max(100, req.timeoutMs ?? this.defaultTimeoutMs);
+    const idleTimeoutMs = Math.max(20, req.idleTimeoutMs ?? this.defaultIdleTimeoutMs);
+    const toolTimeoutMs = Math.max(20, req.toolTimeoutMs ?? this.defaultToolTimeoutMs);
+    const sanitized = sanitizeLoopStateForResume(
+      {
+        ...req.checkpointState,
+        sessionId: bgSessionId,
+      },
+      now,
+      '(Promoted from the foreground chat turn to finish in the background. Continue the task cleanly from here.)',
+    );
+    const baseTurns = sanitized.state.turnCount;
+    const maxTurns = baseTurns + Math.max(5, req.maxTurns ?? this.defaultMaxTurns);
+    const completedActions =
+      req.completedNonRepeatableActions ??
+      extractCompletedNonRepeatableActions(sanitized.state.messages);
+
+    const actionsListText =
+      completedActions.length > 0
+        ? `Already completed non-repeatable actions (DO NOT redo these):\n- ${completedActions.join('\n- ')}`
+        : 'Inspect existing checkpoint messages and files before acting so you do NOT redo completed non-repeatable actions.';
+
+    const nonIdempotentWarning = [
+      `Promoted from foreground chat turn (${req.promotionReason === 'steps' ? 'needed more steps' : 'needed more time'}).`,
+      actionsListText,
+      'Continue directly from the saved checkpoint and finish the user request.',
+    ].join('\n');
+
+    await this.engine.checkpointStore.save(bgSessionId, {
+      ...sanitized.state,
+      sessionId: bgSessionId,
+    });
+
+    const brief: BackgroundTaskBrief = {
+      goal: req.description.trim() || 'Continue foreground request',
+      requirements: req.prompt.trim() || req.description.trim(),
+      constraints: actionsListText,
+    };
+
+    const record: BackgroundTaskRecord = {
+      taskId,
+      runId,
+      bgSessionId,
+      workingDir: '.',
+      origin: req.origin,
+      description: req.description.trim() || brief.goal,
+      prompt: formatBriefPrompt(taskId, brief, req.prompt),
+      brief,
+      modelTarget: req.modelTarget,
+      maxTurns,
+      timeoutMs,
+      idleTimeoutMs,
+      toolTimeoutMs,
+      promotedFromForeground: true,
+      completedNonRepeatableActions: completedActions,
+      nonIdempotentWarning,
+      status: 'queued',
+      createdAt: now,
+      deadlineAt: now + timeoutMs,
+      turnsUsed: baseTurns,
+      progressNote:
+        req.partialSummary?.trim() ||
+        'Continued automatically in background from foreground checkpoint.',
+      summary: req.partialSummary?.trim() || undefined,
+      milestones: [],
+      mailbox: [
+        {
+          id: makeEntryId('promo'),
+          direction: 'core_to_worker',
+          kind: 'system',
+          text: nonIdempotentWarning,
+          ts: now,
+          deliveredAt: now,
+        },
+      ],
+      progressUpdatesSent: 0,
+      canContinue: true,
+      resumedCount: 1,
+      announceStatus: 'pending',
+    };
+
+    this.saveRecord(record, 'task_created');
+    await this.store.flush();
+    this.spawnWorker(
+      record,
+      req.memoryManager,
+      true,
+      `[Foreground Promotion Context]\n${nonIdempotentWarning}\nFinish the user's request cleanly from the existing checkpoint without repeating completed non-repeatable actions.`,
+    );
+
+    return {
+      status: 'accepted',
+      taskId,
+      runId,
+      description: record.description,
+      workingDir: record.workingDir,
+      note: 'Automatically promoted from foreground turn with checkpoint and completed-action guards.',
     };
   }
 
@@ -901,6 +1253,14 @@ export class BackgroundTaskManager {
     if (!checkpoint) {
       return { continued: false, reason: `Task "${taskId}" has no saved checkpoint to continue from.` };
     }
+    const sanitized = sanitizeLoopStateForResume(
+      checkpoint,
+      this.now(),
+      '(Task paused before completion. Continuing from checkpoint.)',
+    );
+    if (sanitized.changed) {
+      await this.engine.checkpointStore.save(existing.bgSessionId, sanitized.state);
+    }
 
     const activeForChat = this.getActiveCount(existing.origin.sessionId);
     if (activeForChat >= this.maxPerChat) {
@@ -918,7 +1278,7 @@ export class BackgroundTaskManager {
       finishedAt: undefined,
       error: undefined,
       canContinue: false,
-      maxTurns: Math.max(existing.turnsUsed + extraTurns, checkpoint.turnCount + extraTurns),
+      maxTurns: Math.max(existing.turnsUsed + extraTurns, sanitized.state.turnCount + extraTurns),
       timeoutMs: extraTimeoutMs,
       deadlineAt: ts + extraTimeoutMs,
       resumedCount: existing.resumedCount + 1,
@@ -1180,8 +1540,12 @@ export class BackgroundTaskManager {
   ): Promise<void> {
     const startedAt = this.now();
     const timeoutMs = initial.timeoutMs;
+    const idleTimeoutMs = initial.idleTimeoutMs ?? this.defaultIdleTimeoutMs;
+    const toolTimeoutMs = initial.toolTimeoutMs ?? this.defaultToolTimeoutMs;
     let current: BackgroundTaskRecord = {
       ...initial,
+      idleTimeoutMs,
+      toolTimeoutMs,
       status: 'running',
       startedAt: initial.startedAt ?? startedAt,
       deadlineAt: startedAt + timeoutMs,
@@ -1194,21 +1558,50 @@ export class BackgroundTaskManager {
       this.saveRecord(current, 'task_updated');
     };
 
-    let rejectTimeout: ((err: Error) => void) | undefined;
-    const timeoutErr = new Error(`Background task timed out after ${formatDurationShort(timeoutMs)}.`);
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      rejectTimeout = reject;
+    let rejectAbortWait: ((err: Error) => void) | undefined;
+    const idleErr = new Error(
+      `Background task stopped because the model stopped responding (idle timeout after ${formatDurationShort(idleTimeoutMs)}).`,
+    );
+    const ceilingErr = new Error(
+      `Background task paused at total ceiling (${formatDurationShort(timeoutMs)}). Partial progress saved and ready to continue.`,
+    );
+    const abortWaitPromise = new Promise<never>((_resolve, reject) => {
+      rejectAbortWait = reject;
     });
-    timeoutPromise.catch(() => undefined);
+    abortWaitPromise.catch(() => undefined);
 
-    const timer = setTimeout(() => {
+    const ceilingTimer = setTimeout(() => {
       if (!handle.cancelReason) {
-        handle.cancelReason = 'timed_out';
-        handle.controller.abort(timeoutErr);
-        rejectTimeout?.(timeoutErr);
+        handle.cancelReason = 'paused_ceiling';
+        handle.controller.abort(ceilingErr);
+        rejectAbortWait?.(ceilingErr);
       }
     }, timeoutMs);
-    timer.unref?.();
+    ceilingTimer.unref?.();
+
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let inToolBatch = false;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+
+    const armIdleTimer = (): void => {
+      clearIdleTimer();
+      if (handle.cancelReason || inToolBatch) return;
+      idleTimer = setTimeout(() => {
+        if (!handle.cancelReason && !inToolBatch) {
+          handle.cancelReason = 'idle_timeout';
+          handle.controller.abort(idleErr);
+          rejectAbortWait?.(idleErr);
+        }
+      }, idleTimeoutMs);
+    };
+
+    armIdleTimer();
 
     const recentActions: string[] = [];
     let lastProgressSentAt = startedAt;
@@ -1295,7 +1688,7 @@ export class BackgroundTaskManager {
         });
       }
 
-      const taskEnv = await this.createTaskEnvironment(initial.workingDir);
+      const taskEnv = await this.createTaskEnvironment(initial);
       const workerTools = this.buildWorkerTools(
         initial.taskId,
         () => current,
@@ -1323,6 +1716,7 @@ export class BackgroundTaskManager {
             fallbackModel: fallbackModelTarget,
             maxTransientRetries,
             maxTurns: initial.maxTurns,
+            toolTimeoutMs,
             signal: handle.controller.signal,
             env: taskEnv,
             memoryManager,
@@ -1338,6 +1732,7 @@ export class BackgroundTaskManager {
             fallbackModel: fallbackModelTarget,
             maxTransientRetries,
             maxTurns: initial.maxTurns,
+            toolTimeoutMs,
             signal: handle.controller.signal,
             env: taskEnv,
             memoryManager,
@@ -1360,17 +1755,22 @@ export class BackgroundTaskManager {
       let finalText = '';
       let terminalReason: string | undefined;
       let terminalError: string | undefined;
+      let terminalState: LoopState | undefined;
 
       while (true) {
-        const next = await Promise.race([generator.next(), timeoutPromise]);
+        const next = await Promise.race([generator.next(), abortWaitPromise]);
         if (next.done) {
           finalText = next.value.finalText;
           terminalReason = next.value.reason;
           terminalError = next.value.error;
+          terminalState = next.value.state;
+          clearIdleTimer();
           break;
         }
         const ev: LoopEvent = next.value;
         if (ev.type === 'turn_start') {
+          inToolBatch = false;
+          armIdleTimer();
           // Mark any directives drained by SteeringGate as delivered in persisted mailbox.
           const consumed = new Set(handle.steeringGate.getConsumedIds());
           const updatedMailbox = current.mailbox.map((m) =>
@@ -1384,7 +1784,28 @@ export class BackgroundTaskManager {
               ? `${current.latestMilestone.stage} (step ${ev.turnCount})`
               : `Step ${ev.turnCount} in progress`,
           });
+        } else if (ev.type === 'tool_batch_start') {
+          // orchestrator.ts enforces per-tool inactivity timeout via toolTimeoutMs.
+          inToolBatch = true;
+          clearIdleTimer();
+        } else if (ev.type === 'tool_progress') {
+          updateCurrent({
+            ...current,
+            currentAction: ev.message,
+            progressNote: `Step ${ev.turnCount}: ${ev.message}`,
+          });
+        } else if (
+          ev.type === 'model_chunk' ||
+          ev.type === 'compaction' ||
+          ev.type === 'recovery' ||
+          ev.type === 'subagent_start' ||
+          ev.type === 'subagent_event' ||
+          ev.type === 'subagent_complete' ||
+          ev.type === 'checkpoint_saved'
+        ) {
+          armIdleTimer();
         } else if (ev.type === 'tool_result') {
+          armIdleTimer();
           const action = describeToolAction(ev.call.name);
           if (recentActions[recentActions.length - 1] !== action) {
             recentActions.push(action);
@@ -1405,10 +1826,11 @@ export class BackgroundTaskManager {
       }
 
       const finishedAt = this.now();
-      const timedOut = handle.cancelReason === 'timed_out';
-      const hitMaxTurns = !timedOut && terminalReason === 'max_turns';
-      const failed = !timedOut && (terminalReason === 'error' || terminalReason === 'budget_exceeded');
-      const finalStatus: BackgroundTaskStatus = timedOut
+      const idleTimedOut = handle.cancelReason === 'idle_timeout';
+      const hitCeiling = handle.cancelReason === 'paused_ceiling';
+      const hitMaxTurns = !idleTimedOut && (hitCeiling || terminalReason === 'max_turns');
+      const failed = !idleTimedOut && !hitMaxTurns && (terminalReason === 'error' || terminalReason === 'budget_exceeded');
+      const finalStatus: BackgroundTaskStatus = idleTimedOut
         ? 'timed_out'
         : hitMaxTurns
           ? 'paused_limit'
@@ -1416,11 +1838,34 @@ export class BackgroundTaskManager {
             ? 'failed'
             : 'completed';
 
+      let checkpointForSummary =
+        terminalState ?? (await this.engine.checkpointStore.load(initial.bgSessionId).catch(() => null));
+      if ((hitMaxTurns || idleTimedOut) && checkpointForSummary) {
+        const sanitized = sanitizeLoopStateForResume(
+          checkpointForSummary,
+          finishedAt,
+          '(Task paused before completion. Ready to continue on request.)',
+        );
+        if (sanitized.changed) {
+          checkpointForSummary = sanitized.state;
+          await this.engine.checkpointStore.save(initial.bgSessionId, sanitized.state);
+        }
+      }
+
       const reportedFiles = extractReportedFiles(finalText);
-      const resultSummary = finalText.trim() || undefined;
+      const resultSummary = extractPartialResultsSummary({
+        finalText,
+        checkpoint: checkpointForSummary,
+        record: current,
+        recentActions,
+      });
       const caveats =
         current.nonIdempotentWarning ||
-        (hitMaxTurns ? `Reached step limit (${initial.maxTurns} steps). Partial progress saved; you can continue.` : undefined);
+        (hitCeiling
+          ? `Paused cleanly at total time ceiling (${formatDurationShort(timeoutMs)}). Partial progress saved; ask me to continue anytime.`
+          : hitMaxTurns
+            ? `Paused cleanly after reaching step budget (${initial.maxTurns} steps). Partial progress saved; ask me to continue anytime.`
+            : undefined);
 
       updateCurrent({
         ...current,
@@ -1428,20 +1873,22 @@ export class BackgroundTaskManager {
         finishedAt,
         currentAction: undefined,
         pendingQuestion: undefined,
-        canContinue: timedOut || hitMaxTurns || failed,
+        canContinue: idleTimedOut || hitMaxTurns || failed,
         progressNote:
           finalStatus === 'completed'
             ? 'Finished.'
             : finalStatus === 'paused_limit'
-              ? `Reached step limit (${initial.maxTurns}). Ready to continue.`
+              ? hitCeiling
+                ? `Paused at ceiling (${formatDurationShort(timeoutMs)}). Partial progress saved; ready to continue.`
+                : `Paused at step budget (${initial.maxTurns}). Partial progress saved; ready to continue.`
               : finalStatus === 'timed_out'
-                ? `Timed out after ${formatDurationShort(timeoutMs)}.`
+                ? `Stopped after model idle timeout (${formatDurationShort(idleTimeoutMs)}).`
                 : terminalError || 'Failed before finishing.',
         summary: resultSummary,
         caveats,
         error:
           finalStatus === 'timed_out'
-            ? `Timed out after ${formatDurationShort(timeoutMs)}.`
+            ? idleErr.message
             : failed
               ? terminalError || 'Task encountered an error.'
               : undefined,
@@ -1480,28 +1927,61 @@ export class BackgroundTaskManager {
     };
 
     try {
-      await Promise.race([runBody(), timeoutPromise]);
+      await Promise.race([runBody(), abortWaitPromise]);
     } catch (err) {
       if (handle.cancelReason === 'canceled') {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      const isTimeout = handle.cancelReason === 'timed_out' || err === timeoutErr;
+      const isIdleTimeout = handle.cancelReason === 'idle_timeout' || err === idleErr;
+      const isCeilingPause = handle.cancelReason === 'paused_ceiling' || err === ceilingErr;
+      const loadedCheckpoint = await this.engine.checkpointStore.load(initial.bgSessionId).catch(() => null);
+      if ((isIdleTimeout || isCeilingPause) && loadedCheckpoint) {
+        const sanitized = sanitizeLoopStateForResume(
+          loadedCheckpoint,
+          this.now(),
+          '(Task paused before completion. Ready to continue on request.)',
+        );
+        if (sanitized.changed) {
+          await this.engine.checkpointStore.save(initial.bgSessionId, sanitized.state);
+        }
+      }
+      const partialSummary = extractPartialResultsSummary({
+        finalText: '',
+        checkpoint: loadedCheckpoint,
+        record: current,
+        recentActions,
+      });
+      const nextStatus: BackgroundTaskStatus = isCeilingPause
+        ? 'paused_limit'
+        : isIdleTimeout
+          ? 'timed_out'
+          : 'failed';
+      const note = isCeilingPause
+        ? `Paused at ceiling (${formatDurationShort(timeoutMs)}). Partial progress saved; ready to continue.`
+        : isIdleTimeout
+          ? `Stopped because the model stopped responding (idle timeout after ${formatDurationShort(idleTimeoutMs)}).`
+          : message;
+
       updateCurrent({
         ...current,
-        status: isTimeout ? 'timed_out' : 'failed',
+        status: nextStatus,
         finishedAt: this.now(),
         currentAction: undefined,
         canContinue: true,
-        progressNote: isTimeout ? `Timed out after ${formatDurationShort(timeoutMs)}.` : message,
-        error: message,
+        summary: partialSummary ?? current.summary,
+        progressNote: note,
+        error: isCeilingPause ? undefined : message,
+        caveats: isCeilingPause
+          ? `Paused cleanly at ceiling (${formatDurationShort(timeoutMs)}). Partial progress saved; ask me to continue anytime.`
+          : current.caveats,
         mailbox: appendCapped(
           current.mailbox,
           {
             id: makeEntryId('err'),
             direction: 'worker_to_core',
             kind: 'result',
-            text: message,
+            text: partialSummary ?? note,
             ts: this.now(),
           },
           MAX_MAILBOX_PER_TASK,
@@ -1511,7 +1991,7 @@ export class BackgroundTaskManager {
       const announce = await deliverInternal({
         kind: 'settled',
         task: current,
-        summary: message,
+        summary: partialSummary ?? note,
         createdFilePaths: [],
       }).catch((announceErr) => ({
         status: 'failed' as const,
@@ -1525,245 +2005,10 @@ export class BackgroundTaskManager {
         announceDetail: announce.detail,
       });
     } finally {
-      clearTimeout(timer);
+      clearTimeout(ceilingTimer);
+      clearIdleTimer();
       handle.steeringGate.close();
       await this.store.flush();
     }
   }
-}
-
-export function createBackgroundTaskTools(params: {
-  readonly manager: BackgroundTaskManager;
-  readonly origin: BackgroundTaskOrigin;
-  readonly memoryManager?: MemoryManager;
-}): AgentTool[] {
-  const startTool: AgentTool<{
-    goal: string;
-    requirements: string;
-    constraints?: string;
-    acceptance_criteria?: string;
-    recent_context?: string;
-    max_turns?: number;
-    timeout_minutes?: number;
-  }> = {
-    name: 'start_background_task',
-    description:
-      'Hand off a large, multi-step, or time-consuming request (>30s, building, deep research) to a Background Worker Agent. Returns immediately with `{ status: "accepted", taskId, runId }` or `{ status: "rejected" }`. NEVER claim a task started unless this returned accepted. Reply naturally in your own words once accepted.',
-    isReadOnly: false,
-    isConcurrencySafe: () => true,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        goal: {
-          type: 'string',
-          description: 'Concise 3-12 word summary of the task outcome.',
-        },
-        requirements: {
-          type: 'string',
-          description: 'Full requirements faithfully preserving the user\'s own words.',
-        },
-        constraints: {
-          type: 'string',
-          description: 'Optional constraints, preferences, or things to avoid.',
-        },
-        acceptance_criteria: {
-          type: 'string',
-          description: 'Optional checklist for verifying the task is truly complete.',
-        },
-        recent_context: {
-          type: 'string',
-          description: 'Optional relevant recent turns from THIS originating chat only (never other chats).',
-        },
-        max_turns: {
-          type: 'integer',
-          minimum: 5,
-          description: 'Optional step budget for the background worker (default 60).',
-        },
-        timeout_minutes: {
-          type: 'integer',
-          minimum: 1,
-          description: 'Optional wall-clock timeout in minutes (default 120; multi-hour supported).',
-        },
-      },
-      required: ['goal', 'requirements'],
-      additionalProperties: false,
-    },
-    async execute(input): Promise<ToolExecutionResult> {
-      const result = await params.manager.launch({
-        origin: params.origin,
-        description: input.goal,
-        prompt: input.requirements,
-        brief: {
-          goal: input.goal,
-          requirements: input.requirements,
-          constraints: input.constraints,
-          acceptanceCriteria: input.acceptance_criteria,
-          recentContext: input.recent_context,
-        },
-        maxTurns: input.max_turns,
-        timeoutMs: input.timeout_minutes ? input.timeout_minutes * 60_000 : undefined,
-        memoryManager: params.memoryManager,
-      });
-
-      return {
-        content: JSON.stringify(result),
-        isError: result.status === 'rejected',
-        data: result,
-      };
-    },
-  };
-
-  const sendToTaskTool: AgentTool<{ task_id: string; message: string }> = {
-    name: 'send_to_task',
-    description:
-      'Send added requirements, changes, corrections, or answers to a running background task belonging to this chat. Delivered safely between tool batches without interrupting or restarting the current step.',
-    isReadOnly: false,
-    isConcurrencySafe: () => true,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string', description: 'Task ID (for example "task-a1b2").' },
-        message: { type: 'string', description: 'Requirement update, answer, or instruction for the worker.' },
-      },
-      required: ['task_id', 'message'],
-      additionalProperties: false,
-    },
-    async execute(input): Promise<ToolExecutionResult> {
-      const res = await params.manager.sendToTask(String(input.task_id ?? '').trim(), String(input.message ?? ''), {
-        sessionId: params.origin.sessionId,
-      });
-      return {
-        content: res.reason,
-        isError: !res.sent,
-        data: res,
-      };
-    },
-  };
-
-  const getStatusTool: AgentTool<{ task_id?: string }> = {
-    name: 'get_task_status',
-    description:
-      'Read live status, latest progress report, recent milestones, elapsed time, and pending questions directly from the store (instant, zero pause to the worker). Scoped strictly to this chat.',
-    isReadOnly: true,
-    isConcurrencySafe: () => true,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string', description: 'Optional specific taskId. Omit to inspect all recent tasks for this chat.' },
-      },
-      additionalProperties: false,
-    },
-    async execute(input): Promise<ToolExecutionResult> {
-      await params.manager.restore();
-      const now = Date.now();
-      const formatTask = (t: BackgroundTaskRecord) => ({
-        taskId: t.taskId,
-        status: t.status,
-        goal: t.brief.goal,
-        elapsed: formatDurationShort((t.finishedAt ?? now) - (t.startedAt ?? t.createdAt)),
-        turnsUsed: t.turnsUsed,
-        currentAction: t.currentAction,
-        latestMilestone: t.latestMilestone,
-        recentMilestones: t.milestones.slice(-5),
-        pendingQuestion: t.pendingQuestion,
-        workingDir: t.workingDir,
-        summary: t.summary?.slice(0, 600),
-        caveats: t.caveats,
-        error: t.error,
-        canContinue: t.canContinue,
-        recentMailbox: t.mailbox.slice(-6).map((m) => ({
-          direction: m.direction,
-          kind: m.kind,
-          text: m.text.slice(0, 300),
-          ts: m.ts,
-          delivered: Boolean(m.deliveredAt),
-        })),
-      });
-
-      if (input.task_id && input.task_id.trim()) {
-        const task = params.manager.getTask(input.task_id.trim(), { sessionId: params.origin.sessionId });
-        if (!task) {
-          return {
-            content: `No task "${input.task_id.trim()}" found for this chat.`,
-            isError: true,
-          };
-        }
-        const data = formatTask(task);
-        return { content: JSON.stringify(data), isError: false, data };
-      }
-
-      const tasks = params.manager.listTasks({ sessionId: params.origin.sessionId }).slice(0, 15).map(formatTask);
-      return {
-        content: tasks.length === 0 ? 'No background tasks exist for this chat.' : JSON.stringify(tasks),
-        isError: false,
-        data: tasks,
-      };
-    },
-  };
-
-  const listTool: AgentTool<Record<string, never>> = {
-    name: 'list_background_tasks',
-    description:
-      'List active and recent background tasks scoped strictly to this chat, including elapsed time, step count, and current progress note.',
-    isReadOnly: true,
-    isConcurrencySafe: () => true,
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
-    async execute(): Promise<ToolExecutionResult> {
-      await params.manager.restore();
-      const tasks = params.manager.listTasks({ sessionId: params.origin.sessionId }).slice(0, 15);
-      const now = Date.now();
-      const summary = tasks.map((t) => ({
-        taskId: t.taskId,
-        status: t.status,
-        description: t.description,
-        turnsUsed: t.turnsUsed,
-        elapsed: formatDurationShort((t.finishedAt ?? now) - (t.startedAt ?? t.createdAt)),
-        progress: t.latestMilestone
-          ? `${t.latestMilestone.stage}: ${t.latestMilestone.doingNow}`
-          : t.currentAction || t.progressNote || t.summary?.slice(0, 180) || t.error || '',
-      }));
-      return {
-        content:
-          summary.length === 0
-            ? 'No background tasks exist for this chat.'
-            : JSON.stringify(summary),
-        isError: false,
-        data: summary,
-      };
-    },
-  };
-
-  const stopTool: AgentTool<{ task_id: string }> = {
-    name: 'stop_background_task',
-    description: 'Cancel a running or queued background task belonging to this chat by its taskId (e.g. "task-a1b2").',
-    isReadOnly: false,
-    isConcurrencySafe: () => true,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: {
-          type: 'string',
-          description: 'Task ID to cancel (for example "task-a1b2").',
-        },
-      },
-      required: ['task_id'],
-      additionalProperties: false,
-    },
-    async execute(input): Promise<ToolExecutionResult> {
-      const result = await params.manager.stopTask(input.task_id.trim(), {
-        sessionId: params.origin.sessionId,
-      });
-      return {
-        content: result.reason,
-        isError: !result.stopped,
-        data: result,
-      };
-    },
-  };
-
-  return [startTool, sendToTaskTool, getStatusTool, listTool, stopTool];
 }

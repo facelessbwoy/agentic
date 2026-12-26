@@ -16,7 +16,7 @@ export const DEFAULT_INBOUND_DEBOUNCE_MS = 800;
 export const DEFAULT_INBOUND_MAX_WAIT_MS = 8_000;
 export const DEFAULT_INBOUND_MAX_TRACKED_KEYS = 2_048;
 
-const CONTROL_COMMAND_REGEX = /^\/(?:stop|reset|new|status|tasks|clear|help)(?:\s|$)/i;
+const CONTROL_COMMAND_REGEX = /^(?:@[\w.-]+\s+)?\/(?:stop|reset|new|status|tasks|continue|activation|clear|help)(?:\s|$)/i;
 
 export function isInboundControlCommand(text: string | undefined): boolean {
   if (!text) return false;

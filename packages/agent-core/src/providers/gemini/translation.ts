@@ -6,7 +6,10 @@
  * - Emits `generationConfig.thinkingConfig` only when `capabilities.reasoning === true`.
  */
 
-import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
+import {
+  formatImageUnsupportedModelReminder,
+  formatMediaUnsupportedModelReminder,
+} from '../../prompts/attachments.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
   LLMStreamParams,
@@ -111,6 +114,7 @@ export type GeminiPart =
 export interface GeminiTranslationOptions {
   readonly visionEnabled?: boolean;
   readonly pdfEnabled?: boolean;
+  readonly mediaEnabled?: boolean;
 }
 
 export interface GeminiContent {
@@ -156,6 +160,7 @@ export function translateMessagesToGemini(
 } {
   const visionEnabled = options.visionEnabled !== false;
   const pdfEnabled = options.pdfEnabled !== false;
+  const mediaEnabled = options.mediaEnabled !== false;
   const systemTexts: string[] = [];
   const contents: GeminiContent[] = [];
 
@@ -267,6 +272,22 @@ export function translateMessagesToGemini(
         } else {
           userParts.push({
             text: `[PDF document omitted — native PDF input disabled: ${b.filename ?? b.path ?? 'document.pdf'}${b.pageCount ? ` (${b.pageCount} pages)` : ''}]`,
+          });
+        }
+      } else if (b.type === 'media') {
+        if (mediaEnabled && b.data) {
+          const cleanMime = b.mimeType.split(';')[0]?.trim().toLowerCase() || b.mimeType;
+          userParts.push({ inlineData: { mimeType: cleanMime, data: b.data } });
+        } else {
+          userParts.push({
+            text: formatMediaUnsupportedModelReminder({
+              mediaKind: b.mediaKind,
+              label: b.label ?? b.filename ?? b.path ?? b.mediaKind,
+              path: b.path,
+              mimeType: b.mimeType,
+              ptt: b.ptt,
+              ephemeral: b.ephemeral,
+            }),
           });
         }
       }

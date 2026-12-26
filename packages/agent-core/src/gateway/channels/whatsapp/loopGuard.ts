@@ -7,7 +7,7 @@
  * admitted.
  */
 
-const DEFAULT_MAX_TRACKED_IDS = 2_000;
+const DEFAULT_MAX_TRACKED_IDS = 5_000;
 
 export function normalizeJidDigits(jidOrPhone: string): string {
   const base = jidOrPhone.split('@')[0]?.split(':')[0] ?? jidOrPhone;
@@ -21,6 +21,7 @@ export function isGroupJid(remoteJid: string): boolean {
 export function isBroadcastJid(remoteJid: string): boolean {
   return (
     remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@status') ||
     remoteJid.endsWith('@broadcast') ||
     remoteJid.endsWith('@newsletter')
   );
@@ -42,7 +43,11 @@ export function isSelfChatJid(params: {
   return candidates.some((c) => (owner && c === owner) || (lid && c === lid));
 }
 
-const OUTBOUND_TEXT_ECHO_TTL_MS = 10_000;
+const OUTBOUND_TEXT_ECHO_TTL_MS = 20 * 60_000;
+
+function normalizeEchoText(raw?: string | null): string {
+  return raw ? raw.replace(/\s+/g, ' ').trim() : '';
+}
 
 export class SentMessageLoopGuard {
   private readonly sentIds = new Set<string>();
@@ -66,11 +71,11 @@ export class SentMessageLoopGuard {
   }
 
   public recordOutboundText(chatId: string, text: string, now = Date.now()): void {
-    const trimmed = text.trim();
+    const trimmed = normalizeEchoText(text);
     if (!trimmed) return;
     const key = `${chatId}::${trimmed}`;
     this.recentOutboundTexts.set(key, now);
-    if (this.recentOutboundTexts.size > 200) {
+    if (this.recentOutboundTexts.size > 400) {
       for (const [k, ts] of this.recentOutboundTexts.entries()) {
         if (now - ts > OUTBOUND_TEXT_ECHO_TTL_MS) {
           this.recentOutboundTexts.delete(k);
@@ -86,7 +91,7 @@ export class SentMessageLoopGuard {
   }
 
   public wasRecentOutboundText(chatId: string, text?: string | null, now = Date.now()): boolean {
-    const trimmed = text?.trim();
+    const trimmed = normalizeEchoText(text);
     if (!trimmed) return false;
     const key = `${chatId}::${trimmed}`;
     const ts = this.recentOutboundTexts.get(key);

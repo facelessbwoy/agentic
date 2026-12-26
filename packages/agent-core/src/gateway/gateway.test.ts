@@ -522,7 +522,7 @@ test('WhatsAppChannelAdapter: formats XXXX-XXXX pairing codes, blocks outbound e
     assert.equal(qrWa.getStatus().pairingCode, undefined);
     await qrWa.stop();
   } finally {
-    await rm(stateRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -903,7 +903,7 @@ test('AgentGateway never attaches .agent-state internal files and WhatsApp resol
     assert.equal(sentPayloads[0]!.payload.document, undefined);
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1031,7 +1031,7 @@ test('AgentGateway injects WHATSAPP_FORMATTING_PROMPT for WhatsApp turns and san
     assert.equal(sentPayloads[0]!.payload.text, '*Summary*\n*Done* with E = mc²');
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1087,6 +1087,8 @@ test('WhatsApp group separation: mention/reply gating, group+sender allowlist, s
     await pairing.setDmPolicy('whatsapp', 'allowlist');
     await pairing.addToAllowlist('whatsapp', '+256700111222');
     await pairing.addToAllowlist('whatsapp', '+256700333444');
+    await pairing.addToGroupAllowlist('whatsapp', '+256700111222');
+    await pairing.addToGroupAllowlist('whatsapp', '+256700333444');
     // Group starts NOT allowlisted; should be recorded in observedGroups silently.
 
     const gateway = new AgentGateway({ engine, pairing });
@@ -1293,7 +1295,7 @@ test('WhatsApp group separation: mention/reply gating, group+sender allowlist, s
 
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1515,7 +1517,7 @@ test('WhatsApp agentName persists in whatsapp-meta.json, updates botUsername and
     await wa2.restoreIfLinked();
     assert.equal(wa2.getStatus().botUsername, 'Nova');
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1725,6 +1727,7 @@ test('WhatsApp syncs full chat history, seeds DM on first message, surfaces shar
     await pairing.setDmPolicy('whatsapp', 'allowlist');
     await pairing.addToAllowlist('whatsapp', '+256787400229');
     await pairing.addToAllowlist('whatsapp', '+256700999888');
+    await pairing.addToGroupAllowlist('whatsapp', '+256787400229');
     await pairing.setGroupPolicy('whatsapp', 'allowlist');
     await pairing.allowGroup('whatsapp', '120363415676974514@g.us', 'G.O.A.Ts');
 
@@ -1968,7 +1971,7 @@ test('WhatsApp syncs full chat history, seeds DM on first message, surfaces shar
 
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2019,6 +2022,7 @@ test('WhatsApp group mentions: resolves observed group by name, @lid via groupMe
     assert.equal(allowedByName, true);
     await pairing.setDmPolicy('whatsapp', 'open');
     await pairing.setGroupPolicy('whatsapp', 'allowlist');
+    await pairing.addToGroupAllowlist('whatsapp', '+256700555666');
 
     const gateway = new AgentGateway({ engine, pairing });
     const handlers: Record<string, ((arg: unknown) => void)[]> = {};
@@ -2116,7 +2120,7 @@ test('WhatsApp group mentions: resolves observed group by name, @lid via groupMe
 
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2286,6 +2290,7 @@ test('WhatsApp cross-chat group transcripts: on-demand tool retrieval by date/ra
     const pairing = new PairingStore(stateEnv);
     await pairing.setDmPolicy('whatsapp', 'allowlist');
     await pairing.addToAllowlist('whatsapp', '+256787400229');
+    await pairing.addToGroupAllowlist('whatsapp', '+256787400229');
     await pairing.setGroupPolicy('whatsapp', 'allowlist');
     await pairing.allowGroup('whatsapp', '120363000001@g.us', 'Group A');
 
@@ -2506,7 +2511,7 @@ test('WhatsApp cross-chat group transcripts: on-demand tool retrieval by date/ra
 
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2747,7 +2752,7 @@ test('WhatsAppChannelAdapter debounces DM bursts into one turn and chains group 
 
     await wa.stop();
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

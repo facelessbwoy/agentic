@@ -9,7 +9,9 @@
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "NODE_ENV=production tsx server.ts",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "typecheck": "npm --prefix packages/agent-core run typecheck && npm --prefix packages/platform/web run typecheck && tsc --noEmit",
+    "test": "npm --prefix packages/agent-core test && npm --prefix packages/platform/web test"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

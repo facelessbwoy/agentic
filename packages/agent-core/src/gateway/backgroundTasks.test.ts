@@ -320,6 +320,7 @@ test('BackgroundTaskManager enforces per-chat cap, returns accepted immediately,
 
 test('Background task tools, debouncer, and WhatsApp prompt enforce LLM-driven plain-text updates', async () => {
   assert.equal(isInboundControlCommand('/tasks'), true);
+  assert.equal(isInboundControlCommand('/continue'), true);
   assert.equal(isInboundControlCommand('/stop task-ab12'), true);
 
   const engine = createStubEngine(async function* (params) {
@@ -349,6 +350,7 @@ test('Background task tools, debouncer, and WhatsApp prompt enforce LLM-driven p
       'send_to_task',
       'get_task_status',
       'list_background_tasks',
+      'continue_background_task',
       'stop_background_task',
     ],
   );

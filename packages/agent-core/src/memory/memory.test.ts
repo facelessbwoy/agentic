@@ -88,6 +88,26 @@ test('tokenEstimator estimates canonical messages, tool definitions, and base64 
     systemPrompt: 'System instructions.',
     messages: [
       createTextMessage('user', `Inspect this screenshot: ${base64Image}`),
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'media',
+            mediaKind: 'audio',
+            mimeType: 'audio/ogg',
+            data: 'AAAA',
+            filename: 'voice-note.ogg',
+            ptt: true,
+          },
+          {
+            type: 'media',
+            mediaKind: 'video',
+            mimeType: 'video/mp4',
+            data: 'BBBB',
+            filename: 'clip.mp4',
+          },
+        ],
+      },
       makeToolMessage('t1', 'read', 'x'.repeat(400)),
     ],
     tools: [
@@ -99,7 +119,7 @@ test('tokenEstimator estimates canonical messages, tool definitions, and base64 
       },
     ],
   });
-  assert.ok(tokens >= IMAGE_PLACEHOLDER_TOKENS + 100);
+  assert.ok(tokens >= IMAGE_PLACEHOLDER_TOKENS * 4 + 100);
 });
 
 test('microCompact clears stale role:"tool" payloads without mutating inputs or breaking role separation', () => {

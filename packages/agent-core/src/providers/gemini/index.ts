@@ -105,6 +105,7 @@ export class GeminiProvider implements CatalogCapableProvider {
     const body = buildGeminiRequestBody(params, reasoningEnabled, {
       visionEnabled,
       pdfEnabled: true,
+      mediaEnabled: true,
     });
     const url = `${this.getBaseUrl(params.config.baseUrl)}/${version}/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`;
 

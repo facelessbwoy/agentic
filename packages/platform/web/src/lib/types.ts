@@ -170,6 +170,8 @@ export type ChannelId = 'whatsapp' | 'telegram' | 'discord' | 'webhook' | (strin
 export type ChannelConnectionState = 'disconnected' | 'pairing' | 'connecting' | 'connected' | 'error';
 export type DmPolicy = 'pairing' | 'allowlist' | 'open';
 export type GroupPolicy = 'allowlist' | 'open' | 'disabled';
+export type GroupActivation = 'mention' | 'always';
+export type StatusReactionMode = 'off' | 'ack' | 'status';
 
 export interface ChannelStatusSnapshot {
   channelId: ChannelId;
@@ -186,6 +188,8 @@ export interface ChannelStatusSnapshot {
   dmPolicy: DmPolicy;
   configured: boolean;
   maskedConfig?: Record<string, string>;
+  statusReactions?: StatusReactionMode;
+  progressDrafts?: boolean;
 }
 
 export interface PairingRequest {
@@ -203,6 +207,7 @@ export interface AllowedGroupEntry {
   chatId: string;
   name?: string;
   addedAt: number;
+  activation?: GroupActivation;
 }
 
 export interface ObservedGroupEntry {
@@ -219,6 +224,8 @@ export interface ChannelPairingSummary {
   allowFrom: string[];
   pendingCount: number;
   groupPolicy: GroupPolicy;
+  groupActivation: GroupActivation;
+  groupAllowFrom: string[];
   allowedGroups: AllowedGroupEntry[];
   observedGroups: ObservedGroupEntry[];
 }
@@ -334,6 +341,10 @@ export interface BackgroundTaskRecord {
   deadlineAt: number;
   turnsUsed: number;
   maxTurns?: number;
+  idleTimeoutMs?: number;
+  toolTimeoutMs?: number;
+  promotedFromForeground?: boolean;
+  completedNonRepeatableActions?: string[];
   currentAction?: string;
   progressNote?: string;
   latestMilestone?: BackgroundTaskMilestone;

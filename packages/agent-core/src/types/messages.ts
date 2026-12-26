@@ -49,6 +49,19 @@ export interface DocumentContentBlock {
   readonly path?: string;
 }
 
+export interface MediaContentBlock {
+  readonly type: 'media';
+  readonly mediaKind: 'audio' | 'video';
+  readonly mimeType: string;
+  readonly data: string;
+  readonly filename?: string;
+  readonly ptt?: boolean;
+  readonly label?: string;
+  readonly path?: string;
+  /** True for view-once or ephemeral media that must never be persisted to disk or checkpoints. */
+  readonly ephemeral?: boolean;
+}
+
 export interface ToolResultBlock {
   readonly type: 'tool_result';
   readonly toolUseId: string;
@@ -64,6 +77,7 @@ export type ContentBlock =
   | ThinkingBlock
   | ImageContentBlock
   | DocumentContentBlock
+  | MediaContentBlock
   | ToolUseBlock
   | ToolResultBlock;
 

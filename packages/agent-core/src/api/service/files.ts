@@ -6,8 +6,12 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  formatFileSize,
+  formatMediaUnsupportedModelReminder,
   formatNotebookCellsPreview,
   normalizeAttachmentToBlocks,
+  renderSafeFileContextBlock,
+  sanitizeUntrustedDisplayName,
   wrapInSystemReminder,
 } from '../../prompts/attachments.js';
 import {
@@ -27,6 +31,7 @@ import {
   MAX_INPUT_IMAGE_BYTES,
   processImageForModel,
 } from '../../utils/imageProcessor.js';
+import { extractOfficeTextInWorker } from '../../utils/documentWorker.js';
 import {
   detectMagicSignature,
   isValidUtf8Text,
@@ -47,6 +52,8 @@ export const MAX_ARCHIVE_FILES = 1_000;
 export const MAX_ARCHIVE_CD_ENTRIES = 5_000;
 export const MAX_EXTRACTED_BYTES = 25 * 1024 * 1024;
 export const MAX_UPLOAD_REQUEST_BYTES = 28 * 1024 * 1024;
+export const DEFAULT_CHANNEL_MEDIA_MAX_MB = 50;
+export const DEFAULT_INLINE_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 
 const IMAGE_EXT_MIME: Readonly<Record<string, ImageMediaType>> = {
   '.png': 'image/png',
@@ -55,6 +62,18 @@ const IMAGE_EXT_MIME: Readonly<Record<string, ImageMediaType>> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
 };
+
+const IMAGE_MIME_EXT: Readonly<Record<ImageMediaType, string>> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+
+const OFFICE_OPENXML_EXTS = new Set(['.docx', '.xlsx', '.pptx', '.odt', '.ods', '.odp']);
+const LEGACY_OFFICE_EXTS = new Set(['.doc', '.xls', '.ppt']);
+const CFBF_HEADER = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const;
+const CHANNEL_EXTRA_TEXT_EXTS = new Set(['.htm', '.vcf', '.ics', '.ini', '.toml', '.sh']);
 
 const TEXT_EXTENSIONS = new Set([
   '.txt',
@@ -80,7 +99,7 @@ const TEXT_EXTENSIONS = new Set([
 ]);
 
 const DISALLOWED_AUDIO_EXTS = new Set([
-  '.mp3', '.wav', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac', '.aiff', '.mid', '.midi', '.wma',
+  '.mp3', '.wav', '.ogg', '.oga', '.opus', '.m4a', '.m4b', '.aac', '.flac', '.aiff', '.mid', '.midi', '.wma', '.amr', '.weba',
 ]);
 const DISALLOWED_VIDEO_EXTS = new Set([
   '.mp4', '.mov', '.avi', '.webm', '.mkv', '.flv', '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg',
@@ -136,9 +155,59 @@ export function sanitizeFilename(raw: string): string {
   return result.length > 0 ? result : 'upload.bin';
 }
 
-export function validateNotDisallowed(filename: string, mimeType: string): void {
+function isLegacyOfficeCfbfBuffer(buf: Uint8Array, ext: string): boolean {
+  if (!LEGACY_OFFICE_EXTS.has(ext) || buf.byteLength < CFBF_HEADER.length) return false;
+  for (let i = 0; i < CFBF_HEADER.length; i++) {
+    if (buf[i] !== CFBF_HEADER[i]) return false;
+  }
+  return true;
+}
+
+function replaceStoredExtension(storedName: string, newExt: string): string {
+  const dot = storedName.lastIndexOf('.');
+  const stem = dot > 0 ? storedName.slice(0, dot) : storedName;
+  return `${stem}${newExt}`;
+}
+
+function resolveCanonicalAudioMime(ext: string, declaredMime: string, label?: string): string {
+  const cleanDeclared = declaredMime.split(';')[0]?.trim().toLowerCase() || '';
+  if (cleanDeclared.startsWith('audio/')) {
+    return cleanDeclared === 'audio/mp3' ? 'audio/mpeg' : cleanDeclared;
+  }
+  if (ext === '.ogg' || ext === '.oga' || ext === '.opus' || label?.includes('Ogg')) return 'audio/ogg';
+  if (ext === '.mp3' || label?.includes('MP3')) return 'audio/mpeg';
+  if (ext === '.m4a' || ext === '.m4b' || label?.includes('M4A')) return 'audio/mp4';
+  if (ext === '.wav' || label?.includes('WAV')) return 'audio/wav';
+  if (ext === '.flac' || label?.includes('FLAC')) return 'audio/flac';
+  if (ext === '.aac') return 'audio/aac';
+  if (ext === '.amr' || label?.includes('AMR')) return 'audio/amr';
+  return 'audio/ogg';
+}
+
+function resolveCanonicalVideoMime(ext: string, declaredMime: string, label?: string): string {
+  const cleanDeclared = declaredMime.split(';')[0]?.trim().toLowerCase() || '';
+  if (cleanDeclared.startsWith('video/')) {
+    return cleanDeclared;
+  }
+  if (ext === '.webm' || label?.includes('WebM')) return 'video/webm';
+  if (ext === '.mov') return 'video/quicktime';
+  if (ext === '.avi' || label?.includes('AVI')) return 'video/x-msvideo';
+  if (ext === '.3gp') return 'video/3gpp';
+  return 'video/mp4';
+}
+
+function isGeminiModelTarget(modelTarget?: string): boolean {
+  return Boolean(modelTarget && modelTarget.toLowerCase().startsWith('gemini/'));
+}
+
+export function validateNotDisallowed(
+  filename: string,
+  mimeType: string,
+  options?: { readonly allowChannelMedia?: boolean },
+): void {
   const ext = getExtension(filename);
   const mime = mimeType.toLowerCase().trim();
+  const allowChannelMedia = options?.allowChannelMedia === true;
 
   if (filename.includes('\0')) {
     throw new ApiHttpError(400, 'Filename contains invalid null byte.', {
@@ -146,14 +215,14 @@ export function validateNotDisallowed(filename: string, mimeType: string): void 
       param: 'file',
     });
   }
-  if (mime.startsWith('audio/') || DISALLOWED_AUDIO_EXTS.has(ext)) {
+  if (!allowChannelMedia && (mime.startsWith('audio/') || DISALLOWED_AUDIO_EXTS.has(ext))) {
     throw new ApiHttpError(
       415,
       `Audio files ("${filename}") are not supported. ${SUPPORTED_SUMMARY}`,
       { code: 'unsupported_media_type', param: 'file' },
     );
   }
-  if (mime.startsWith('video/') || DISALLOWED_VIDEO_EXTS.has(ext)) {
+  if (!allowChannelMedia && (mime.startsWith('video/') || DISALLOWED_VIDEO_EXTS.has(ext))) {
     throw new ApiHttpError(
       415,
       `Video files ("${filename}") are not supported. ${SUPPORTED_SUMMARY}`,
@@ -587,11 +656,26 @@ export async function processAndStageUpload(params: {
   readonly data: Buffer;
   readonly env: ExecutionEnvironment;
   readonly stateEnv: ExecutionEnvironment;
+  /** When true, accepts safe messaging media (audio, video, Office docs, mismatched image extensions) into `uploads/`. Default false keeps strict Web `/v1/files` rules. */
+  readonly allowChannelMedia?: boolean;
+  /** Optional override byte limit for channel media (defaults to 50 MB when `allowChannelMedia` is true). */
+  readonly maxBytes?: number;
+  /** Optional messaging metadata persisted in `uploads-meta.json`. */
+  readonly attachmentMeta?: {
+    readonly ptt?: boolean;
+    readonly ptv?: boolean;
+    readonly animated?: boolean;
+  };
 }): Promise<UploadedFileRef> {
   const { data, env, stateEnv } = params;
+  const allowChannelMedia = params.allowChannelMedia === true;
   const originalName = params.filename.trim() || 'upload';
   const ext = getExtension(originalName);
   const declaredMime = (params.mimeType || 'application/octet-stream').split(';')[0]!.trim().toLowerCase();
+  const channelMaxBytes =
+    typeof params.maxBytes === 'number' && Number.isFinite(params.maxBytes) && params.maxBytes > 0
+      ? Math.floor(params.maxBytes)
+      : DEFAULT_CHANNEL_MEDIA_MAX_MB * 1024 * 1024;
 
   if (originalName.includes('\0')) {
     throw new ApiHttpError(400, 'Filename contains invalid null byte.', {
@@ -609,18 +693,29 @@ export async function processAndStageUpload(params: {
 
   // Content-first classification: inspect actual magic bytes BEFORE trusting extension or MIME.
   const magic = detectMagicSignature(data);
-  if (magic.kind === 'disallowed') {
+  const isLegacyOfficeCfbf = allowChannelMedia && isLegacyOfficeCfbfBuffer(data, ext);
+  const isChannelAudioMagic = allowChannelMedia && magic.kind === 'disallowed' && magic.reason === 'audio';
+  const isChannelVideoMagic = allowChannelMedia && magic.kind === 'disallowed' && magic.reason === 'video';
+
+  if (magic.kind === 'disallowed' && !isLegacyOfficeCfbf && !isChannelAudioMagic && !isChannelVideoMagic) {
     rejectDisallowedMagic(originalName, magic);
   }
 
-  validateNotDisallowed(originalName, declaredMime);
+  validateNotDisallowed(originalName, declaredMime, { allowChannelMedia });
 
   const sanitized = sanitizeFilename(originalName);
   const existingMeta = await loadUploadsMeta(stateEnv);
-  const storedName = existingMeta.some((m) => m.filename === sanitized)
+  let storedName = existingMeta.some((m) => m.filename === sanitized)
     ? `${Date.now().toString(36)}-${sanitized}`
     : sanitized;
-  const workspacePath = `${UPLOADS_DIR}/${storedName}`;
+  let workspacePath = `${UPLOADS_DIR}/${storedName}`;
+
+  const ensureUniquePath = (candidate: string): string => {
+    const base = existingMeta.some((m) => m.filename === candidate)
+      ? `${Date.now().toString(36)}-${candidate}`
+      : candidate;
+    return base;
+  };
 
   const imageExtMime = IMAGE_EXT_MIME[ext];
   const baseLower = getBasename(originalName).toLowerCase();
@@ -634,13 +729,56 @@ export async function processAndStageUpload(params: {
   let formatLabel: string;
   let storedBytes = data.byteLength;
 
-  if (magic.kind === 'image') {
-    if (ext && imageExtMime !== magic.mimeType) {
+  if (isChannelAudioMagic) {
+    if (data.byteLength > channelMaxBytes) {
       throw new ApiHttpError(
-        415,
-        `File "${originalName}" contains ${magic.label} image bytes that do not match its extension ("${ext}").`,
-        { code: 'file_type_mismatch', param: 'file' },
+        413,
+        `Audio "${originalName}" (${formatBytes(data.byteLength)}) exceeds the ${formatBytes(channelMaxBytes)} limit.`,
+        { code: 'file_too_large', param: 'file' },
       );
+    }
+    category = 'audio';
+    finalMime = resolveCanonicalAudioMime(ext, declaredMime, magic.kind === 'disallowed' ? magic.label : undefined);
+    formatLabel = params.attachmentMeta?.ptt ? 'VOICE' : 'AUDIO';
+    await writeBytesToEnv(env, workspacePath, data);
+  } else if (isChannelVideoMagic) {
+    if (data.byteLength > channelMaxBytes) {
+      throw new ApiHttpError(
+        413,
+        `Video "${originalName}" (${formatBytes(data.byteLength)}) exceeds the ${formatBytes(channelMaxBytes)} limit.`,
+        { code: 'file_too_large', param: 'file' },
+      );
+    }
+    category = 'video';
+    finalMime = resolveCanonicalVideoMime(ext, declaredMime, magic.kind === 'disallowed' ? magic.label : undefined);
+    formatLabel = params.attachmentMeta?.ptv ? 'VNOTE' : 'VIDEO';
+    await writeBytesToEnv(env, workspacePath, data);
+  } else if (isLegacyOfficeCfbf) {
+    if (data.byteLength > channelMaxBytes) {
+      throw new ApiHttpError(
+        413,
+        `Document "${originalName}" (${formatBytes(data.byteLength)}) exceeds the ${formatBytes(channelMaxBytes)} limit.`,
+        { code: 'file_too_large', param: 'file' },
+      );
+    }
+    category = 'office';
+    finalMime = declaredMime === 'application/octet-stream' ? 'application/msword' : declaredMime;
+    formatLabel = 'DOC';
+    await writeBytesToEnv(env, workspacePath, data);
+  } else if (magic.kind === 'image') {
+    if (ext && imageExtMime !== magic.mimeType) {
+      if (!allowChannelMedia) {
+        throw new ApiHttpError(
+          415,
+          `File "${originalName}" contains ${magic.label} image bytes that do not match its extension ("${ext}").`,
+          { code: 'file_type_mismatch', param: 'file' },
+        );
+      }
+      storedName = ensureUniquePath(replaceStoredExtension(sanitized, IMAGE_MIME_EXT[magic.mimeType]));
+      workspacePath = `${UPLOADS_DIR}/${storedName}`;
+    } else if (allowChannelMedia && !ext) {
+      storedName = ensureUniquePath(`${sanitized}${IMAGE_MIME_EXT[magic.mimeType]}`);
+      workspacePath = `${UPLOADS_DIR}/${storedName}`;
     }
     if (data.byteLength > MAX_INPUT_IMAGE_BYTES) {
       throw new ApiHttpError(
@@ -664,11 +802,15 @@ export async function processAndStageUpload(params: {
     await writeBytesToEnv(env, workspacePath, processed.data);
   } else if (magic.kind === 'pdf') {
     if (ext && ext !== '.pdf') {
-      throw new ApiHttpError(
-        415,
-        `File "${originalName}" contains PDF bytes disguised with extension ("${ext}").`,
-        { code: 'file_type_mismatch', param: 'file' },
-      );
+      if (!allowChannelMedia) {
+        throw new ApiHttpError(
+          415,
+          `File "${originalName}" contains PDF bytes disguised with extension ("${ext}").`,
+          { code: 'file_type_mismatch', param: 'file' },
+        );
+      }
+      storedName = ensureUniquePath(replaceStoredExtension(sanitized, '.pdf'));
+      workspacePath = `${UPLOADS_DIR}/${storedName}`;
     }
     if (data.byteLength > MAX_PDF_BYTES) {
       throw new ApiHttpError(
@@ -692,28 +834,45 @@ export async function processAndStageUpload(params: {
     formatLabel = info.isScanned ? 'SCANNED PDF' : 'PDF';
     await writeBytesToEnv(env, workspacePath, data);
   } else if (magic.kind === 'zip') {
-    if (ext && ext !== '.zip') {
-      throw new ApiHttpError(
-        415,
-        `File "${originalName}" contains ZIP archive bytes disguised with extension ("${ext}"). Only .zip archives are supported.`,
-        { code: 'file_type_mismatch', param: 'file' },
-      );
+    if (allowChannelMedia && OFFICE_OPENXML_EXTS.has(ext)) {
+      if (data.byteLength > channelMaxBytes) {
+        throw new ApiHttpError(
+          413,
+          `Document "${originalName}" (${formatBytes(data.byteLength)}) exceeds the ${formatBytes(channelMaxBytes)} limit.`,
+          { code: 'file_too_large', param: 'file' },
+        );
+      }
+      category = 'office';
+      finalMime =
+        declaredMime === 'application/octet-stream'
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : declaredMime;
+      formatLabel = ext.slice(1).toUpperCase();
+      await writeBytesToEnv(env, workspacePath, data);
+    } else {
+      if (ext && ext !== '.zip') {
+        throw new ApiHttpError(
+          415,
+          `File "${originalName}" contains ZIP archive bytes disguised with extension ("${ext}"). Only .zip archives are supported.`,
+          { code: 'file_type_mismatch', param: 'file' },
+        );
+      }
+      if (data.byteLength > MAX_EXTRACTED_BYTES) {
+        throw new ApiHttpError(
+          413,
+          `ZIP archive "${originalName}" (${formatBytes(data.byteLength)}) exceeds the 25 MB limit.`,
+          { code: 'file_too_large', param: 'file' },
+        );
+      }
+      const slug = `${storedName.replace(/\.zip$/i, '')}-${randomUUID().slice(0, 6)}`;
+      const extracted = await extractZipSafely(data, env, slug);
+      category = 'zip';
+      finalMime = 'application/zip';
+      extractedDir = extracted.extractedDir;
+      extractedFiles = [...extracted.files];
+      formatLabel = 'ZIP';
+      await writeBytesToEnv(env, workspacePath, data);
     }
-    if (data.byteLength > MAX_EXTRACTED_BYTES) {
-      throw new ApiHttpError(
-        413,
-        `ZIP archive "${originalName}" (${formatBytes(data.byteLength)}) exceeds the 25 MB limit.`,
-        { code: 'file_too_large', param: 'file' },
-      );
-    }
-    const slug = `${storedName.replace(/\.zip$/i, '')}-${randomUUID().slice(0, 6)}`;
-    const extracted = await extractZipSafely(data, env, slug);
-    category = 'zip';
-    finalMime = 'application/zip';
-    extractedDir = extracted.extractedDir;
-    extractedFiles = [...extracted.files];
-    formatLabel = 'ZIP';
-    await writeBytesToEnv(env, workspacePath, data);
   } else {
     // Unknown magic bytes: reject spoofed image/PDF/ZIP extensions and verify UTF-8 text.
     if (imageExtMime || declaredMime.startsWith('image/')) {
@@ -742,6 +901,7 @@ export async function processAndStageUpload(params: {
     }
     const isAllowedText =
       TEXT_EXTENSIONS.has(ext) ||
+      (allowChannelMedia && CHANNEL_EXTRA_TEXT_EXTS.has(ext)) ||
       (ext === '' && SAFE_EXTENSIONLESS_TEXT_NAMES.has(baseLower)) ||
       (ext === '' && declaredMime.startsWith('text/'));
     if (!isAllowedText) {
@@ -785,6 +945,9 @@ export async function processAndStageUpload(params: {
     ...(isScanned !== undefined ? { isScanned } : {}),
     ...(extractedDir ? { extractedDir } : {}),
     ...(extractedFiles ? { extractedFiles } : {}),
+    ...(params.attachmentMeta?.ptt ? { ptt: true } : {}),
+    ...(params.attachmentMeta?.ptv ? { ptv: true } : {}),
+    ...(params.attachmentMeta?.animated ? { animated: true } : {}),
   };
 
   await saveUploadsMeta(stateEnv, [...existingMeta.filter((m) => m.filename !== storedName), ref]);
@@ -943,6 +1106,8 @@ export async function buildAttachmentContext(params: {
         } else {
           const startPage = (pdfRes.metadata.startPage as number | undefined) ?? 1;
           const endPage = (pdfRes.metadata.endPage as number | undefined) ?? Math.min(total, 5);
+          const isOcrOnly = pdfRes.metadata.pathway === 'ocr_text';
+          const isLargeScannedOcr = Boolean(pdfRes.metadata.largeScannedOcr);
           blocks.push(
             ...normalizeAttachmentToBlocks(
               {
@@ -954,8 +1119,9 @@ export async function buildAttachmentContext(params: {
                 startPage,
                 endPage,
                 isScanned: Boolean(pdfRes.metadata.isScanned ?? ref.isScanned),
-                images: pdfRes.images,
+                images: isOcrOnly ? undefined : pdfRes.images,
                 textFallback: pdfRes.content,
+                suppressReferenceNotice: isLargeScannedOcr,
               },
               { visionEnabled, pdfEnabled: true },
             ),
@@ -1033,6 +1199,90 @@ export async function buildAttachmentContext(params: {
             : `Call read({ path: "${ref.path}" }) for archive details or read({ path: "${ref.path}", entry: "<entry>" }) to read individual files inside this archive.`,
         }),
       );
+      continue;
+    }
+
+    if (ref.category === 'audio' || ref.category === 'video') {
+      const safeDisplayName = sanitizeUntrustedDisplayName(displayName, ref.category);
+      const isAudio = ref.category === 'audio';
+      const labelNoun = isAudio ? (ref.ptt ? 'voice note' : 'audio') : (ref.ptv ? 'video note' : 'video');
+      if (isGeminiModelTarget(activeModelTarget) && ref.sizeBytes <= DEFAULT_INLINE_MEDIA_MAX_BYTES) {
+        try {
+          const b64 = await env.readFile(ref.path, 'base64');
+          blocks.push(
+            {
+              type: 'text',
+              text: wrapInSystemReminder(
+                `Inbound ${labelNoun} "${safeDisplayName}" (${ref.mimeType}, ${formatFileSize(ref.sizeBytes)}) is saved at ${ref.path} and attached inline below.`,
+              ),
+            },
+            {
+              type: 'media',
+              mediaKind: isAudio ? 'audio' : 'video',
+              mimeType: ref.mimeType,
+              data: b64,
+              filename: safeDisplayName,
+              label: safeDisplayName,
+              ...(isAudio && ref.ptt ? { ptt: true } : {}),
+              ...(!isAudio && ref.ptv ? { ptt: true } : {}),
+            },
+          );
+        } catch {
+          blocks.push({
+            type: 'text',
+            text: wrapInSystemReminder(`Attached ${labelNoun} unavailable at "${ref.path}".`),
+          });
+        }
+      } else {
+        blocks.push({
+          type: 'text',
+          text: formatMediaUnsupportedModelReminder({
+            mediaKind: isAudio ? 'audio' : 'video',
+            label: `${safeDisplayName} (${formatFileSize(ref.sizeBytes)})`,
+            mimeType: ref.mimeType,
+            path: ref.path,
+            ptt: isAudio ? ref.ptt : ref.ptv,
+          }),
+        });
+      }
+      continue;
+    }
+
+    if (ref.category === 'office') {
+      const safeDisplayName = sanitizeUntrustedDisplayName(displayName, 'document');
+      const ext = getExtension(ref.filename || ref.originalName);
+      let bodyText = `Office document saved at ${ref.path} (${formatFileSize(ref.sizeBytes)}). It was staged safely in the workspace; inspect its contents with shell/python or read tools if needed.`;
+      if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx' || ext === '.odt' || ext === '.ods' || ext === '.odp') {
+        try {
+          const b64 = await env.readFile(ref.path, 'base64');
+          const extracted = await extractOfficeTextInWorker(Buffer.from(b64, 'base64'), ext, {
+            timeoutMs: 15_000,
+          });
+          if (extracted.ok && extracted.text.trim().length > 0) {
+            const preview =
+              extracted.text.length > MAX_TEXT_INLINE_CHARS
+                ? `${extracted.text.slice(0, MAX_TEXT_INLINE_CHARS)}\n... [truncated, ${extracted.text.length - MAX_TEXT_INLINE_CHARS} more chars]`
+                : extracted.text;
+            bodyText =
+              `Office document (${extracted.format}) saved at ${ref.path} (${formatFileSize(ref.sizeBytes)})${extracted.truncated ? ' [truncated]' : ''}:\n\n` +
+              preview;
+          } else if (!extracted.ok) {
+            bodyText = `Office document saved at ${ref.path} (${formatFileSize(ref.sizeBytes)}). Automatic text extraction was unavailable (${extracted.reason}).`;
+          }
+        } catch {
+          // Fall back cleanly to saved-path summary.
+        }
+      }
+      blocks.push({
+        type: 'text',
+        text: wrapInSystemReminder(
+          renderSafeFileContextBlock({
+            filename: safeDisplayName,
+            mimeType: ref.mimeType,
+            content: bodyText,
+          }),
+        ),
+      });
       continue;
     }
 

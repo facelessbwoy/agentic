@@ -22,18 +22,21 @@ import type {
 import type { ExecutionEnvironment, ToolContext } from '../../../types/tools.js';
 import {
   formatFileSize,
+  formatLargeScannedPdfReferenceNotice,
   formatPdfReferenceNotice,
   formatReadPdfPagesSummary,
   formatReadPdfSummary,
 } from '../../../prompts/attachments.js';
+import { isEncryptedPdfBuffer } from '../../../utils/pdfAndOcr.js';
 import {
-  extractPdfTextWithPdfJs,
-  ocrImageBuffer,
-  renderPdfPagesToPng,
-} from '../../../utils/pdfAndOcr.js';
+  extractPdfTextInWorker,
+  ocrImageInWorker,
+  renderPdfPagesInWorker,
+} from '../../../utils/documentWorker.js';
 
 export const MAX_PDF_PAGES_PER_READ = 10;
 export const SMALL_PDF_MAX_PAGES = 5;
+export const LARGE_SCANNED_PDF_MIN_PAGES = 5;
 export const SMALL_PDF_MAX_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_PDF_INITIAL_PAGES = 5;
 export const SCANNED_TEXT_CHARS_PER_PAGE_THRESHOLD = 40;
@@ -396,8 +399,16 @@ export async function readPdfFromBuffer(params: {
     };
   }
 
+  if (isEncryptedPdfBuffer(buffer)) {
+    return {
+      content: `Cannot read PDF "${filePath}": this PDF is password-protected or encrypted. Ask the user for an unlocked copy or the relevant text.`,
+      isError: true,
+      metadata: { path: filePath, kind: 'pdf', reason: 'encrypted' },
+    };
+  }
+
   const baseInspection = inspectPdfBuffer(buffer);
-  const pdfJsText = await extractPdfTextWithPdfJs(buffer);
+  const pdfJsText = await extractPdfTextInWorker(buffer);
   const pdfInfoCount = await detectPdfInfoPageCount(env, filePath);
   const pageCount = pdfInfoCount ?? (pdfJsText.ok ? pdfJsText.pageCount : baseInspection.pageCount);
   const combinedText =
@@ -419,7 +430,13 @@ export async function readPdfFromBuffer(params: {
     pageTexts,
   };
 
-  const slice = resolvePageSlice(pageCount, pages);
+  const requestedExplicitSlice = Boolean(pages && pages.trim().length > 0);
+  const isLargeScannedPdf =
+    inspection.isScanned && pageCount >= LARGE_SCANNED_PDF_MIN_PAGES;
+  const effectivePages =
+    isLargeScannedPdf && !requestedExplicitSlice ? '1' : pages;
+
+  const slice = resolvePageSlice(pageCount, effectivePages);
   if ('error' in slice) {
     return {
       content: slice.error,
@@ -434,7 +451,6 @@ export async function readPdfFromBuffer(params: {
     !inspection.isScanned &&
     pageCount <= SMALL_PDF_MAX_PAGES &&
     buffer.byteLength <= SMALL_PDF_MAX_BYTES;
-  const requestedExplicitSlice = Boolean(pages && pages.trim().length > 0);
 
   // Pathway A: Small born-digital PDF on native-PDF provider (Anthropic / Gemini)
   if (isSmallBornDigital && nativePdf && !requestedExplicitSlice) {
@@ -465,8 +481,9 @@ export async function readPdfFromBuffer(params: {
     };
   }
 
-  // Pathway B: Rasterize via pdftoppm for scanned PDFs, explicit ranges, large PDFs, or vision-only providers
-  const hasPdftoppm = visionEnabled && (await isPdftoppmAvailable(env));
+  // Pathway B: Rasterize via pdftoppm for small scanned PDFs, explicit ranges, large digital PDFs, or vision-only providers.
+  // Bypass for large scanned PDFs (5+ pages) so we run local OCR text-only instead of attaching bulky page PNGs.
+  const hasPdftoppm = visionEnabled && !isLargeScannedPdf && (await isPdftoppmAvailable(env));
   if (hasPdftoppm) {
     const hash = createHash('sha256')
       .update(`${filePath}:${buffer.byteLength}:${startPage}-${endPage}`)
@@ -541,14 +558,14 @@ export async function readPdfFromBuffer(params: {
   // + automatic offline OCR (tesseract.js) for scanned PDFs!
   const needsVisualOrOcr = inspection.isScanned || requestedExplicitSlice || !nativePdf || pageCount > SMALL_PDF_MAX_PAGES;
   if (needsVisualOrOcr) {
-    const rendered = await renderPdfPagesToPng(buffer, startPage, endPage);
+    const rendered = await renderPdfPagesInWorker(buffer, startPage, endPage);
     if (rendered.ok && rendered.pages.length > 0) {
       const ocrSections: string[] = [];
       let ocrUsed = false;
 
       if (inspection.isScanned || !visionEnabled) {
         for (const p of rendered.pages) {
-          const ocr = await ocrImageBuffer(p.data, { timeoutMs: 25_000 });
+          const ocr = await ocrImageInWorker(Buffer.from(p.data), { timeoutMs: 25_000 });
           if (ocr.ok && ocr.text.length > 0) {
             ocrUsed = true;
             ocrSections.push(`--- Page ${p.pageNumber} of ${pageCount} (OCR) ---\n${ocr.text}`);
@@ -572,7 +589,7 @@ export async function readPdfFromBuffer(params: {
         isScanned: inspection.isScanned,
       });
 
-      if (visionEnabled) {
+      if (visionEnabled && !isLargeScannedPdf) {
         const images: ImageContentBlock[] = rendered.pages.map((p) => ({
           type: 'image',
           mimeType: p.mimeType,
@@ -597,6 +614,32 @@ export async function readPdfFromBuffer(params: {
             endPage,
             renderedPages: images.length,
             isScanned: inspection.isScanned,
+          },
+        };
+      }
+
+      if (isLargeScannedPdf) {
+        const header = !requestedExplicitSlice
+          ? formatLargeScannedPdfReferenceNotice({
+              path: filePath,
+              pageCount,
+              sizeBytes: buffer.byteLength,
+              maxPagesPerRead: MAX_PDF_PAGES_PER_READ,
+            })
+          : `Scanned PDF file: ${filePath} (local OCR pages ${startPage}-${endPage} of ${pageCount}, ${formatFileSize(buffer.byteLength)}).`;
+        return {
+          content: [header, '', ocrSections.join('\n\n') + hint].join('\n'),
+          metadata: {
+            path: filePath,
+            kind: 'pdf',
+            pathway: 'ocr_text',
+            renderer: 'pdfjs-canvas',
+            ocrUsed,
+            pageCount,
+            startPage,
+            endPage,
+            isScanned: true,
+            largeScannedOcr: true,
           },
         };
       }
@@ -631,8 +674,14 @@ export async function readPdfFromBuffer(params: {
   const notice = !visionEnabled
     ? 'Active model does not support vision; returning extracted text layer only.'
     : 'Visual page rendering was unavailable for this PDF; returning extracted text layer only.';
-  const largePdfRef =
-    pageCount > SMALL_PDF_MAX_PAGES
+  const largePdfRef = isLargeScannedPdf && !requestedExplicitSlice
+    ? formatLargeScannedPdfReferenceNotice({
+        path: filePath,
+        pageCount,
+        sizeBytes: buffer.byteLength,
+        maxPagesPerRead: MAX_PDF_PAGES_PER_READ,
+      })
+    : pageCount > SMALL_PDF_MAX_PAGES
       ? formatPdfReferenceNotice({
           path: filePath,
           pageCount,
@@ -664,6 +713,7 @@ export async function readPdfFromBuffer(params: {
       startPage,
       endPage,
       isScanned: inspection.isScanned,
+      ...(isLargeScannedPdf ? { largeScannedOcr: true } : {}),
       pdftoppmAvailable: false,
     },
   };

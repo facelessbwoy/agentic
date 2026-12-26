@@ -8,7 +8,10 @@
  * - Emits `thinking` / `output_config` only when `capabilities.reasoning === true`.
  */
 
-import { formatImageUnsupportedModelReminder } from '../../prompts/attachments.js';
+import {
+  formatImageUnsupportedModelReminder,
+  formatMediaUnsupportedModelReminder,
+} from '../../prompts/attachments.js';
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from '../../prompts/defaults.js';
 import type { ContentBlock, Message } from '../../types/messages.js';
 import type {
@@ -292,6 +295,18 @@ export function translateMessagesToAnthropic(
             text: `[PDF document omitted — native PDF input disabled: ${b.filename ?? b.path ?? 'document.pdf'}${b.pageCount ? ` (${b.pageCount} pages)` : ''}]`,
           });
         }
+      } else if (b.type === 'media') {
+        userBlocks.push({
+          type: 'text',
+          text: formatMediaUnsupportedModelReminder({
+            mediaKind: b.mediaKind,
+            label: b.label ?? b.filename ?? b.path ?? b.mediaKind,
+            path: b.path,
+            mimeType: b.mimeType,
+            ptt: b.ptt,
+            ephemeral: b.ephemeral,
+          }),
+        });
       }
     }
     if (userBlocks.length > 0) {

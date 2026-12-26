@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { Check, Copy, Loader2, Phone, PowerOff, QrCode, RefreshCw } from 'lucide-react';
 import { disconnectGatewayChannel, connectGatewayChannel, pairWhatsapp } from '../../lib/api.ts';
-import type { ChannelStatusSnapshot, DmPolicy } from '../../lib/types.ts';
+import type { ChannelStatusSnapshot, DmPolicy, StatusReactionMode } from '../../lib/types.ts';
 
 interface Props {
   readonly channel: ChannelStatusSnapshot;
@@ -12,6 +12,10 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   const [linkMode, setLinkMode] = useState<'code' | 'qr'>('code');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [agentName, setAgentName] = useState<string>(channel.botUsername || 'Skye');
+  const [statusReactions, setStatusReactions] = useState<StatusReactionMode>(
+    channel.statusReactions ?? 'status',
+  );
+  const [progressDrafts, setProgressDrafts] = useState<boolean>(channel.progressDrafts ?? true);
   const [nameSaved, setNameSaved] = useState(false);
   const [dmPolicy, setDmPolicy] = useState<DmPolicy>(channel.dmPolicy);
   const [pairingCode, setPairingCode] = useState<string>(channel.pairingCode ?? '');
@@ -25,6 +29,12 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     if (channel.botUsername) {
       setAgentName(channel.botUsername);
     }
+    if (channel.statusReactions) {
+      setStatusReactions(channel.statusReactions);
+    }
+    if (typeof channel.progressDrafts === 'boolean') {
+      setProgressDrafts(channel.progressDrafts);
+    }
     if (channel.pairingCode) {
       setPairingCode(channel.pairingCode);
     } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
@@ -35,7 +45,15 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     } else if (channel.status === 'connected' || channel.status === 'disconnected' || channel.status === 'error') {
       setQrDataUrl('');
     }
-  }, [channel.botUsername, channel.dmPolicy, channel.pairingCode, channel.qrDataUrl, channel.status]);
+  }, [
+    channel.botUsername,
+    channel.dmPolicy,
+    channel.pairingCode,
+    channel.progressDrafts,
+    channel.qrDataUrl,
+    channel.status,
+    channel.statusReactions,
+  ]);
 
   // Poll status smoothly while awaiting phone-side pairing / QR scan / 515 handshake completion.
   useEffect(() => {
@@ -102,6 +120,8 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
     try {
       await connectGatewayChannel('whatsapp', {
         agentName: agentName.trim() || 'Skye',
+        statusReactions,
+        progressDrafts,
       });
       setNameSaved(true);
       await onRefresh();
@@ -172,24 +192,55 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
           <form className="apps-subsection" onSubmit={(e) => void handleSaveAgentName(e)}>
             <label className="apps-field">
               <span>Agent WhatsApp Name / @Handle</span>
-              <div className="apps-allow-add">
-                <input
-                  type="text"
-                  placeholder="Skye"
-                  value={agentName}
-                  onChange={(e) => setAgentName(e.target.value)}
-                  disabled={busy}
-                  maxLength={40}
-                />
-                <button type="submit" className="btn" disabled={busy}>
-                  {nameSaved ? <Check size={14} /> : null}
-                  <span>{nameSaved ? 'Saved' : 'Save Name'}</span>
-                </button>
-              </div>
+              <input
+                type="text"
+                placeholder="Skye"
+                value={agentName}
+                onChange={(e) => setAgentName(e.target.value)}
+                disabled={busy}
+                maxLength={40}
+              />
               <span className="hint">
                 Disclaimer: This name must match the WhatsApp contact or profile display name other members see and use when <code>@mentioning</code> the agent so <code>@mentions</code> and group identity work smoothly.
               </span>
             </label>
+            <div className="apps-field-grid">
+              <label className="apps-field">
+                <span>Status Reactions</span>
+                <select
+                  value={statusReactions}
+                  onChange={(e) => setStatusReactions(e.target.value as StatusReactionMode)}
+                  disabled={busy}
+                >
+                  <option value="status">Status emojis (debounced)</option>
+                  <option value="ack">Ack only (👀)</option>
+                  <option value="off">Off</option>
+                </select>
+                <span className="hint">
+                  Reacts on the triggering message after a short delay (preserves group participant keys).
+                </span>
+              </label>
+              <label className="apps-field">
+                <span>Live Progress Drafts</span>
+                <select
+                  value={progressDrafts ? 'on' : 'off'}
+                  onChange={(e) => setProgressDrafts(e.target.value === 'on')}
+                  disabled={busy}
+                >
+                  <option value="on">Enabled (edit one message on slow turns)</option>
+                  <option value="off">Disabled</option>
+                </select>
+                <span className="hint">
+                  Sends and updates a single editable status message when a turn runs past 4 seconds.
+                </span>
+              </label>
+            </div>
+            <div className="apps-form-actions">
+              <button type="submit" className="btn" disabled={busy}>
+                {nameSaved ? <Check size={14} /> : null}
+                <span>{nameSaved ? 'Saved' : 'Save Settings'}</span>
+              </button>
+            </div>
           </form>
         </div>
       ) : (

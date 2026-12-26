@@ -22,6 +22,8 @@ export * from './channels/whatsapp/format.js';
 export * from './channels/whatsapp/prompts.js';
 export * from './channels/whatsapp/polls.js';
 export * from './channels/whatsapp/media.js';
+export * from './channels/whatsapp/outbound.js';
+export * from './channels/whatsapp/status.js';
 export * from './channels/whatsapp/index.js';
 export * from './channels/telegram/media.js';
 export * from './channels/telegram/index.js';
@@ -45,6 +47,12 @@ export interface CreateDefaultGatewayOptions {
   readonly defaultModelTarget?: string;
   readonly coreModelTarget?: string;
   readonly workerModelTarget?: string;
+  readonly idleTimeoutMs?: number;
+  readonly toolTimeoutMs?: number;
+  readonly maxTotalTimeoutMs?: number;
+  readonly foregroundPromoteAfterMs?: number;
+  readonly maxTurnsPerTurn?: number;
+  readonly mediaMaxMb?: number;
   readonly allowPrivateExtensionUrls?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly logger?: GatewayLogger;
@@ -84,6 +92,12 @@ export function createDefaultGateway(
     defaultModelTarget: options.defaultModelTarget,
     coreModelTarget: options.coreModelTarget,
     workerModelTarget: options.workerModelTarget,
+    idleTimeoutMs: options.idleTimeoutMs,
+    toolTimeoutMs: options.toolTimeoutMs,
+    maxTotalTimeoutMs: options.maxTotalTimeoutMs,
+    foregroundPromoteAfterMs: options.foregroundPromoteAfterMs,
+    maxTurnsPerTurn: options.maxTurnsPerTurn,
+    mediaMaxMb: options.mediaMaxMb,
     onTurnError: (err, envelope) => {
       logger.log('error', {
         corrId: envelope.correlationId ?? createCorrelationId('gw'),
@@ -100,6 +114,7 @@ export function createDefaultGateway(
     gateway,
     stateEnv: engine.stateEnv,
     pairing,
+    mediaMaxMb: options.mediaMaxMb,
   });
   const telegram = new TelegramChannelAdapter({
     gateway,
@@ -140,6 +155,7 @@ export function createDefaultGateway(
     async restoreAll() {
       await connectors.restoreFromState();
       await Promise.allSettled([
+        gateway.backgroundTasks.restore(),
         whatsapp.restoreIfLinked(),
         telegram.restoreIfConfigured(),
         discord.restoreIfConfigured(),

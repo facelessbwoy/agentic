@@ -133,6 +133,27 @@ function decodePathParam(raw: string, paramName: string): string {
   }
 }
 
+function parseOptionalNonNegInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.floor(parsed);
+}
+
+function resolveGatewayTimeoutEnvConfig() {
+  const rawMediaMaxMb = parseOptionalNonNegInt(process.env.AGENT_MEDIA_MAX_MB);
+  return {
+    idleTimeoutMs: parseOptionalNonNegInt(process.env.AGENT_IDLE_TIMEOUT_MS),
+    toolTimeoutMs: parseOptionalNonNegInt(process.env.AGENT_TOOL_TIMEOUT_MS),
+    maxTotalTimeoutMs: parseOptionalNonNegInt(process.env.AGENT_MAX_TOTAL_TIMEOUT_MS),
+    foregroundPromoteAfterMs: parseOptionalNonNegInt(process.env.AGENT_FOREGROUND_PROMOTE_MS),
+    maxTurnsPerTurn: parseOptionalNonNegInt(process.env.AGENT_FOREGROUND_MAX_TURNS),
+    mediaMaxMb: rawMediaMaxMb && rawMediaMaxMb > 0 ? rawMediaMaxMb : undefined,
+  };
+}
+
 export function createAgentApiService(options: AgentApiServiceOptions): AgentApiService {
   const allowPrivateExtensionUrls = options.allowPrivateExtensionUrls ?? false;
   const gateway =
@@ -140,6 +161,7 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
     createDefaultGateway({
       engine: options.engine,
       allowPrivateExtensionUrls,
+      ...resolveGatewayTimeoutEnvConfig(),
     });
 
   const ctx: AgentApiServiceContext = {
@@ -594,6 +616,7 @@ export async function createStandaloneAgentApiService(
     coreModelTarget,
     workerModelTarget,
     allowPrivateExtensionUrls,
+    ...resolveGatewayTimeoutEnvConfig(),
   });
   await gateway.restoreAll().catch(() => undefined);
 
