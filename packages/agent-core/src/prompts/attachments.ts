@@ -169,14 +169,35 @@ export function formatImageUnavailableReminder(params: {
   readonly label: string;
   readonly path?: string;
   readonly errorMessage: string;
+  readonly ocrText?: string;
 }): string {
   const pathLine = params.path ? ` (saved at ${params.path})` : '';
+  const ocrSection =
+    params.ocrText && params.ocrText.trim().length > 0
+      ? `\nAutomatic offline OCR extracted the following text from the image (layout, colors, charts, and non-text visuals are not captured):\n---\n${params.ocrText.trim().slice(0, 8_000)}\n---\nUse this extracted text to answer the user's request right away, while briefly noting that direct visual inspection was unavailable due to the provider error.`
+      : '';
   return wrapInSystemReminder(
     `Image attachment "${params.label}"${pathLine} could not be processed by the model provider on this turn.\n` +
-      `Provider error: ${params.errorMessage}\n` +
-      `Respond naturally and helpfully to the user: explain briefly that the image could not be analyzed right now ` +
-      `(mentioning the error clearly), suggest practical next steps (such as retrying shortly, resizing or re-uploading the image, ` +
+      `Provider error: ${params.errorMessage}${ocrSection}\n` +
+      `Respond naturally and helpfully to the user: explain briefly that the image could not be analyzed visually right now ` +
+      `(mentioning the provider error clearly), suggest practical next steps (such as retrying shortly, ` +
       `switching to another vision-capable model, or sharing a text description), and continue helping with the rest of their request.`,
+  );
+}
+
+export function formatViewOnceMediaReminder(params: {
+  readonly kind: 'video' | 'audio';
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly ptt?: boolean;
+}): string {
+  const mediaLabel =
+    params.kind === 'video' ? 'video' : params.ptt ? 'voice note' : 'audio message';
+  return wrapInSystemReminder(
+    `View-once ${mediaLabel} received (${params.filename}, ${params.mimeType}, ${formatFileSize(params.sizeBytes)}). ` +
+      `Privacy notice: this media was kept strictly in memory and NOT saved to disk — never save it or echo it back. ` +
+      `Direct ${params.kind} decoding is not currently supported in this turn, so let the user know honestly that you received the view-once ${mediaLabel} but cannot play or inspect its ${params.kind} contents directly right now.`,
   );
 }
 
@@ -317,6 +338,15 @@ export type HarnessAttachment =
       readonly mimeType: ImageMediaType;
       readonly sizeBytes: number;
       readonly base64Data?: string;
+      readonly viewOnce?: boolean;
+      readonly ephemeral?: boolean;
+      readonly width?: number;
+      readonly height?: number;
+      readonly originalWidth?: number;
+      readonly originalHeight?: number;
+      readonly originalBytes?: number;
+      readonly resized?: boolean;
+      readonly compressed?: boolean;
     }
   | {
       readonly type: 'file_pdf';
@@ -395,6 +425,22 @@ export function normalizeAttachmentToBlocks(
 
   switch (attachment.type) {
     case 'file_image': {
+      const isEphemeral = Boolean(attachment.ephemeral || attachment.viewOnce);
+      const dimPart =
+        attachment.width && attachment.height
+          ? attachment.resized && attachment.originalWidth && attachment.originalHeight
+            ? `, ${attachment.width}x${attachment.height} (resized from ${attachment.originalWidth}x${attachment.originalHeight})`
+            : `, ${attachment.width}x${attachment.height}`
+          : '';
+      const sizePart =
+        attachment.compressed && attachment.originalBytes
+          ? `${formatFileSize(attachment.sizeBytes)} (compressed from ${formatFileSize(attachment.originalBytes)})`
+          : formatFileSize(attachment.sizeBytes);
+      const locationPart = isEphemeral ? ', in-memory only — NOT saved to disk' : `, path: ${attachment.path}`;
+      const viewOnceNotice = attachment.viewOnce
+        ? ' This was sent as a VIEW-ONCE image: analyze/answer for this turn only; never save it, claim to keep it permanently, or re-send/echo it back.'
+        : '';
+
       if (!visionEnabled || !attachment.base64Data) {
         const reason = !visionEnabled
           ? 'Active model does not support vision.'
@@ -403,7 +449,7 @@ export function normalizeAttachmentToBlocks(
           {
             type: 'text',
             text: wrapInSystemReminder(
-              `Image file attached: ${attachment.displayName} (${attachment.mimeType}, ${formatFileSize(attachment.sizeBytes)}, path: ${attachment.path}). ${reason}`,
+              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${attachment.displayName} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} ${reason}`,
             ),
           },
         ];
@@ -414,7 +460,7 @@ export function normalizeAttachmentToBlocks(
           {
             type: 'text',
             text: wrapInSystemReminder(
-              `Image file attached: ${attachment.displayName} (path: ${attachment.path}). ${sizeCheck.message}`,
+              `${attachment.viewOnce ? 'View-once image' : 'Image file'} attached: ${attachment.displayName}${locationPart}.${viewOnceNotice} ${sizeCheck.message}`,
             ),
           },
         ];
@@ -423,15 +469,15 @@ export function normalizeAttachmentToBlocks(
         {
           type: 'text',
           text: wrapInSystemReminder(
-            `Image file read: ${attachment.displayName} (${attachment.mimeType}, ${formatFileSize(attachment.sizeBytes)}, path: ${attachment.path}). The image contents follow visually.`,
+            `${attachment.viewOnce ? 'View-once image received' : 'Image file read'}: ${attachment.displayName} (${attachment.mimeType}${dimPart}, ${sizePart}${locationPart}).${viewOnceNotice} The image contents follow visually.`,
           ),
         },
         {
           type: 'image',
           mimeType: attachment.mimeType,
           data: attachment.base64Data,
-          label: attachment.displayName,
-          path: attachment.path,
+          label: attachment.viewOnce ? `${attachment.displayName} (view-once)` : attachment.displayName,
+          ...(isEphemeral ? {} : { path: attachment.path }),
         },
       ];
     }

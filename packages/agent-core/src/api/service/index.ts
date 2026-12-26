@@ -40,7 +40,9 @@ import {
   ModelCatalog,
   NvidiaNimProvider,
   OpenAIProvider,
+  PollinationsProvider,
   ProviderRegistry,
+  selectFallbackModel,
   selectPreferredModel,
 } from '../../providers/index.js';
 import {
@@ -76,15 +78,19 @@ import {
   handleChannelConnectRoute,
   handleChannelDisconnectRoute,
   handleConnectConnectorRoute,
+  handleContinueBackgroundTaskRoute,
   handleDeleteConnectorRoute,
+  handleDismissBackgroundTaskRoute,
   handleGatewayPairingApproveRoute,
   handleGatewayPairingListRoute,
   handleGatewayStatusRoute,
   handleGatewayWebhookRoute,
+  handleGetBackgroundTaskRoute,
   handleListBackgroundTasksRoute,
   handleListConnectorsRoute,
+  handleSendBackgroundTaskMessageRoute,
   handleStopBackgroundTaskRoute,
-  handleDismissBackgroundTaskRoute,
+  handleStreamBackgroundTasksRoute,
   handleWhatsappPairRoute,
 } from './routes/gateway.js';
 import { createDefaultGateway } from '../../gateway/index.js';
@@ -153,7 +159,8 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
     const corsHeaders = buildCorsHeaders(req, ctx.allowedOrigins);
     const method = (req.method ?? 'GET').toUpperCase();
     const url = new URL(req.url ?? '/', 'http://localhost');
-    const pathname = url.pathname;
+    const rawPathname = url.pathname.replace(/\/{2,}/g, '/');
+    const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
     if (method === 'OPTIONS') {
       applyHeaders(res, corsHeaders);
@@ -328,11 +335,31 @@ export function createAgentApiService(options: AgentApiServiceOptions): AgentApi
       return;
     }
 
+    if (method === 'GET' && pathname === '/v1/gateway/tasks/stream') {
+      await handleStreamBackgroundTasksRoute(req, res, ctx, corsHeaders);
+      return;
+    }
+
     if (pathname.startsWith('/v1/gateway/tasks/')) {
       const rest = pathname.slice('/v1/gateway/tasks/'.length);
       if (method === 'POST' && rest.endsWith('/stop')) {
         const taskId = decodePathParam(rest.slice(0, -'/stop'.length), 'taskId');
         await handleStopBackgroundTaskRoute(req, res, ctx, taskId, corsHeaders);
+        return;
+      }
+      if (method === 'POST' && rest.endsWith('/message')) {
+        const taskId = decodePathParam(rest.slice(0, -'/message'.length), 'taskId');
+        await handleSendBackgroundTaskMessageRoute(req, res, ctx, taskId, corsHeaders);
+        return;
+      }
+      if (method === 'POST' && rest.endsWith('/continue')) {
+        const taskId = decodePathParam(rest.slice(0, -'/continue'.length), 'taskId');
+        await handleContinueBackgroundTaskRoute(req, res, ctx, taskId, corsHeaders);
+        return;
+      }
+      if (method === 'GET' && !rest.includes('/')) {
+        const taskId = decodePathParam(rest, 'taskId');
+        await handleGetBackgroundTaskRoute(req, res, ctx, taskId, corsHeaders);
         return;
       }
       if (method === 'DELETE' && !rest.includes('/')) {
@@ -424,6 +451,8 @@ export interface StandaloneAgentApiOptions {
   readonly allowPrivateExtensionUrls?: boolean;
   readonly allowedOrigins?: readonly string[];
   readonly version?: string;
+  readonly coreModelTarget?: string;
+  readonly workerModelTarget?: string;
 }
 
 export async function createStandaloneAgentApiService(
@@ -457,6 +486,49 @@ export async function createStandaloneAgentApiService(
       new AnthropicProvider({ apiKey: process.env.ANTHROPIC_API_KEY.trim(), resolveModelInfo }),
     );
   }
+  const pollinationsDisabled =
+    process.env.POLLINATIONS_DISABLED?.trim().toLowerCase() === 'true';
+  if (!pollinationsDisabled) {
+    const pollinationsKey = process.env.POLLINATIONS_API_KEY?.trim();
+    const pollinationsBaseUrl = process.env.POLLINATIONS_BASE_URL?.trim() || undefined;
+    const includeCommunityModels =
+      process.env.POLLINATIONS_INCLUDE_COMMUNITY?.trim().toLowerCase() === 'true';
+
+    if (pollinationsKey) {
+      registry.register(
+        new PollinationsProvider({
+          id: 'pollinations',
+          displayName: 'Pollinations',
+          mode: 'api',
+          apiKey: pollinationsKey,
+          ...(pollinationsBaseUrl ? { baseUrl: pollinationsBaseUrl } : {}),
+          includeCommunityModels,
+          resolveModelInfo,
+        }),
+      );
+      if (process.env.POLLINATIONS_KEYLESS?.trim().toLowerCase() !== 'false') {
+        registry.register(
+          new PollinationsProvider({
+            id: 'pollinations-free',
+            displayName: 'Pollinations (Free Keyless)',
+            mode: 'keyless',
+            resolveModelInfo,
+          }),
+        );
+      }
+    } else {
+      registry.register(
+        new PollinationsProvider({
+          id: 'pollinations',
+          displayName: 'Pollinations (Free Keyless)',
+          mode: 'keyless',
+          ...(pollinationsBaseUrl ? { baseUrl: pollinationsBaseUrl } : {}),
+          includeCommunityModels,
+          resolveModelInfo,
+        }),
+      );
+    }
+  }
 
   const workspaceDir = options.workspaceDir ?? process.env.AGENT_WORKSPACE_DIR ?? process.cwd();
   const stateDir =
@@ -473,6 +545,12 @@ export async function createStandaloneAgentApiService(
     : preferredModel
       ? `${preferredModel.provider}/${preferredModel.id}`
       : undefined;
+  const discoveredFallback = defaultModelTarget
+    ? selectFallbackModel(discoveredModels, defaultModelTarget)
+    : undefined;
+  const defaultFallbackModelTarget =
+    process.env.AGENT_FALLBACK_MODEL?.trim() ||
+    (discoveredFallback ? `${discoveredFallback.provider}/${discoveredFallback.id}` : undefined);
 
   const engine = new AgentEngine({
     providerRegistry: registry,
@@ -480,6 +558,7 @@ export async function createStandaloneAgentApiService(
     env,
     stateEnv,
     defaultModelTarget,
+    defaultFallbackModelTarget,
   });
 
   toolRegistry.register(
@@ -488,7 +567,7 @@ export async function createStandaloneAgentApiService(
       providerRegistry: registry,
       catalog: registry.catalog,
       parentToolRegistry: toolRegistry,
-      defaultParentModelTarget: defaultModelTarget ?? 'gemini/gemini-2.5-flash',
+      defaultParentModelTarget: defaultModelTarget ?? 'gemini/gemini-3.5-flash',
       env,
       stateEnv,
       extensions: engine.extensions,
@@ -505,9 +584,15 @@ export async function createStandaloneAgentApiService(
 
   const allowPrivateExtensionUrls =
     options.allowPrivateExtensionUrls ?? process.env.AGENT_ALLOW_PRIVATE_MCP === 'true';
+  const coreModelTarget =
+    options.coreModelTarget ?? (process.env.AGENT_CORE_MODEL?.trim() || undefined);
+  const workerModelTarget =
+    options.workerModelTarget ?? (process.env.AGENT_WORKER_MODEL?.trim() || undefined);
   const gateway = createDefaultGateway({
     engine,
     defaultModelTarget,
+    coreModelTarget,
+    workerModelTarget,
     allowPrivateExtensionUrls,
   });
   await gateway.restoreAll().catch(() => undefined);

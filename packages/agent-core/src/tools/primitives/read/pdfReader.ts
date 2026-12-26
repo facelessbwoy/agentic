@@ -26,6 +26,11 @@ import {
   formatReadPdfPagesSummary,
   formatReadPdfSummary,
 } from '../../../prompts/attachments.js';
+import {
+  extractPdfTextWithPdfJs,
+  ocrImageBuffer,
+  renderPdfPagesToPng,
+} from '../../../utils/pdfAndOcr.js';
 
 export const MAX_PDF_PAGES_PER_READ = 10;
 export const SMALL_PDF_MAX_PAGES = 5;
@@ -198,10 +203,12 @@ function countPdfPagesFromBuffer(buf: Buffer): number {
     Number.parseInt(m[1]!, 10),
   );
   if (countMatches.length > 0) {
-    return Math.max(1, Math.max(...countMatches));
+    return countMatches.reduce((max, n) => (n > max ? n : max), 1);
   }
   return 1;
 }
+
+const MAX_TEXT_STREAM_BYTES = 256 * 1024;
 
 function extractStreamTextsFromBuffer(buf: Buffer): string[] {
   const raw = buf.toString('latin1');
@@ -210,19 +217,26 @@ function extractStreamTextsFromBuffer(buf: Buffer): string[] {
   let match: RegExpExecArray | null;
 
   while ((match = streamRe.exec(raw)) !== null) {
+    const rawStream = match[1]!;
+    if (rawStream.length === 0 || rawStream.length > MAX_TEXT_STREAM_BYTES) {
+      continue;
+    }
     const startOffset = match.index;
     const headerWindow = raw.slice(Math.max(0, startOffset - 220), startOffset);
-    const payload = Buffer.from(match[1]!, 'latin1');
+    if (/\/Subtype\s*\/Image\b/i.test(headerWindow)) {
+      continue;
+    }
+    const payload = Buffer.from(rawStream, 'latin1');
 
     let decoded = '';
     if (/\/FlateDecode/.test(headerWindow)) {
       try {
-        decoded = inflateSync(payload).toString('latin1');
+        decoded = inflateSync(payload, { maxOutputLength: MAX_TEXT_STREAM_BYTES * 8 }).toString('latin1');
       } catch {
         continue;
       }
-    } else if (/BT[\s\S]*ET/.test(match[1]!)) {
-      decoded = match[1]!;
+    } else if (/BT[\s\S]*ET/.test(rawStream)) {
+      decoded = rawStream;
     } else {
       continue;
     }
@@ -383,19 +397,27 @@ export async function readPdfFromBuffer(params: {
   }
 
   const baseInspection = inspectPdfBuffer(buffer);
+  const pdfJsText = await extractPdfTextWithPdfJs(buffer);
   const pdfInfoCount = await detectPdfInfoPageCount(env, filePath);
-  const pageCount = pdfInfoCount ?? baseInspection.pageCount;
-  const inspection: PdfInspection =
-    pageCount === baseInspection.pageCount
-      ? baseInspection
-      : {
-          ...baseInspection,
-          pageCount,
-          avgCharsPerPage:
-            pageCount > 0
-              ? baseInspection.extractedText.replace(/\s+/g, '').length / pageCount
-              : 0,
-        };
+  const pageCount = pdfInfoCount ?? (pdfJsText.ok ? pdfJsText.pageCount : baseInspection.pageCount);
+  const combinedText =
+    pdfJsText.ok && pdfJsText.extractedText.length >= baseInspection.extractedText.length
+      ? pdfJsText.extractedText
+      : baseInspection.extractedText;
+  const pageTexts =
+    pdfJsText.ok && pdfJsText.extractedText.length >= baseInspection.extractedText.length
+      ? pdfJsText.pageTexts
+      : baseInspection.pageTexts;
+  const avgCharsPerPage =
+    pageCount > 0 ? combinedText.replace(/\s+/g, '').length / pageCount : 0;
+  const inspection: PdfInspection = {
+    pageCount,
+    byteSize: buffer.byteLength,
+    isScanned: avgCharsPerPage < SCANNED_TEXT_CHARS_PER_PAGE_THRESHOLD,
+    avgCharsPerPage,
+    extractedText: combinedText,
+    pageTexts,
+  };
 
   const slice = resolvePageSlice(pageCount, pages);
   if ('error' in slice) {
@@ -515,12 +537,100 @@ export async function readPdfFromBuffer(params: {
     }
   }
 
-  // Pathway C: Graceful pure-TS text-layer fallback when pdftoppm is unavailable (or vision disabled)
+  // Pathway B2: Built-in zero-dependency rendering (pdfjs-dist + @napi-rs/canvas)
+  // + automatic offline OCR (tesseract.js) for scanned PDFs!
+  const needsVisualOrOcr = inspection.isScanned || requestedExplicitSlice || !nativePdf || pageCount > SMALL_PDF_MAX_PAGES;
+  if (needsVisualOrOcr) {
+    const rendered = await renderPdfPagesToPng(buffer, startPage, endPage);
+    if (rendered.ok && rendered.pages.length > 0) {
+      const ocrSections: string[] = [];
+      let ocrUsed = false;
+
+      if (inspection.isScanned || !visionEnabled) {
+        for (const p of rendered.pages) {
+          const ocr = await ocrImageBuffer(p.data, { timeoutMs: 25_000 });
+          if (ocr.ok && ocr.text.length > 0) {
+            ocrUsed = true;
+            ocrSections.push(`--- Page ${p.pageNumber} of ${pageCount} (OCR) ---\n${ocr.text}`);
+          } else {
+            const fallbackPageText = inspection.pageTexts[p.pageNumber - 1] ?? '';
+            ocrSections.push(
+              `--- Page ${p.pageNumber} of ${pageCount} ---\n${fallbackPageText || '(No text detected on this page)'}`,
+            );
+          }
+        }
+      }
+
+      const hint = nextRangeHint(filePath, endPage, pageCount);
+      const summary = formatReadPdfPagesSummary({
+        path: filePath,
+        renderedCount: rendered.pages.length,
+        startPage,
+        endPage,
+        totalPages: pageCount,
+        sizeBytes: buffer.byteLength,
+        isScanned: inspection.isScanned,
+      });
+
+      if (visionEnabled) {
+        const images: ImageContentBlock[] = rendered.pages.map((p) => ({
+          type: 'image',
+          mimeType: p.mimeType,
+          data: p.base64,
+          label: `${filename} page ${p.pageNumber}/${pageCount}`,
+        }));
+        const ocrBlock =
+          ocrSections.length > 0
+            ? `\n\n${ocrUsed ? 'Automatic OCR text extracted from scanned page(s):' : 'Page text:'}\n\n${ocrSections.join('\n\n')}`
+            : '';
+        return {
+          content: `${summary}${ocrBlock}${hint}`,
+          images,
+          metadata: {
+            path: filePath,
+            kind: 'pdf',
+            pathway: ocrUsed ? 'rasterized_images_with_ocr' : 'rasterized_images',
+            renderer: 'pdfjs-canvas',
+            ocrUsed,
+            pageCount,
+            startPage,
+            endPage,
+            renderedPages: images.length,
+            isScanned: inspection.isScanned,
+          },
+        };
+      }
+
+      if (ocrUsed) {
+        return {
+          content: [
+            `PDF file: ${filePath} (pages ${startPage}-${endPage} of ${pageCount}, ${formatFileSize(buffer.byteLength)}).`,
+            'Active model does not support vision; returning automatic offline OCR text extracted from rendered pages.',
+            '',
+            ocrSections.join('\n\n') + hint,
+          ].join('\n'),
+          metadata: {
+            path: filePath,
+            kind: 'pdf',
+            pathway: 'ocr_text',
+            renderer: 'pdfjs-canvas',
+            ocrUsed: true,
+            pageCount,
+            startPage,
+            endPage,
+            isScanned: inspection.isScanned,
+          },
+        };
+      }
+    }
+  }
+
+  // Pathway C: Graceful pure-TS text-layer fallback when visual rendering fails (or vision disabled)
   const hint = nextRangeHint(filePath, endPage, pageCount);
   const textSlice = formatTextLayerSlice(inspection, startPage, endPage);
   const notice = !visionEnabled
     ? 'Active model does not support vision; returning extracted text layer only.'
-    : 'pdftoppm is not installed; returning extracted text layer only. Install poppler-utils for visual rendering of scanned pages.';
+    : 'Visual page rendering was unavailable for this PDF; returning extracted text layer only.';
   const largePdfRef =
     pageCount > SMALL_PDF_MAX_PAGES
       ? formatPdfReferenceNotice({

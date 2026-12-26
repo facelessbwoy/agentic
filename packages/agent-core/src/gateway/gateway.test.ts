@@ -243,21 +243,39 @@ test('PairingStore & AgentGateway: dmPolicy pairing challenges unknown sender wi
   assert.equal(replies[1]!.text, 'Authorized response!');
 });
 
-test('AgentGateway: stages inbound media via Phase 9A, screens spoofed archives, and delivers created workspace artifacts', async () => {
+test('AgentGateway: stages inbound media via Phase 9A, screens spoofed archives, and sends files only via explicit send_file', async () => {
   let sawImageBlock = false;
   let sawSpoofNotice = false;
+  let callIndex = 0;
 
   const { engine, env } = createHarnessSetup(async function* (params): AsyncGenerator<StreamChunk> {
-    const lastUser = [...params.messages].reverse().find((m) => m.role === 'user');
-    if (Array.isArray(lastUser?.content)) {
-      for (const block of lastUser.content) {
-        if (block.type === 'image') sawImageBlock = true;
-        if (block.type === 'text' && block.text.includes('could not be processed')) {
-          sawSpoofNotice = true;
+    callIndex++;
+    if (callIndex === 1) {
+      const lastUser = [...params.messages].reverse().find((m) => m.role === 'user');
+      if (Array.isArray(lastUser?.content)) {
+        for (const block of lastUser.content) {
+          if (block.type === 'image') sawImageBlock = true;
+          if (block.type === 'text' && block.text.includes('could not be processed')) {
+            sawSpoofNotice = true;
+          }
         }
       }
+      await env.writeFile('reports/result.csv', 'col1,col2\n1,2\n');
+      yield {
+        type: 'message_complete',
+        stopReason: 'tool_use',
+        usage: { inputTokens: 10, outputTokens: 5 },
+        content: [
+          {
+            type: 'tool_use',
+            id: 'call_send_csv',
+            name: 'send_file',
+            input: { path: 'reports/result.csv', caption: 'Report ready' },
+          },
+        ],
+      };
+      return;
     }
-    await env.writeFile('reports/result.csv', 'col1,col2\n1,2\n');
     yield { type: 'text_delta', delta: 'Generated reports/result.csv for you.' };
     yield {
       type: 'message_complete',
@@ -298,6 +316,7 @@ test('AgentGateway: stages inbound media via Phase 9A, screens spoofed archives,
   assert.equal(replies[0]!.attachments?.length, 1);
   assert.equal(replies[0]!.attachments?.[0]?.filename, 'result.csv');
   assert.equal(replies[0]!.attachments?.[0]?.path, 'reports/result.csv');
+  assert.equal(replies[0]!.attachments?.[0]?.caption, 'Report ready');
 });
 
 test('WhatsAppChannelAdapter: formats XXXX-XXXX pairing codes, blocks outbound echo loops while admitting self-chat, and clears auth on loggedOut', async () => {

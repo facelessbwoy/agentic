@@ -9,6 +9,8 @@ export * from './types/providers.js';
 export * from './types/skills.js';
 export * from './types/state.js';
 export * from './utils/generators.js';
+export * from './utils/imageProcessor.js';
+export * from './utils/pdfAndOcr.js';
 
 // Phase 5A modular multi-provider layer, registry, SSE parser & live ModelCatalog
 export * from './providers/index.js';

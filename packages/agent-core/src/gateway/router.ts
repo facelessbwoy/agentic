@@ -7,21 +7,25 @@
  * - Runs `AgentEngine.run()` / `resume()` and returns chunked replies + newly created workspace files
  */
 
-import * as path from 'node:path';
+import { detectMagicSignature } from '../api/service/fileMagic.js';
 import {
   buildAttachmentContext,
-  getExtension,
   processAndStageUpload,
 } from '../api/service/files.js';
 import type { UploadedFileRef } from '../api/service/types.js';
 import type { AgentEngine } from '../loop/engine.js';
 import type { MemoryManager } from '../memory/index.js';
-import { selectPreferredModel } from '../providers/catalog.js';
-import type { ContentBlock, Message, ToolUseBlock } from '../types/messages.js';
-import type { LoopState } from '../types/state.js';
-import type { ExecutionEnvironment } from '../types/tools.js';
-import type { ConnectorManager } from './connectors.js';
+import {
+  formatViewOnceMediaReminder,
+  normalizeAttachmentToBlocks,
+  wrapInSystemReminder,
+} from '../prompts/attachments.js';
 import type { PromptSection } from '../prompts/defaults.js';
+import { selectFallbackModel, selectPreferredModel } from '../providers/catalog.js';
+import type { ContentBlock, ImageMediaType, Message, ToolUseBlock } from '../types/messages.js';
+import type { LoopState } from '../types/state.js';
+import { processImageForModel } from '../utils/imageProcessor.js';
+import type { ConnectorManager } from './connectors.js';
 import { buildWhatsappPromptSections } from './channels/whatsapp/prompts.js';
 import { createWhatsappGroupTranscriptTools } from './channels/whatsapp/tools.js';
 import {
@@ -30,9 +34,9 @@ import {
   formatDurationShort,
   isActiveTaskStatus,
   type BackgroundTaskAnnounceResult,
-  type BackgroundTaskProgressEvent,
-  type BackgroundTaskRecord,
+  type BackgroundTaskInternalEvent,
 } from './backgroundTasks.js';
+import { buildCoordinatorPromptSection } from './coordinatorPrompts.js';
 import {
   DEFAULT_QUEUE_CAP,
   PRIORITY_BACKGROUND,
@@ -56,90 +60,24 @@ import type {
   OutboundMessage,
 } from './types.js';
 
-const MAX_OUTBOUND_FILES_PER_TURN = 5;
-const MAX_OUTBOUND_FILE_BYTES = 15 * 1024 * 1024;
-const DEFAULT_GATEWAY_MAX_TURNS_PER_TURN = 20;
+import {
+  createSendFileTool,
+  MAX_OUTBOUND_FILES_PER_TURN,
+  MAX_OUTBOUND_FILE_BYTES,
+} from './sendFile.js';
+import {
+  createCorrelationId,
+  GatewayLogger,
+  type GatewayErrorRecord,
+  type GatewayHealthSnapshot,
+} from './logger.js';
+
+const DEFAULT_GATEWAY_MAX_TURNS_PER_TURN = 6;
 const DEFAULT_GATEWAY_TURN_TIMEOUT_MS = 180_000;
+const DEFAULT_DELIVERY_RETRIES = 3;
+const DEFAULT_DELIVERY_RETRY_BASE_MS = 40;
+const MODEL_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
 const GATEWAY_CONTROL_CMD_REGEX = /^(?:@[\w.-]+\s+)?\/(stop|reset|new|tasks)(?:\s+([\s\S]*))?$/i;
-const SKIP_DIR_PREFIXES = [
-  '.git/',
-  'node_modules/',
-  '.agent/',
-  '.agent-state/',
-  'uploads/',
-  'dist/',
-  '.next/',
-  '.turbo/',
-  '.cache/',
-];
-
-const MIME_BY_EXT: Readonly<Record<string, string>> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain',
-  '.md': 'text/markdown',
-  '.csv': 'text/csv',
-  '.json': 'application/json',
-  '.html': 'text/html',
-  '.zip': 'application/zip',
-};
-
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-
-function buildExcludedPrefixes(
-  env: ExecutionEnvironment,
-  stateEnv?: ExecutionEnvironment,
-): string[] {
-  const prefixes = [...SKIP_DIR_PREFIXES];
-  if (stateEnv && stateEnv.cwd && env.cwd) {
-    const rel = path.relative(env.cwd, stateEnv.cwd).split(path.sep).join('/').replace(/^\.\//, '');
-    if (rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-      const normalized = rel.endsWith('/') ? rel : `${rel}/`;
-      if (!prefixes.includes(normalized)) {
-        prefixes.push(normalized);
-      }
-    }
-  }
-  return prefixes;
-}
-
-function isExcludedWorkspacePath(relPath: string, excludedPrefixes: readonly string[]): boolean {
-  const normalized = relPath.split(path.sep).join('/').replace(/^\.\//, '');
-  return excludedPrefixes.some(
-    (prefix) => normalized.startsWith(prefix) || normalized === prefix.slice(0, -1),
-  );
-}
-
-async function snapshotWorkspaceFiles(
-  env: ExecutionEnvironment,
-  excludedPrefixes: readonly string[],
-): Promise<Map<string, number>> {
-  const result = new Map<string, number>();
-  try {
-    const entries = await env.listFiles('.', true);
-    for (const entry of entries) {
-      if (entry.isDirectory) continue;
-      if (isExcludedWorkspacePath(entry.path, excludedPrefixes)) {
-        continue;
-      }
-      let mtime = entry.sizeBytes ?? 0;
-      if (typeof env.statFile === 'function') {
-        const stat = await env.statFile(entry.path).catch(() => undefined);
-        if (stat?.exists) {
-          mtime = stat.mtimeMs || stat.size;
-        }
-      }
-      result.set(entry.path, mtime);
-    }
-  } catch {
-    // Workspace might not support listing in minimal mocks.
-  }
-  return result;
-}
 
 const MAX_SEEDED_HISTORY_MESSAGES = 60;
 const MAX_SEEDED_HISTORY_CHARS = 18_000;
@@ -332,12 +270,24 @@ export interface AgentGatewayOptions {
   readonly pairing?: PairingStore;
   readonly connectors?: ConnectorManager;
   readonly defaultModelTarget?: string;
-  /** Maximum additional tool/model loop iterations allowed per single gateway turn (default: 20). */
+  /** Optional fast model target specifically for Coordinator (core) turns. */
+  readonly coreModelTarget?: string;
+  /** Optional model target specifically for Background Worker Agent turns. */
+  readonly workerModelTarget?: string;
+  /** Maximum additional tool/model loop iterations allowed per single core turn (default: 6). */
   readonly maxTurnsPerTurn?: number;
   /** Maximum wall-clock duration in ms allowed per single gateway turn before aborting (default: 180000). */
   readonly turnTimeoutMs?: number;
   /** Maximum pending queued items per session before summarize overflow triggers (default: 20). */
   readonly queueCap?: number;
+  /** Number of retry attempts for outbound reply delivery (default: 3). */
+  readonly deliveryRetries?: number;
+  /** Base backoff delay in ms for outbound reply delivery retries (default: 40). */
+  readonly deliveryRetryBaseMs?: number;
+  /** Optional TTL in ms for caching discovered default model (default: 300000). */
+  readonly modelCacheTtlMs?: number;
+  /** Optional structured logger and health tracker. */
+  readonly logger?: GatewayLogger;
   /** Optional custom background task manager (mainly for testing). */
   readonly backgroundTasks?: BackgroundTaskManager;
   readonly onTurnError?: (err: unknown, envelope: InboundEnvelope) => void;
@@ -446,21 +396,33 @@ export class AgentGateway implements GatewayInboundSink {
   public readonly pairing: PairingStore;
   public readonly connectors?: ConnectorManager;
   public readonly backgroundTasks: BackgroundTaskManager;
+  public readonly logger: GatewayLogger;
   private readonly adapters = new Map<ChannelId, ChannelAdapter>();
   private readonly laneScheduler: PriorityLaneScheduler<InboundEnvelope | undefined>;
   private readonly activeSessionAborts = new Map<string, ActiveTurnHandle>();
   private readonly sessionResetGenerations = new Map<string, number>();
   private readonly scopedMemoryManagers = new Map<string, MemoryManager>();
   private defaultModelTarget?: string;
+  private coreModelTarget?: string;
+  private workerModelTarget?: string;
+  private readonly modelCacheTtlMs: number;
+  private cachedDiscoveredModel?: { target: string; expiresAt: number };
+  private inflightModelDiscovery?: Promise<string>;
   private readonly maxTurnsPerTurn: number;
   private readonly turnTimeoutMs: number;
+  private readonly deliveryRetries: number;
+  private readonly deliveryRetryBaseMs: number;
   private readonly onTurnError?: (err: unknown, envelope: InboundEnvelope) => void;
 
   public constructor(options: AgentGatewayOptions) {
     this.engine = options.engine;
     this.pairing = options.pairing ?? new PairingStore(options.engine.stateEnv);
     this.connectors = options.connectors;
+    this.logger = options.logger ?? new GatewayLogger();
     this.defaultModelTarget = options.defaultModelTarget;
+    this.coreModelTarget = options.coreModelTarget;
+    this.workerModelTarget = options.workerModelTarget;
+    this.modelCacheTtlMs = Math.max(0, options.modelCacheTtlMs ?? MODEL_DISCOVERY_CACHE_TTL_MS);
     this.maxTurnsPerTurn = Math.max(
       1,
       Math.floor(options.maxTurnsPerTurn ?? DEFAULT_GATEWAY_MAX_TURNS_PER_TURN),
@@ -469,38 +431,40 @@ export class AgentGateway implements GatewayInboundSink {
       100,
       Math.floor(options.turnTimeoutMs ?? DEFAULT_GATEWAY_TURN_TIMEOUT_MS),
     );
+    this.deliveryRetries = Math.max(0, Math.floor(options.deliveryRetries ?? DEFAULT_DELIVERY_RETRIES));
+    this.deliveryRetryBaseMs = Math.max(
+      5,
+      Math.floor(options.deliveryRetryBaseMs ?? DEFAULT_DELIVERY_RETRY_BASE_MS),
+    );
     this.onTurnError = options.onTurnError;
     this.laneScheduler = new PriorityLaneScheduler<InboundEnvelope | undefined>({
       cap: options.queueCap ?? DEFAULT_QUEUE_CAP,
       maxConcurrentPerLane: 1,
     });
 
-    const excludedPrefixes = buildExcludedPrefixes(this.engine.env, this.engine.stateEnv);
     this.backgroundTasks =
       options.backgroundTasks ??
       new BackgroundTaskManager({
         engine: this.engine,
         stateEnv: this.engine.stateEnv,
-        resolveModelTarget: () => this.resolveModelTarget(),
-        snapshotFiles: () => snapshotWorkspaceFiles(this.engine.env, excludedPrefixes),
-        diffCreatedFiles: async (before, after) => {
-          const created: string[] = [];
-          for (const [relPath, mtimeAfter] of after.entries()) {
-            if (isExcludedWorkspacePath(relPath, excludedPrefixes)) continue;
-            const prev = before.get(relPath);
-            if (prev === undefined || prev !== mtimeAfter) {
-              created.push(relPath);
-            }
-          }
-          return created.slice(0, MAX_OUTBOUND_FILES_PER_TURN);
-        },
-        onProgressUpdate: (event) => this.handleBackgroundTaskProgress(event),
-        onTaskSettled: (task, createdFiles) => this.announceBackgroundTaskResult(task, createdFiles),
+        resolveModelTarget: () => this.resolveWorkerModelTarget(),
+        resolveFallbackModelTarget: (primaryTarget) =>
+          this.resolveFallbackModelTarget(primaryTarget),
+        onInternalEvent: (event) => this.handleInternalBackgroundEvent(event),
       });
   }
 
   public setDefaultModelTarget(modelTarget: string): void {
     this.defaultModelTarget = modelTarget;
+    this.cachedDiscoveredModel = undefined;
+  }
+
+  public setCoreModelTarget(modelTarget: string | undefined): void {
+    this.coreModelTarget = modelTarget;
+  }
+
+  public setWorkerModelTarget(modelTarget: string | undefined): void {
+    this.workerModelTarget = modelTarget;
   }
 
   public registerAdapter(adapter: ChannelAdapter): this {
@@ -528,6 +492,14 @@ export class AgentGateway implements GatewayInboundSink {
     return this.backgroundTasks.getActiveCount();
   }
 
+  public getHealthSnapshot(): GatewayHealthSnapshot {
+    return this.logger.getHealthSnapshot();
+  }
+
+  public getRecentErrors(limit = 10): GatewayErrorRecord[] {
+    return this.logger.getRecentErrors(limit);
+  }
+
   public resolveSessionId(channelId: ChannelId, chatId: string): string {
     return `gw:${channelId}:${chatId}`;
   }
@@ -541,13 +513,60 @@ export class AgentGateway implements GatewayInboundSink {
   }
 
   private async resolveModelTarget(): Promise<string> {
+    if (this.coreModelTarget) return this.coreModelTarget;
     if (this.defaultModelTarget) return this.defaultModelTarget;
+    return this.discoverDefaultModelCached();
+  }
+
+  private async resolveWorkerModelTarget(): Promise<string> {
+    if (this.workerModelTarget) return this.workerModelTarget;
+    if (this.defaultModelTarget) return this.defaultModelTarget;
+    return this.discoverDefaultModelCached();
+  }
+
+  private async resolveFallbackModelTarget(primaryTarget: string): Promise<string | undefined> {
     const models = await this.engine.catalog.listAllModels().catch(() => []);
-    const preferred = selectPreferredModel(models);
-    if (preferred) {
-      return `${preferred.provider}/${preferred.id}`;
+    const fallback = selectFallbackModel(models, primaryTarget);
+    if (fallback) {
+      return `${fallback.provider}/${fallback.id}`;
     }
-    throw new Error('No configured LLM provider/model is available for gateway turns.');
+    if (this.workerModelTarget && this.workerModelTarget !== primaryTarget) {
+      return this.workerModelTarget;
+    }
+    if (this.defaultModelTarget && this.defaultModelTarget !== primaryTarget) {
+      return this.defaultModelTarget;
+    }
+    return undefined;
+  }
+
+  private async discoverDefaultModelCached(): Promise<string> {
+    const now = Date.now();
+    if (this.cachedDiscoveredModel && now < this.cachedDiscoveredModel.expiresAt) {
+      return this.cachedDiscoveredModel.target;
+    }
+    if (this.inflightModelDiscovery) {
+      return this.inflightModelDiscovery;
+    }
+    this.inflightModelDiscovery = (async () => {
+      try {
+        const models = await this.engine.catalog.listAllModels().catch(() => []);
+        const preferred = selectPreferredModel(models);
+        if (preferred) {
+          const target = `${preferred.provider}/${preferred.id}`;
+          if (this.modelCacheTtlMs > 0) {
+            this.cachedDiscoveredModel = {
+              target,
+              expiresAt: Date.now() + this.modelCacheTtlMs,
+            };
+          }
+          return target;
+        }
+        throw new Error('No configured LLM provider/model is available for gateway turns.');
+      } finally {
+        this.inflightModelDiscovery = undefined;
+      }
+    })();
+    return this.inflightModelDiscovery;
   }
 
   private enqueueSession(
@@ -569,16 +588,65 @@ export class AgentGateway implements GatewayInboundSink {
     }).promise;
   }
 
-  private async deliverMessage(envelope: InboundEnvelope, msg: OutboundMessage): Promise<void> {
-    if (envelope.reply) {
-      await envelope.reply(msg);
-      return;
+  private async deliverMessage(
+    envelope: InboundEnvelope,
+    msg: OutboundMessage,
+    corrId?: string,
+  ): Promise<void> {
+    const cid = corrId ?? envelope.correlationId ?? createCorrelationId('send');
+    const sendStart = Date.now();
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt <= this.deliveryRetries; attempt++) {
+      try {
+        if (envelope.reply) {
+          await envelope.reply(msg);
+        } else {
+          const adapter = this.adapters.get(envelope.channelId);
+          if (!adapter) {
+            throw new Error(`No registered channel adapter for "${envelope.channelId}".`);
+          }
+          await adapter.send(msg);
+        }
+        const durationMs = Date.now() - sendStart;
+        this.logger.recordTiming('send', durationMs);
+        this.logger.log('reply_send', {
+          corrId: cid,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          durationMs,
+          data: {
+            ok: true,
+            attempt: attempt + 1,
+            attachments: msg.attachments?.length ?? 0,
+          },
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        this.logger.log('reply_send', {
+          corrId: cid,
+          level: attempt < this.deliveryRetries ? 'warn' : 'error',
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          detail: err instanceof Error ? err.message : String(err),
+          data: { ok: false, attempt: attempt + 1, maxAttempts: this.deliveryRetries + 1 },
+        });
+        if (attempt < this.deliveryRetries) {
+          const delayMs = Math.min(2_000, this.deliveryRetryBaseMs * 2 ** attempt);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
     }
-    const adapter = this.adapters.get(envelope.channelId);
-    if (!adapter) {
-      throw new Error(`No registered channel adapter for "${envelope.channelId}".`);
-    }
-    await adapter.send(msg);
+
+    this.logger.log('error', {
+      corrId: cid,
+      channelId: envelope.channelId,
+      chatId: envelope.chatId,
+      reason: 'delivery_failed',
+      detail: lastErr instanceof Error ? lastErr.message : String(lastErr),
+    });
+    throw lastErr;
   }
 
   private resolveScopedMemoryManager(envelope: InboundEnvelope): MemoryManager {
@@ -593,7 +661,26 @@ export class AgentGateway implements GatewayInboundSink {
     return manager;
   }
 
-  public async handleInbound(envelope: InboundEnvelope): Promise<void> {
+  public async handleInbound(rawEnvelope: InboundEnvelope): Promise<void> {
+    const corrId = rawEnvelope.correlationId ?? createCorrelationId('gw');
+    const envelope: InboundEnvelope =
+      rawEnvelope.correlationId === corrId ? rawEnvelope : { ...rawEnvelope, correlationId: corrId };
+
+    this.logger.log('received', {
+      corrId,
+      channelId: envelope.channelId,
+      chatId: envelope.chatId,
+      senderId: envelope.senderId,
+      data: {
+        isGroup: Boolean(envelope.isGroup),
+        hasAttachments: Boolean(envelope.attachments && envelope.attachments.length > 0),
+        textLength: envelope.text.length,
+      },
+    });
+    if (typeof envelope.debounceWaitedMs === 'number') {
+      this.logger.recordTiming('debounce', envelope.debounceWaitedMs);
+    }
+
     const access = await this.pairing.checkAccess({
       channelId: envelope.channelId,
       senderId: envelope.senderId,
@@ -602,6 +689,15 @@ export class AgentGateway implements GatewayInboundSink {
       isGroup: envelope.isGroup,
       chatId: envelope.chatId,
       fromMe: envelope.fromMe,
+    });
+
+    this.logger.log('access_decision', {
+      corrId,
+      channelId: envelope.channelId,
+      chatId: envelope.chatId,
+      senderId: envelope.senderId,
+      reason: access.allowed ? 'allowed' : access.reason ?? 'denied',
+      data: { allowed: access.allowed },
     });
 
     if (!access.allowed) {
@@ -614,17 +710,29 @@ export class AgentGateway implements GatewayInboundSink {
           senderName: envelope.senderName,
         });
         if (upsert.created && upsert.request) {
-          await this.deliverMessage(envelope, {
-            channelId: envelope.channelId,
-            chatId: envelope.chatId,
-            replyToMessageId: envelope.messageId,
-            text: formatPairingChallengeReply({
+          await this.deliverMessage(
+            envelope,
+            {
               channelId: envelope.channelId,
-              senderId: envelope.senderId,
-              code: upsert.request.code,
-            }),
-          }).catch(() => undefined);
+              chatId: envelope.chatId,
+              replyToMessageId: envelope.messageId,
+              text: formatPairingChallengeReply({
+                channelId: envelope.channelId,
+                senderId: envelope.senderId,
+                code: upsert.request.code,
+              }),
+            },
+            corrId,
+          ).catch(() => undefined);
         }
+      } else {
+        this.logger.log('dropped', {
+          corrId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          senderId: envelope.senderId,
+          reason: access.reason ?? 'access_denied',
+        });
       }
       return;
     }
@@ -658,6 +766,12 @@ export class AgentGateway implements GatewayInboundSink {
         payload: envelope,
       });
       if (admitted) {
+        this.logger.log('steered', {
+          corrId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          senderId: envelope.senderId,
+        });
         return;
       }
     }
@@ -666,10 +780,23 @@ export class AgentGateway implements GatewayInboundSink {
     const summaryText = envelope.senderName
       ? `${envelope.senderName}: ${envelope.text}`
       : envelope.text;
+    this.logger.log('queued', {
+      corrId,
+      channelId: envelope.channelId,
+      chatId: envelope.chatId,
+      senderId: envelope.senderId,
+      data: { pendingInLane: this.laneScheduler.getPendingCount(sessionId) + 1 },
+    });
     await this.enqueueSession(
       sessionId,
       async (overflowSummary) => {
         if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== queuedGeneration) {
+          this.logger.log('dropped', {
+            corrId,
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            reason: 'stale_generation',
+          });
           return;
         }
         await this.processAuthorizedTurn(sessionId, envelope, queuedGeneration, overflowSummary);
@@ -803,22 +930,34 @@ export class AgentGateway implements GatewayInboundSink {
     turnGeneration: number,
     overflowSummary?: string,
   ): Promise<void> {
+    const corrId = envelope.correlationId ?? createCorrelationId('turn');
+    const turnWallStart = Date.now();
     const turnAbort = new AbortController();
     const steeringGate = new SteeringGate<InboundEnvelope>();
     const activeHandle: ActiveTurnHandle = { controller: turnAbort, steeringGate };
     this.activeSessionAborts.set(sessionId, activeHandle);
+
+    let rejectTimeout: ((err: Error) => void) | undefined;
+    const timeoutError = new Error(
+      `Gateway turn timed out after ${Math.round(this.turnTimeoutMs / 1000)}s.`,
+    );
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      rejectTimeout = reject;
+    });
+    // Prevent unhandled rejection if the turn finishes normally before the timer fires.
+    timeoutPromise.catch(() => undefined);
+
     const timeoutTimer = setTimeout(() => {
       if (!activeHandle.reason) {
         activeHandle.reason = 'timeout';
-        turnAbort.abort(
-          new Error(`Gateway turn timed out after ${Math.round(this.turnTimeoutMs / 1000)}s.`),
-        );
+        turnAbort.abort(timeoutError);
+        rejectTimeout?.(timeoutError);
       }
     }, this.turnTimeoutMs);
-    timeoutTimer.unref?.();
 
     let deliveredHistoryIds: string[] = [];
     let turnStarted = false;
+    let turnSucceeded = false;
     let historyMarked = false;
 
     const markHistoryOnce = async (): Promise<void> => {
@@ -832,12 +971,153 @@ export class AgentGateway implements GatewayInboundSink {
       }
     };
 
-    try {
+    this.logger.log('turn_start', {
+      corrId,
+      channelId: envelope.channelId,
+      chatId: envelope.chatId,
+      senderId: envelope.senderId,
+      data: { timeoutMs: this.turnTimeoutMs },
+    });
+
+    let hasViewOnceImages = false;
+
+    const scrubViewOnceImagesFromCheckpoint = async (): Promise<void> => {
+      if (!hasViewOnceImages) return;
+      try {
+        const latest = await this.engine.checkpointStore.load(sessionId);
+        if (!latest) return;
+        let changed = false;
+        const scrubbedMessages = latest.messages.map((msg) => {
+          let msgChanged = false;
+          const nextContent = msg.content.map((block): ContentBlock => {
+            if (
+              block.type === 'image' &&
+              typeof block.label === 'string' &&
+              block.label.endsWith('(view-once)')
+            ) {
+              msgChanged = true;
+              changed = true;
+              return {
+                type: 'text',
+                text: wrapInSystemReminder(
+                  `View-once image "${block.label}" was shown ephemerally on that turn and discarded — not saved to disk.`,
+                ),
+              };
+            }
+            return block;
+          });
+          return msgChanged ? { ...msg, content: nextContent } : msg;
+        });
+        if (changed) {
+          await this.engine.checkpointStore.save(sessionId, {
+            ...latest,
+            messages: scrubbedMessages,
+          });
+        }
+      } catch {
+        // Best-effort post-turn scrubbing of ephemeral view-once image bytes.
+      }
+    };
+
+    const executeTurnBody = async (): Promise<void> => {
       const modelTarget = await this.resolveModelTarget();
+      const slash = modelTarget.indexOf('/');
+      const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
+      const modelId = slash === -1 ? modelTarget : modelTarget.slice(slash + 1);
+      const modelInfo =
+        providerId && this.engine.catalog
+          ? await this.engine.catalog.resolveModel(providerId as never, modelId).catch(() => undefined)
+          : undefined;
+      const visionEnabled = modelInfo?.capabilities.vision !== false;
+
       const stagedRefs: UploadedFileRef[] = [];
+      const ephemeralBlocks: ContentBlock[] = [];
       const attachmentErrors: string[] = [];
 
       for (const att of envelope.attachments ?? []) {
+        if (att.viewOnce) {
+          // Strict privacy boundary: NEVER write view-once media to uploads/, uploads-meta.json, or workspace.
+          const detected = detectMagicSignature(att.data);
+          const isImage =
+            att.kind === 'image' ||
+            detected.kind === 'image' ||
+            att.mimeType.toLowerCase().startsWith('image/');
+          if (isImage) {
+            const processed = await processImageForModel(att.data, {
+              hintMimeType:
+                detected.kind === 'image'
+                  ? detected.mimeType
+                  : ((att.mimeType.split(';')[0]?.trim().toLowerCase() as ImageMediaType) ||
+                    'image/jpeg'),
+            });
+            if (!processed.ok) {
+              ephemeralBlocks.push({
+                type: 'text',
+                text: wrapInSystemReminder(
+                  `View-once image "${att.filename}" could not be processed in memory (${processed.message}). It was NOT saved to disk.`,
+                ),
+              });
+            } else {
+              hasViewOnceImages = true;
+              ephemeralBlocks.push(
+                ...normalizeAttachmentToBlocks(
+                  {
+                    type: 'file_image',
+                    path: '(view-once — in memory only)',
+                    displayName: att.filename,
+                    mimeType: processed.mimeType,
+                    sizeBytes: processed.processedBytes,
+                    base64Data: processed.base64,
+                    viewOnce: true,
+                    ephemeral: true,
+                    width: processed.width,
+                    height: processed.height,
+                    originalWidth: processed.originalWidth,
+                    originalHeight: processed.originalHeight,
+                    originalBytes: processed.originalBytes,
+                    resized: processed.resized,
+                    compressed: processed.compressed,
+                  },
+                  { visionEnabled },
+                ),
+              );
+            }
+            continue;
+          }
+          if (att.kind === 'video' || att.mimeType.toLowerCase().startsWith('video/')) {
+            ephemeralBlocks.push({
+              type: 'text',
+              text: formatViewOnceMediaReminder({
+                kind: 'video',
+                filename: att.filename,
+                mimeType: att.mimeType,
+                sizeBytes: att.data.byteLength,
+              }),
+            });
+            continue;
+          }
+          if (att.kind === 'audio' || att.mimeType.toLowerCase().startsWith('audio/')) {
+            ephemeralBlocks.push({
+              type: 'text',
+              text: formatViewOnceMediaReminder({
+                kind: 'audio',
+                filename: att.filename,
+                mimeType: att.mimeType,
+                sizeBytes: att.data.byteLength,
+                ptt: att.ptt,
+              }),
+            });
+            continue;
+          }
+          ephemeralBlocks.push({
+            type: 'text',
+            text: wrapInSystemReminder(
+              `View-once media "${att.filename}" (${att.mimeType}) was received and kept strictly in memory (NOT saved to disk). This media type cannot be inspected directly.`,
+            ),
+          });
+          continue;
+        }
+
         try {
           const ref = await processAndStageUpload({
             filename: att.filename,
@@ -871,12 +1151,16 @@ export class AgentGateway implements GatewayInboundSink {
       if (attributedText.length > 0) {
         contentBlocks.push({ type: 'text', text: attributedText });
       }
+      if (ephemeralBlocks.length > 0) {
+        contentBlocks.push(...ephemeralBlocks);
+      }
       if (stagedRefs.length > 0) {
         const attachmentBlocks = await buildAttachmentContext({
           attachments: stagedRefs,
           env: this.engine.env,
           stateEnv: this.engine.stateEnv,
           activeModelTarget: modelTarget,
+          visionEnabled,
         });
         contentBlocks.push(...attachmentBlocks);
       }
@@ -890,8 +1174,7 @@ export class AgentGateway implements GatewayInboundSink {
         contentBlocks.push({ type: 'text', text: '(Empty message received)' });
       }
 
-      const excludedPrefixes = buildExcludedPrefixes(this.engine.env, this.engine.stateEnv);
-      const beforeFiles = await snapshotWorkspaceFiles(this.engine.env, excludedPrefixes);
+      const outboundAttachments: OutboundAttachment[] = [];
       let savedCheckpoint = await this.engine.checkpointStore.load(sessionId);
       if (savedCheckpoint) {
         const sanitized = sanitizeDanglingCheckpoint(savedCheckpoint);
@@ -972,16 +1255,27 @@ export class AgentGateway implements GatewayInboundSink {
         memoryManager: scopedMemoryManager,
       });
 
-      const additionalTools = [...transcriptTools, ...backgroundTools];
+      const sendFileTool = createSendFileTool({
+        env: this.engine.env,
+        stateEnv: this.engine.stateEnv,
+        attachments: outboundAttachments,
+        maxFiles: MAX_OUTBOUND_FILES_PER_TURN,
+        maxBytes: MAX_OUTBOUND_FILE_BYTES,
+      });
+
+      const additionalTools = [...transcriptTools, ...backgroundTools, sendFileTool];
 
       await this.backgroundTasks.restore();
       const pendingTasksSection = this.backgroundTasks.buildPendingPromptSection(sessionId);
+
+      const coordinatorSection = buildCoordinatorPromptSection();
 
       let channelContextPrompt: string | undefined;
       let additionalSystemSections: PromptSection[] | undefined;
 
       if (envelope.channelId === 'whatsapp') {
         additionalSystemSections = [
+          coordinatorSection,
           ...buildWhatsappPromptSections({
             agentName: agentDisplayName,
             botPhoneDigits: envelope.botPhoneDigits,
@@ -1017,24 +1311,48 @@ export class AgentGateway implements GatewayInboundSink {
                 `Sender: ${speakerLabel}`,
                 `Context Rules: This is a private 1-to-1 chat isolated from all other users and group chats.`,
               ]),
-          `Big tasks: Use \`start_background_task\` for long multi-step work so you can reply naturally in plain text right away and keep chatting.`,
-          `Files created or updated in the workspace during this turn will automatically be sent back to the user on ${envelope.channelId}.`,
+          `Big tasks: Use \`start_background_task\` with a full structured brief for long multi-step work so you can reply naturally right away and keep chatting.`,
+          `Files are NOT sent automatically. Call \`send_file(path, caption?)\` explicitly to send a workspace file back to the user on ${envelope.channelId}.`,
         ].join('\n');
-        if (pendingTasksSection) {
-          additionalSystemSections = [pendingTasksSection];
-        }
+        additionalSystemSections = [
+          coordinatorSection,
+          ...(pendingTasksSection ? [pendingTasksSection] : []),
+        ];
       }
 
       if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== turnGeneration) {
         return;
       }
 
+      const fallbackModelTarget = await this.resolveFallbackModelTarget(modelTarget);
+      const maxTransientRetries = fallbackModelTarget ? 1 : undefined;
+
       const effectiveMaxTurns = (savedCheckpoint?.turnCount ?? 0) + this.maxTurnsPerTurn;
+      const setupMs = Date.now() - turnWallStart;
+      this.logger.recordTiming('setup', setupMs);
       turnStarted = true;
+      let modelReqAt = Date.now();
+      let sawFirstToken = false;
+      let toolBatchStartedAt: number | undefined;
+
+      this.logger.log('model_request', {
+        corrId,
+        channelId: envelope.channelId,
+        chatId: envelope.chatId,
+        data: {
+          modelTarget,
+          ...(fallbackModelTarget ? { fallbackModelTarget } : {}),
+          setupMs,
+          resumed: Boolean(savedCheckpoint),
+        },
+      });
+
       const generator = savedCheckpoint
         ? this.engine.resume(sessionId, attributedText || undefined, {
             overrideContent: resumeContentBlocks,
             model: modelTarget,
+            fallbackModel: fallbackModelTarget,
+            maxTransientRetries,
             maxTurns: effectiveMaxTurns,
             signal: turnAbort.signal,
             additionalSystemPrompt: channelContextPrompt,
@@ -1047,6 +1365,8 @@ export class AgentGateway implements GatewayInboundSink {
             sessionId,
             input: attributedText || envelope.text,
             model: modelTarget,
+            fallbackModel: fallbackModelTarget,
+            maxTransientRetries,
             maxTurns: effectiveMaxTurns,
             signal: turnAbort.signal,
             additionalSystemPrompt: channelContextPrompt,
@@ -1057,6 +1377,7 @@ export class AgentGateway implements GatewayInboundSink {
             initialMessages: initialMessagesForRun,
             metadata: {
               gateway: true,
+              corrId,
               channelId: envelope.channelId,
               chatId: envelope.chatId,
               canonicalChatId: envelope.canonicalChatId ?? envelope.chatId,
@@ -1070,12 +1391,61 @@ export class AgentGateway implements GatewayInboundSink {
       let terminalReason: string | undefined;
       let terminalError: string | undefined;
       while (true) {
-        const next = await generator.next();
+        if (activeHandle.reason === 'timeout') {
+          throw timeoutError;
+        }
+        const next = await Promise.race([generator.next(), timeoutPromise]);
         if (next.done) {
           terminalFinalText = next.value.finalText;
           terminalReason = next.value.reason;
           terminalError = next.value.error;
           break;
+        }
+        const ev = next.value;
+        if (ev.type === 'turn_start') {
+          modelReqAt = Date.now();
+          sawFirstToken = false;
+        } else if (ev.type === 'model_chunk' && !sawFirstToken) {
+          if (ev.chunk.type === 'text_delta' || ev.chunk.type === 'tool_call_start') {
+            sawFirstToken = true;
+            const ttftMs = Date.now() - modelReqAt;
+            this.logger.recordTiming('ttft', ttftMs);
+            this.logger.log('first_token', {
+              corrId,
+              channelId: envelope.channelId,
+              chatId: envelope.chatId,
+              durationMs: ttftMs,
+              data: { turnCount: ev.turnCount },
+            });
+          }
+        } else if (ev.type === 'recovery') {
+          this.logger.log('model_request', {
+            corrId,
+            level: 'warn',
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            reason: ev.kind,
+            detail: ev.detail,
+          });
+        } else if (ev.type === 'tool_batch_start') {
+          toolBatchStartedAt = Date.now();
+        } else if (ev.type === 'tool_result') {
+          const toolMs = ev.durationMs ?? (toolBatchStartedAt ? Date.now() - toolBatchStartedAt : undefined);
+          if (toolMs !== undefined) this.logger.recordTiming('tools', toolMs);
+          const isError =
+            Array.isArray(ev.message.content) &&
+            ev.message.content.some((b) => b.type === 'tool_result' && Boolean(b.isError));
+          this.logger.log('tool_call', {
+            corrId,
+            level: isError ? 'warn' : 'info',
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            durationMs: toolMs,
+            data: {
+              tool: ev.call.name,
+              ok: !isError,
+            },
+          });
         }
       }
 
@@ -1088,51 +1458,93 @@ export class AgentGateway implements GatewayInboundSink {
         return;
       }
 
-      const afterFiles = await snapshotWorkspaceFiles(this.engine.env, excludedPrefixes);
-      const outboundAttachments = await this.collectCreatedWorkspaceFiles(
-        beforeFiles,
-        afterFiles,
-        excludedPrefixes,
-      );
+      // Outbound attachments are strictly limited to files explicitly queued via `send_file`.
+      if (terminalReason === 'error') {
+        this.logger.log('error', {
+          corrId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          reason: 'turn_error',
+          detail: terminalError || 'Engine returned error reason.',
+        });
+      }
 
       const replyText =
         activeHandle.reason === 'timeout'
-          ? 'That task took too long and timed out — try again or break it into a smaller step.'
-          : terminalFinalText.trim() ||
-            (outboundAttachments.length > 0
-              ? `Attached ${outboundAttachments.length} workspace file(s).`
-              : terminalReason === 'max_turns'
-                ? 'I hit my step limit on that task before finishing. Send a follow-up if you want me to continue.'
-                : terminalReason === 'error' && terminalError
-                  ? `Agent error while processing your request: ${terminalError}`
+          ? 'That request took too long and timed out — try again or break it into a smaller step.'
+          : terminalReason === 'error'
+            ? terminalError
+              ? `Sorry, I ran into an error: ${terminalError}`
+              : 'Sorry, I ran into an unexpected error while processing your message.'
+            : terminalFinalText.trim() ||
+              (outboundAttachments.length > 0
+                ? `Attached ${outboundAttachments.length} file(s).`
+                : terminalReason === 'max_turns'
+                  ? 'I hit my step limit on that task before finishing. Send a follow-up if you want me to continue.'
                   : '(Completed with no text output)');
 
-      await this.deliverMessage(envelope, {
+      await this.deliverMessage(
+        envelope,
+        {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: replyText,
+          attachments: outboundAttachments.length > 0 ? outboundAttachments : undefined,
+        },
+        corrId,
+      );
+
+      if (terminalReason !== 'error' && activeHandle.reason !== 'timeout') {
+        turnSucceeded = true;
+      }
+      const totalMs = Date.now() - turnWallStart;
+      this.logger.recordTiming('total', totalMs);
+      this.logger.log('turn_complete', {
+        corrId,
         channelId: envelope.channelId,
         chatId: envelope.chatId,
-        replyToMessageId: envelope.messageId,
-        text: replyText,
-        attachments: outboundAttachments.length > 0 ? outboundAttachments : undefined,
+        durationMs: totalMs,
+        data: { reason: terminalReason ?? 'end_turn', succeeded: turnSucceeded },
       });
 
       await markHistoryOnce();
+    };
+
+    try {
+      await Promise.race([executeTurnBody(), timeoutPromise]);
     } catch (err) {
       if (
         (this.sessionResetGenerations.get(sessionId) ?? 0) === turnGeneration &&
         activeHandle.reason !== 'stop' &&
         activeHandle.reason !== 'reset'
       ) {
-        this.onTurnError?.(err, envelope);
-        const errMsg =
-          activeHandle.reason === 'timeout'
-            ? 'That task took too long and timed out — try again or break it into a smaller step.'
-            : `Agent error while processing your request: ${err instanceof Error ? err.message : String(err)}`;
-        await this.deliverMessage(envelope, {
+        const isTimeout = activeHandle.reason === 'timeout' || err === timeoutError;
+        this.logger.log(isTimeout ? 'turn_timeout' : 'error', {
+          corrId,
           channelId: envelope.channelId,
           chatId: envelope.chatId,
-          replyToMessageId: envelope.messageId,
-          text: errMsg,
-        }).catch(() => undefined);
+          senderId: envelope.senderId,
+          reason: isTimeout ? 'timeout' : 'turn_error',
+          durationMs: Date.now() - turnWallStart,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        this.onTurnError?.(err, envelope);
+        const errMsg = isTimeout
+          ? 'That request took too long and timed out — please try again or break it into a smaller step.'
+          : `Sorry, something went wrong while handling your message: ${err instanceof Error ? err.message : String(err)}`;
+        await this.deliverMessage(
+          envelope,
+          {
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            replyToMessageId: envelope.messageId,
+            text: errMsg,
+          },
+          corrId,
+        ).catch(() => undefined);
+        // Ensure undelivered message IDs do not loop forever after an honest failure reply.
+        await markHistoryOnce();
       }
     } finally {
       clearTimeout(timeoutTimer);
@@ -1142,13 +1554,32 @@ export class AgentGateway implements GatewayInboundSink {
       }
       if (turnStarted) {
         await markHistoryOnce();
+        await scrubViewOnceImagesFromCheckpoint();
       }
       if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== turnGeneration) {
         await this.engine.checkpointStore.delete?.(sessionId).catch(() => undefined);
-      } else if (withdrawnMail.length > 0 && activeHandle.reason !== 'reset') {
-        // Fallback: re-enqueue any messages admitted right as this turn closed so zero
-        // messages are silently dropped at the boundary.
-        this.requeueWithdrawnMail(sessionId, withdrawnMail, turnGeneration);
+      } else if (activeHandle.reason !== 'reset' && activeHandle.reason !== 'stop') {
+        // Requeue any unconsumed withdrawn mail AND any drained user steering messages
+        // if this turn failed or timed out so zero steered messages vanish!
+        const toRequeue: SteeringMailItem<InboundEnvelope>[] = [...withdrawnMail];
+        if (!turnSucceeded) {
+          const seenIds = new Set(toRequeue.map((i) => i.id));
+          for (const drained of activeHandle.steeringGate.getDrainedItems()) {
+            if (drained.source === 'user' && drained.payload && !seenIds.has(drained.id)) {
+              seenIds.add(drained.id);
+              toRequeue.push(drained);
+            }
+          }
+        }
+        if (toRequeue.length > 0) {
+          this.logger.log('requeued', {
+            corrId,
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            data: { count: toRequeue.length, turnSucceeded },
+          });
+          this.requeueWithdrawnMail(sessionId, toRequeue, turnGeneration);
+        }
       }
     }
   }
@@ -1178,211 +1609,124 @@ export class AgentGateway implements GatewayInboundSink {
     }
   }
 
-  private async composeNaturalTaskUpdate(
-    task: BackgroundTaskRecord,
-    instruction: string,
-    fallbackText: string,
-  ): Promise<string> {
-    try {
-      const modelTarget = task.modelTarget ?? (await this.resolveModelTarget());
-      const promptSessionId = `bg-msg:${task.taskId}:${Date.now()}`;
-      const gen = this.engine.run({
-        sessionId: promptSessionId,
-        input: instruction,
-        model: modelTarget,
-        maxTurns: 1,
-        additionalSystemPrompt: [
-          `You are ${task.origin.agentName}, texting naturally on ${task.origin.channelId}.`,
-          'Write ONE short, warm, human-sounding update in plain text. NO emojis, NO robotic status headers, NO internal tool/path jargon.',
-        ].join('\n'),
-      });
-      let text = '';
-      while (true) {
-        const next = await gen.next();
-        if (next.done) {
-          text = next.value.finalText.trim();
-          break;
-        }
-      }
-      await this.engine.checkpointStore.delete?.(promptSessionId).catch(() => undefined);
-      return text || fallbackText;
-    } catch {
-      return fallbackText;
-    }
-  }
-
-  private async handleBackgroundTaskProgress(event: BackgroundTaskProgressEvent): Promise<boolean> {
-    const adapter = this.adapters.get(event.task.origin.channelId);
-    if (!adapter) return false;
-    const elapsed = formatDurationShort(Date.now() - (event.task.startedAt ?? event.task.createdAt));
-    const latestActions = event.recentActions.slice(-3).join(', ') || 'working through it';
-    const fallback = `Quick update on ${event.task.taskId} (${event.task.description}): ${elapsed} in, currently ${latestActions}.`;
-    const text = await this.composeNaturalTaskUpdate(
-      event.task,
-      `Give a quick 1-sentence casual progress update for background task "${event.task.taskId}" (${event.task.description}). It has been running for ${elapsed} (${event.task.turnsUsed} steps) and has been ${latestActions}. Plain text only, no emojis.`,
-      fallback,
-    );
-    try {
-      await adapter.send({
-        channelId: event.task.origin.channelId,
-        chatId: event.task.origin.chatId,
-        replyToMessageId: event.task.origin.replyToMessageId,
-        text,
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async announceBackgroundTaskResult(
-    task: BackgroundTaskRecord,
-    createdFilePaths: readonly string[],
+  /**
+   * Queues a background worker milestone, question, completion, or restart event
+   * as an internal event on the originating chat lane so CORE authors the reply
+   * with full chat context (never throwaway `composeNaturalTaskUpdate` calls, and
+   * never interleaving two replies or starving live user messages).
+   */
+  private async handleInternalBackgroundEvent(
+    event: BackgroundTaskInternalEvent,
   ): Promise<BackgroundTaskAnnounceResult> {
+    const { task } = event;
     const adapter = this.adapters.get(task.origin.channelId);
     if (!adapter) {
       return { status: 'failed', detail: `No adapter registered for "${task.origin.channelId}".` };
     }
 
-    const duration = formatDurationShort(
+    const corrId = createCorrelationId('bgevt');
+    this.logger.log('task_event', {
+      corrId,
+      channelId: task.origin.channelId,
+      chatId: task.origin.chatId,
+      reason: event.kind,
+      data: { taskId: task.taskId, status: task.status },
+    });
+
+    const elapsed = formatDurationShort(
       (task.finishedAt ?? Date.now()) - (task.startedAt ?? task.createdAt),
     );
-    const outcomeLine =
-      task.status === 'completed'
-        ? `Finished "${task.description}" (${task.taskId}) in ${duration}.`
-        : task.status === 'timed_out'
-          ? `Task "${task.taskId}" (${task.description}) timed out after ${duration}.`
-          : `Task "${task.taskId}" (${task.description}) failed after ${duration}: ${task.error ?? 'unknown error'}.`;
+    const filesNote =
+      event.createdFilePaths && event.createdFilePaths.length > 0
+        ? `\nReported files (call send_file if user should receive them): ${event.createdFilePaths.join(', ')}`
+        : '';
+    const caveatsNote = task.caveats ? `\nCaveats: ${task.caveats}` : '';
 
-    const summarySnippet = (task.summary ?? task.error ?? '').trim().slice(0, 2_500);
-    const fallbackText = summarySnippet
-      ? `${outcomeLine}\n\n${summarySnippet}`
-      : outcomeLine;
-
-    const attachments = await this.loadAttachmentsFromPaths(createdFilePaths);
-
-    // Phase 1 (`steer-primary`): if a live turn is actively accepting steering AND there are
-    // no files that need immediate direct delivery, inject into the active turn cleanly.
-    const activeTurn = this.activeSessionAborts.get(task.origin.sessionId);
-    if (activeTurn && attachments.length === 0 && activeTurn.steeringGate.accepting) {
-      const steered = activeTurn.steeringGate.tryAdmit({
-        id: `bg-done-${task.taskId}`,
-        text: `${outcomeLine}\n${summarySnippet ? `Summary:\n${summarySnippet}` : ''}\nRelay this naturally to the user in plain text (no emojis).`,
-        receivedAt: Date.now(),
-        source: 'background_announce',
-      });
-      if (steered) {
-        return { status: 'steered', detail: 'Injected into active reply turn.' };
-      }
+    let internalInstruction: string;
+    if (event.kind === 'question') {
+      internalInstruction = [
+        `[Internal background event — QUESTION from ${task.taskId} ("${task.brief.goal}")]`,
+        `The background worker is blocked and needs this from the user:`,
+        event.question ?? event.summary,
+        `Write a concise, natural message in the chat's tone asking the user this question so you can pass their answer back via \`send_to_task\`.`,
+      ].join('\n');
+    } else if (event.kind === 'milestone') {
+      const ms = event.milestone;
+      internalInstruction = [
+        `[Internal background event — MILESTONE from ${task.taskId} ("${task.brief.goal}", ${elapsed} elapsed)]`,
+        ms
+          ? `Stage: ${ms.stage}\nDone: ${ms.done}\nDoing now: ${ms.doingNow}\nNext: ${ms.next}${typeof ms.percent === 'number' ? ` (${ms.percent}%)` : ''}`
+          : event.summary,
+        `Share this real milestone briefly and naturally with the user in the chat's tone. Do not add filler.`,
+      ].join('\n');
+    } else if (event.kind === 'interrupted') {
+      internalInstruction = [
+        `[Internal background event — INTERRUPTED ${task.taskId} ("${task.brief.goal}")]`,
+        event.summary,
+        `Let the user know honestly that this task was interrupted by a restart and had no checkpoint to resume from.`,
+      ].join('\n');
+    } else {
+      internalInstruction = [
+        `[Internal background event — TASK ${task.status.toUpperCase()} for ${task.taskId} ("${task.brief.goal}", ${elapsed})]`,
+        event.summary ? `Report:\n${event.summary.slice(0, 3_000)}` : `Task ended with status: ${task.status}.`,
+        caveatsNote,
+        filesNote,
+        task.canContinue
+          ? 'Note: Partial progress is saved and this task can be continued if the user wants.'
+          : '',
+        `Share the outcome naturally with the user using full chat context. Never dump raw JSON or internal IDs unnecessarily.`,
+      ]
+        .filter(Boolean)
+        .join('\n');
     }
 
-    // Phase 2 (`direct-primary`): if the chat is idle, compose a natural LLM message and
-    // deliver directly (along with any newly created workspace files).
-    if (!activeTurn && this.laneScheduler.getPendingCount(task.origin.sessionId) === 0) {
-      const text = await this.composeNaturalTaskUpdate(
-        task,
-        `Your background task "${task.taskId}" (${task.description}) finished with status "${task.status}" in ${duration}. ${summarySnippet ? `Here are the findings:\n${summarySnippet}` : ''}${attachments.length > 0 ? `\nFiles attached: ${attachments.map((a) => a.filename).join(', ')}.` : ''}\n\nWrite a concise, natural message sharing the result (plain text, no emojis).`,
-        fallbackText,
-      );
-      try {
-        await adapter.send({
-          channelId: task.origin.channelId,
-          chatId: task.origin.chatId,
-          replyToMessageId: task.origin.replyToMessageId,
-          text,
-          attachments: attachments.length > 0 ? attachments : undefined,
-        });
-        return { status: 'direct', detail: 'Delivered directly to idle chat.' };
-      } catch (err) {
-        return { status: 'failed', detail: err instanceof Error ? err.message : String(err) };
-      }
-    }
+    const sessionId = task.origin.sessionId;
+    const queuedGeneration = this.sessionResetGenerations.get(sessionId) ?? 0;
 
-    // Phase 3 (`background` queue fallback): enqueue behind foreground user messages so live
-    // conversation keeps priority while guaranteeing delivery.
+    // Enqueue behind foreground user messages on the chat's serialized lane so
+    // live replies come first and two replies NEVER interleave.
+    const synthEnvelope: InboundEnvelope = {
+      channelId: task.origin.channelId,
+      chatId: task.origin.chatId,
+      canonicalChatId: task.origin.canonicalChatId,
+      senderId: task.origin.senderId,
+      senderName: task.origin.senderName,
+      agentName: task.origin.agentName,
+      isGroup: task.origin.isGroup,
+      groupName: task.origin.groupName,
+      isSelfChat: task.origin.isSelfChat,
+      correlationId: corrId,
+      text: internalInstruction,
+      timestamp: Date.now(),
+    };
+
     void this.enqueueSession(
-      task.origin.sessionId,
+      sessionId,
       async () => {
-        const text = await this.composeNaturalTaskUpdate(
-          task,
-          `Your background task "${task.taskId}" (${task.description}) finished with status "${task.status}" in ${duration}. ${summarySnippet ? `Findings:\n${summarySnippet}` : ''}${attachments.length > 0 ? `\nFiles attached: ${attachments.map((a) => a.filename).join(', ')}.` : ''}\n\nShare the result concisely and naturally (plain text, no emojis).`,
-          fallbackText,
-        );
-        await adapter.send({
-          channelId: task.origin.channelId,
-          chatId: task.origin.chatId,
-          replyToMessageId: task.origin.replyToMessageId,
-          text,
-          attachments: attachments.length > 0 ? attachments : undefined,
-        });
+        if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== queuedGeneration) {
+          return;
+        }
+        await this.processAuthorizedTurn(sessionId, synthEnvelope, queuedGeneration);
       },
       {
         priority: PRIORITY_BACKGROUND,
         protectFromQueueOverflow: true,
-        summaryText: outcomeLine,
+        summaryText: `[${event.kind}] ${task.taskId}: ${task.brief.goal}`,
+        payload: synthEnvelope,
       },
-    ).catch(() => undefined);
+    ).catch((err) => {
+      this.logger.log('error', {
+        corrId,
+        channelId: task.origin.channelId,
+        chatId: task.origin.chatId,
+        reason: 'internal_event_failed',
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    });
 
-    return { status: 'queued', detail: 'Queued on background lane behind live messages.' };
-  }
-
-  private async loadAttachmentsFromPaths(
-    paths: readonly string[],
-  ): Promise<OutboundAttachment[]> {
-    const attachments: OutboundAttachment[] = [];
-    for (const relPath of paths) {
-      if (attachments.length >= MAX_OUTBOUND_FILES_PER_TURN) break;
-      try {
-        const b64 = await this.engine.env.readFile(relPath, 'base64');
-        const data = Buffer.from(b64, 'base64');
-        if (data.byteLength === 0 || data.byteLength > MAX_OUTBOUND_FILE_BYTES) continue;
-        const ext = getExtension(relPath);
-        attachments.push({
-          filename: path.posix.basename(relPath),
-          path: relPath,
-          mimeType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
-          data,
-          isImage: IMAGE_EXTS.has(ext),
-        });
-      } catch {
-        // Ignore transient or unreadable files.
-      }
-    }
-    return attachments;
-  }
-
-  private async collectCreatedWorkspaceFiles(
-    before: ReadonlyMap<string, number>,
-    after: ReadonlyMap<string, number>,
-    excludedPrefixes: readonly string[],
-  ): Promise<OutboundAttachment[]> {
-    const attachments: OutboundAttachment[] = [];
-    for (const [relPath, mtimeAfter] of after.entries()) {
-      if (attachments.length >= MAX_OUTBOUND_FILES_PER_TURN) break;
-      if (isExcludedWorkspacePath(relPath, excludedPrefixes)) continue;
-      const prev = before.get(relPath);
-      if (prev !== undefined && prev === mtimeAfter) {
-        continue;
-      }
-      try {
-        const b64 = await this.engine.env.readFile(relPath, 'base64');
-        const data = Buffer.from(b64, 'base64');
-        if (data.byteLength === 0 || data.byteLength > MAX_OUTBOUND_FILE_BYTES) {
-          continue;
-        }
-        const ext = getExtension(relPath);
-        const filename = path.posix.basename(relPath);
-        attachments.push({
-          filename,
-          path: relPath,
-          mimeType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
-          data,
-          isImage: IMAGE_EXTS.has(ext),
-        });
-      } catch {
-        // Ignore transient or unreadable files.
-      }
-    }
-    return attachments;
+    return {
+      status: 'queued',
+      detail: `Queued ${event.kind} internal event on chat lane for Core to write.`,
+    };
   }
 }

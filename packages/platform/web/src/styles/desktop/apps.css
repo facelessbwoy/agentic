@@ -90,5 +90,23 @@
     justify-content: flex-end;
     gap: 12px;
   }
+
+  .gw-health-metrics {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .bg-task-msg-form {
+    flex-direction: row;
+    align-items: flex-end;
+  }
+
+  .bg-task-msg-form textarea {
+    flex: 1;
+  }
+
+  .bg-task-msg-form .btn {
+    align-self: flex-end;
+    white-space: nowrap;
+  }
 }
 

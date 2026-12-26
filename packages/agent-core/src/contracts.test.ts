@@ -6,6 +6,7 @@ import {
   GenericOpenAICompatProvider,
   NvidiaNimProvider,
   OpenAIProvider,
+  PollinationsProvider,
   accumulateUsage,
   classifyStatusCode,
   createInitialLoopState,
@@ -113,6 +114,8 @@ test('all providers implement LLMProvider and honor AbortSignal before network I
       displayName: 'OpenRouter',
       baseUrl: 'https://openrouter.ai/api/v1',
     }),
+    new PollinationsProvider(),
+    new PollinationsProvider({ id: 'pollinations-api', mode: 'api', apiKey: 'sk_test' }),
     new GeminiProvider(),
   ];
 

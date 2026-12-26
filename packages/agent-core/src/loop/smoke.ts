@@ -16,6 +16,7 @@ import {
   ModelCatalog,
   NvidiaNimProvider,
   OpenAIProvider,
+  PollinationsProvider,
   ProviderRegistry,
   type CatalogCapableProvider,
 } from '../providers/index.js';
@@ -39,11 +40,20 @@ function detectProvider(): { provider: CatalogCapableProvider; label: string } |
     gemini: process.env.GEMINI_API_KEY?.trim()
       ? { label: 'gemini', provider: new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY.trim() }) }
       : undefined,
+    pollinations: process.env.POLLINATIONS_API_KEY?.trim()
+      ? {
+          label: 'pollinations',
+          provider: new PollinationsProvider({ apiKey: process.env.POLLINATIONS_API_KEY.trim() }),
+        }
+      : {
+          label: 'pollinations-free',
+          provider: new PollinationsProvider({ mode: 'keyless' }),
+        },
   };
 
   const preferred = process.env.AGENT_SMOKE_PROVIDER?.trim().toLowerCase();
   if (preferred && candidates[preferred]) return candidates[preferred]!;
-  for (const key of ['nvidia', 'openai', 'anthropic', 'gemini']) {
+  for (const key of ['nvidia', 'openai', 'anthropic', 'gemini', 'pollinations']) {
     if (candidates[key]) return candidates[key]!;
   }
   return null;

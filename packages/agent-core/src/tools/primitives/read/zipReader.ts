@@ -20,6 +20,10 @@ import {
 } from '../../../prompts/attachments.js';
 import type { DocumentContentBlock, ImageContentBlock, ImageMediaType } from '../../../types/messages.js';
 import type { ExecutionEnvironment, ToolContext } from '../../../types/tools.js';
+import {
+  formatImageProcessingSummary,
+  processImageForModel,
+} from '../../../utils/imageProcessor.js';
 import { isVisionModelEnabled, readPdfFromBuffer } from './pdfReader.js';
 
 export const MAX_ZIP_ARCHIVE_FILES = 1_000;
@@ -765,13 +769,21 @@ export async function readZipArchiveDocument(params: {
         },
       };
     }
+    const processed = await processImageForModel(entryBuf, { hintMimeType: magic.mimeType });
+    if (!processed.ok) {
+      return {
+        content: `Cannot read image entry "${entryPath}" inside "${filePath}": ${processed.message}`,
+        isError: true,
+        metadata: { path: filePath, entry: entryPath, kind: 'zip_entry' },
+      };
+    }
     return {
-      content: `Image entry loaded: "${virtualPath}" (${magic.mimeType}, ${formatFileSize(entryBuf.byteLength)}).`,
+      content: `Image entry loaded: "${virtualPath}" (${formatImageProcessingSummary(processed)}).`,
       images: [
         {
           type: 'image',
-          mimeType: magic.mimeType,
-          data: entryBuf.toString('base64'),
+          mimeType: processed.mimeType,
+          data: processed.base64,
           label: virtualPath,
           path: virtualPath,
         },
@@ -780,8 +792,16 @@ export async function readZipArchiveDocument(params: {
         path: filePath,
         entry: entryPath,
         kind: 'image',
-        mimeType: magic.mimeType,
-        byteSize: entryBuf.byteLength,
+        mimeType: processed.mimeType,
+        originalMimeType: processed.originalMimeType,
+        byteSize: processed.processedBytes,
+        originalBytes: processed.originalBytes,
+        width: processed.width,
+        height: processed.height,
+        originalWidth: processed.originalWidth,
+        originalHeight: processed.originalHeight,
+        resized: processed.resized,
+        compressed: processed.compressed,
       },
     };
   }

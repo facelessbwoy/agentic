@@ -27,6 +27,7 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import type { ExecutionEnvironment } from '../../../types/tools.js';
+import { createCorrelationId, type GatewayLogger } from '../../logger.js';
 import type { PairingStore } from '../../pairing.js';
 import type {
   ChannelAdapter,
@@ -271,7 +272,14 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         await this.flushBufferedTurn(items);
       },
       onError: (err) => {
-        this.lastError = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = msg;
+        this.getLogger()?.log('error', {
+          corrId: createCorrelationId('wa'),
+          channelId: this.id,
+          reason: 'debouncer_error',
+          detail: msg,
+        });
       },
     });
     this.downloadMedia = options.downloadMedia;
@@ -814,7 +822,15 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       }
       for (const msg of upsert.messages) {
         void this.handleUpsertMessage(msg, upsert.type).catch((err) => {
-          this.lastError = err instanceof Error ? err.message : String(err);
+          const detail = err instanceof Error ? err.message : String(err);
+          this.lastError = detail;
+          this.getLogger()?.log('error', {
+            corrId: createCorrelationId('wa'),
+            channelId: this.id,
+            chatId: msg.key?.remoteJid ?? undefined,
+            reason: 'upsert_error',
+            detail,
+          });
         });
       }
     });
@@ -1022,8 +1038,13 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       return extracted.text.trim();
     }
     if (extracted.media) {
-      if (extracted.media.kind === 'image') return '[Image attached]';
-      if (extracted.media.kind === 'audio') return '[Audio message]';
+      const vo = Boolean(extracted.media.viewOnce);
+      if (extracted.media.kind === 'image') return vo ? '[View-once image]' : '[Image attached]';
+      if (extracted.media.kind === 'video') return vo ? '[View-once video]' : '[Video attached]';
+      if (extracted.media.kind === 'audio') {
+        if (vo) return extracted.media.ptt ? '[View-once voice note]' : '[View-once audio]';
+        return extracted.media.ptt ? '[Voice note]' : '[Audio message]';
+      }
       return `[Document attached: ${extracted.media.filename}]`;
     }
     return '';
@@ -1267,6 +1288,11 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     }) | undefined;
     const remoteJid = key?.remoteJid;
     if (!remoteJid) {
+      this.getLogger()?.log('dropped', {
+        corrId: createCorrelationId('wa'),
+        channelId: this.id,
+        reason: 'missing_remote_jid',
+      });
       return;
     }
 
@@ -1458,6 +1484,13 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     }
 
     if (!decision.accept) {
+      this.getLogger()?.log('dropped', {
+        corrId: createCorrelationId('wa'),
+        channelId: this.id,
+        chatId: remoteJid,
+        senderId,
+        reason: decision.reason ?? 'loop_guard_rejected',
+      });
       return;
     }
 
@@ -1713,10 +1746,40 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       this.phoneNumber ?? (this.linkedJid ? normalizeJidDigits(this.linkedJid) : undefined);
     const botLidDigits = this.linkedLid ? normalizeJidDigits(this.linkedLid) : undefined;
 
-    void this.sock?.sendPresenceUpdate?.('composing', latest.chatId).catch(() => undefined);
+    const corrId = createCorrelationId('wa');
+    const debounceWaitedMs = Math.max(0, Date.now() - first.timestamp);
+    this.getLogger()?.log('debounce_flush', {
+      corrId,
+      channelId: this.id,
+      chatId: latest.chatId,
+      senderId: latest.senderId,
+      data: {
+        batchSize: items.length,
+        attachments: mergedAttachments.length,
+      },
+    });
+
+    const sendComposing = (): void => {
+      void this.sock?.sendPresenceUpdate?.('composing', latest.chatId).catch(() => undefined);
+    };
+    sendComposing();
+    const COMPOSING_KEEPALIVE_MS = 8_000;
+    const presenceTimer = setInterval(() => {
+      sendComposing();
+      this.getLogger()?.log('presence_keepalive', {
+        corrId,
+        channelId: this.id,
+        chatId: latest.chatId,
+        data: { presence: 'composing' },
+      });
+    }, COMPOSING_KEEPALIVE_MS);
+    presenceTimer.unref?.();
+
     try {
       await this.gateway.handleInbound({
         channelId: this.id,
+        correlationId: corrId,
+        debounceWaitedMs,
         chatId: latest.chatId,
         canonicalChatId: latest.canonicalChatId,
         senderId: latest.senderId,
@@ -1747,7 +1810,13 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         raw: latest.msg,
       });
     } finally {
+      clearInterval(presenceTimer);
       void this.sock?.sendPresenceUpdate?.('paused', latest.chatId).catch(() => undefined);
     }
+  }
+
+  private getLogger(): GatewayLogger | undefined {
+    const maybe = (this.gateway as unknown as { logger?: GatewayLogger }).logger;
+    return maybe;
   }
 }

@@ -3,9 +3,13 @@
  */
 
 export * from './types.js';
+export * from './logger.js';
+export * from './atomicWrite.js';
+export * from './coordinatorPrompts.js';
 export * from './lanes.js';
 export * from './backgroundTasks.js';
 export * from './pairing.js';
+export * from './sendFile.js';
 export * from './router.js';
 export * from './connectors.js';
 export * from './channels/chunker.js';
@@ -34,17 +38,23 @@ import { TelegramChannelAdapter } from './channels/telegram/index.js';
 import { GenericWebhookChannelAdapter } from './channels/webhook/index.js';
 import { WhatsAppChannelAdapter } from './channels/whatsapp/index.js';
 
+import { createCorrelationId, GatewayLogger } from './logger.js';
+
 export interface CreateDefaultGatewayOptions {
   readonly engine: AgentEngine;
   readonly defaultModelTarget?: string;
+  readonly coreModelTarget?: string;
+  readonly workerModelTarget?: string;
   readonly allowPrivateExtensionUrls?: boolean;
   readonly fetchImpl?: typeof fetch;
+  readonly logger?: GatewayLogger;
 }
 
 export interface DefaultGatewayBundle {
   readonly gateway: AgentGateway;
   readonly pairing: PairingStore;
   readonly connectors: ConnectorManager;
+  readonly logger: GatewayLogger;
   readonly whatsapp: WhatsAppChannelAdapter;
   readonly telegram: TelegramChannelAdapter;
   readonly discord: DiscordChannelAdapter;
@@ -56,6 +66,7 @@ export function createDefaultGateway(
   options: CreateDefaultGatewayOptions,
 ): DefaultGatewayBundle {
   const { engine } = options;
+  const logger = options.logger ?? new GatewayLogger();
   const pairing = new PairingStore(engine.stateEnv);
   const connectors = new ConnectorManager({
     toolRegistry: engine.toolRegistry,
@@ -69,7 +80,20 @@ export function createDefaultGateway(
     engine,
     pairing,
     connectors,
+    logger,
     defaultModelTarget: options.defaultModelTarget,
+    coreModelTarget: options.coreModelTarget,
+    workerModelTarget: options.workerModelTarget,
+    onTurnError: (err, envelope) => {
+      logger.log('error', {
+        corrId: envelope.correlationId ?? createCorrelationId('gw'),
+        channelId: envelope.channelId,
+        chatId: envelope.chatId,
+        senderId: envelope.senderId,
+        reason: 'on_turn_error',
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    },
   });
 
   const whatsapp = new WhatsAppChannelAdapter({
@@ -108,6 +132,7 @@ export function createDefaultGateway(
     gateway,
     pairing,
     connectors,
+    logger,
     whatsapp,
     telegram,
     discord,

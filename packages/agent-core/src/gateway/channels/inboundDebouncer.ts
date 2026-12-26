@@ -12,7 +12,7 @@
  *   commands like `/stop`, `/reset`, `/new`, `/status`).
  */
 
-export const DEFAULT_INBOUND_DEBOUNCE_MS = 2_000;
+export const DEFAULT_INBOUND_DEBOUNCE_MS = 800;
 export const DEFAULT_INBOUND_MAX_WAIT_MS = 8_000;
 export const DEFAULT_INBOUND_MAX_TRACKED_KEYS = 2_048;
 

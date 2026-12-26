@@ -25,9 +25,13 @@ async function main(): Promise<void> {
 
   // Forward /health and /v1/* BEFORE any Express body parser so the API service
   // owns raw streaming bodies, size limits, Bearer auth, CORS, and SSE frames.
+  const isApiPath = (rawUrl?: string): boolean => {
+    const pathname = (rawUrl || '/').split('?')[0]?.replace(/\/{2,}/g, '/') || '/';
+    return pathname === '/health' || pathname === '/v1' || pathname.startsWith('/v1/');
+  };
+
   app.use((req, res, next) => {
-    const pathname = (req.url || '/').split('?')[0] || '/';
-    if (pathname === '/health' || pathname === '/v1' || pathname.startsWith('/v1/')) {
+    if (isApiPath(req.originalUrl || req.url)) {
       void apiService.handleRequest(req, res);
       return;
     }
@@ -52,6 +56,10 @@ async function main(): Promise<void> {
     const indexHtml = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (req, res, next) => {
+      if (isApiPath(req.originalUrl || req.url)) {
+        res.status(404).json({ error: { message: 'API route not found', type: 'not_found_error' } });
+        return;
+      }
       if (!fs.existsSync(indexHtml)) {
         next();
         return;

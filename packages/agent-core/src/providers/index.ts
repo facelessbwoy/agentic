@@ -8,6 +8,7 @@ export * from './sse.js';
 export * from './catalog.js';
 export * from './openai-compat/helpers.js';
 export * from './openai-compat/base.js';
+export * from './openai-compat/pollinations.js';
 export * from './openai/index.js';
 export * from './nvidia/index.js';
 export * from './anthropic/index.js';

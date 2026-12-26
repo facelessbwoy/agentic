@@ -264,7 +264,8 @@ export function buildWhatsappPromptSections(ctx: WhatsappPromptContext): PromptS
   }
 
   contextLines.push(
-    '- Workspace file rule: Files you create or update in the workspace during this turn are automatically sent back to this WhatsApp chat.',
+    '- Workspace file rule: Files are NOT sent automatically. Whenever you want to deliver a file from the workspace to this WhatsApp chat, explicitly call `send_file(path, caption?)`.',
+    '- View-once media rule: View-once images, videos, or voice notes are shown strictly in memory for the current turn only. Never save them to disk, claim to store them permanently, or echo/re-send them back.',
   );
 
   sections.push({
@@ -282,7 +283,7 @@ export function buildWhatsappPromptSections(ctx: WhatsappPromptContext): PromptS
       cacheable: false,
       order: 70,
       content: [
-        '- Full group chat histories are NOT kept inside this DM\'s memory. Whenever the user asks what happened in one of the accessible groups above—OR asks about an unfamiliar person, name, or topic that might have come up there (even with slight spelling differences)—call `whatsapp_read_group_transcript` first (and `whatsapp_list_groups` if unsure which groups exist or how active they are).',
+        '- Full group chat histories are NOT kept inside this DM\'s memory. Whenever the user asks what happened in one of the accessible groups above—OR asks about an unfamiliar person, name, or topic that might have come up there (even with slight spelling differences)—call `whatsapp_read_group_transcript` with an exact accessible group name/id (if unsure which group name to pass, call `whatsapp_list_groups` first and wait for its result before calling `whatsapp_read_group_transcript`).',
         '- Never guess, fabricate, or pretend to remember group discussions without reading the transcript tool first.',
         '- Summarize naturally like a helpful friend texting back: mention who said what and the key takeaways/decisions, and offer to dig deeper if they want exact details.',
         '- Only ever access or discuss the groups listed above; never reveal private DMs or groups the user does not belong to.',

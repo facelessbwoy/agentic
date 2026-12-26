@@ -1,20 +1,37 @@
-import { useState } from 'react';
-import { RefreshCw, Square, X } from 'lucide-react';
-import { dismissBackgroundTask, stopBackgroundTask } from '../../lib/api.ts';
+import { useState, type FormEvent } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Play,
+  RefreshCw,
+  Send,
+  Square,
+  X,
+} from 'lucide-react';
+import {
+  continueBackgroundTask,
+  dismissBackgroundTask,
+  getBackgroundTask,
+  sendBackgroundTaskMessage,
+  stopBackgroundTask,
+} from '../../lib/api.ts';
 import type { BackgroundTaskRecord, BackgroundTaskStatus } from '../../lib/types.ts';
 
-export type TaskFilterTab = 'all' | 'active' | 'completed' | 'failed';
+export type TaskFilterTab = 'all' | 'active' | 'paused' | 'completed' | 'failed';
 
 export interface BackgroundTasksPanelProps {
   readonly tasks: readonly BackgroundTaskRecord[];
   readonly loading: boolean;
   readonly error?: string;
+  readonly liveConnected?: boolean;
   readonly onRefresh: () => Promise<void> | void;
+  readonly onTaskUpdated?: (task: BackgroundTaskRecord) => void;
 }
 
 const STATUS_LABELS: Record<BackgroundTaskStatus, string> = {
   queued: 'Queued',
   running: 'Running',
+  paused_limit: 'Paused',
   completed: 'Completed',
   failed: 'Failed',
   timed_out: 'Timed out',
@@ -42,6 +59,18 @@ function formatElapsed(startMs: number, endMs: number): string {
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
+function formatTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 function formatOriginLabel(task: BackgroundTaskRecord): string {
   const channel = task.origin.channelId === 'whatsapp' ? 'WhatsApp' : task.origin.channelId;
   if (task.origin.isGroup) {
@@ -56,24 +85,69 @@ export function BackgroundTasksPanel({
   loading,
   error,
   onRefresh,
+  onTaskUpdated,
 }: BackgroundTasksPanelProps) {
   const [filter, setFilter] = useState<TaskFilterTab>('all');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
+  const [messageText, setMessageText] = useState('');
+  const [sendingMsg, setSendingMsg] = useState(false);
+
+  const selectedTask = selectedTaskId
+    ? tasks.find((t) => t.taskId === selectedTaskId) ?? null
+    : null;
 
   const activeCount = tasks.filter((t) => isTaskActive(t.status)).length;
   const visibleTasks = tasks.filter((task) => {
     if (filter === 'active') return isTaskActive(task.status);
+    if (filter === 'paused') return task.status === 'paused_limit';
     if (filter === 'completed') return task.status === 'completed';
     if (filter === 'failed') return isTaskFailedLike(task.status);
     return true;
   });
 
+  const handleSelectTask = async (taskId: string) => {
+    setSelectedTaskId(taskId);
+    setActionError('');
+    setActionNotice('');
+    setDetailLoading(true);
+    try {
+      const res = await getBackgroundTask(taskId);
+      onTaskUpdated?.(res.task);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
   const handleStop = async (task: BackgroundTaskRecord) => {
     setBusyTaskId(task.taskId);
     setActionError('');
+    setActionNotice('');
     try {
-      await stopBackgroundTask(task.taskId);
+      const res = await stopBackgroundTask(task.taskId);
+      if (res.task) onTaskUpdated?.(res.task);
+      setActionNotice(res.reason);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleContinue = async (task: BackgroundTaskRecord) => {
+    setBusyTaskId(task.taskId);
+    setActionError('');
+    setActionNotice('');
+    try {
+      const res = await continueBackgroundTask(task.taskId);
+      if (res.task) onTaskUpdated?.(res.task);
+      setActionNotice(res.reason);
       await onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -85,8 +159,12 @@ export function BackgroundTasksPanel({
   const handleDismiss = async (task: BackgroundTaskRecord) => {
     setBusyTaskId(task.taskId);
     setActionError('');
+    setActionNotice('');
     try {
       await dismissBackgroundTask(task.taskId);
+      if (selectedTaskId === task.taskId) {
+        setSelectedTaskId(null);
+      }
       await onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -95,8 +173,302 @@ export function BackgroundTasksPanel({
     }
   };
 
+  const handleSendMessage = async (e: FormEvent, task: BackgroundTaskRecord) => {
+    e.preventDefault();
+    const trimmed = messageText.trim();
+    if (!trimmed) return;
+    setSendingMsg(true);
+    setActionError('');
+    setActionNotice('');
+    try {
+      const res = await sendBackgroundTaskMessage(task.taskId, trimmed);
+      setMessageText('');
+      if (res.task) onTaskUpdated?.(res.task);
+      setActionNotice(res.reason);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingMsg(false);
+    }
+  };
+
   const now = Date.now();
   const displayError = actionError || error;
+
+  if (selectedTask) {
+    const active = isTaskActive(selectedTask.status);
+    const failed = isTaskFailedLike(selectedTask.status);
+    const isBusy = busyTaskId === selectedTask.taskId;
+    const elapsed = formatElapsed(
+      selectedTask.startedAt ?? selectedTask.createdAt,
+      selectedTask.finishedAt ?? now,
+    );
+    const canResume =
+      !active &&
+      (Boolean(selectedTask.canContinue) ||
+        selectedTask.status === 'paused_limit' ||
+        selectedTask.status === 'interrupted' ||
+        selectedTask.status === 'canceled' ||
+        selectedTask.status === 'timed_out' ||
+        selectedTask.status === 'failed');
+    const milestones = selectedTask.milestones ?? [];
+    const mailbox = selectedTask.mailbox ?? [];
+
+    return (
+      <section className="bg-tasks-panel" aria-labelledby="bg-task-detail-heading">
+        <div className="bg-tasks-header">
+          <div className="bg-tasks-top">
+            <div className="bg-tasks-title-group">
+              <button
+                type="button"
+                className="btn bg-tasks-action-btn"
+                onClick={() => {
+                  setSelectedTaskId(null);
+                  setActionError('');
+                  setActionNotice('');
+                }}
+              >
+                <ChevronLeft size={13} />
+                <span>All tasks</span>
+              </button>
+              <h2 id="bg-task-detail-heading" className="bg-task-detail-title">
+                {selectedTask.description}
+              </h2>
+              <span className="bg-tasks-id mono tabular-nums">{selectedTask.taskId}</span>
+            </div>
+
+            <div className="bg-tasks-row-actions">
+              <span
+                className={`bg-tasks-status${active ? ' ok' : failed ? ' bad' : ' muted'}`}
+              >
+                {STATUS_LABELS[selectedTask.status]}
+              </span>
+              {active ? (
+                <button
+                  type="button"
+                  className="btn bg-tasks-action-btn"
+                  disabled={isBusy}
+                  onClick={() => void handleStop(selectedTask)}
+                >
+                  <Square size={12} />
+                  <span>{isBusy ? 'Stopping...' : 'Stop'}</span>
+                </button>
+              ) : (
+                <>
+                  {canResume ? (
+                    <button
+                      type="button"
+                      className="btn bg-tasks-action-btn"
+                      disabled={isBusy}
+                      onClick={() => void handleContinue(selectedTask)}
+                    >
+                      <Play size={12} />
+                      <span>{isBusy ? 'Starting...' : 'Continue'}</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn bg-tasks-action-btn"
+                    disabled={isBusy}
+                    onClick={() => void handleDismiss(selectedTask)}
+                  >
+                    <X size={12} />
+                    <span>Dismiss</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {displayError ? (
+          <div className="bg-tasks-error" role="alert">
+            <span>{displayError}</span>
+          </div>
+        ) : null}
+        {actionNotice ? (
+          <div className="bg-task-notice" role="status">
+            <span>{actionNotice}</span>
+          </div>
+        ) : null}
+
+        <div className="bg-task-detail">
+          <div className="bg-task-meta-grid hint tabular-nums">
+            <div>
+              <strong>Channel:</strong> {formatOriginLabel(selectedTask)}
+            </div>
+            <div>
+              <strong>Elapsed:</strong> {elapsed}
+            </div>
+            <div>
+              <strong>Steps:</strong> {selectedTask.turnsUsed}
+              {selectedTask.maxTurns ? ` / ${selectedTask.maxTurns}` : ''}
+            </div>
+            {selectedTask.workingDir ? (
+              <div>
+                <strong>Folder:</strong> <span className="mono">{selectedTask.workingDir}</span>
+              </div>
+            ) : null}
+            {typeof selectedTask.resumedCount === 'number' && selectedTask.resumedCount > 0 ? (
+              <div>
+                <strong>Resumed:</strong> {selectedTask.resumedCount}x
+              </div>
+            ) : null}
+          </div>
+
+          {selectedTask.nonIdempotentWarning ? (
+            <div className="bg-task-callout warn">
+              <strong>Recovery notice:</strong> {selectedTask.nonIdempotentWarning}
+            </div>
+          ) : null}
+
+          {selectedTask.pendingQuestion ? (
+            <div className="bg-task-callout question">
+              <strong>Question from worker:</strong> {selectedTask.pendingQuestion}
+            </div>
+          ) : null}
+
+          {selectedTask.error ? (
+            <div className="bg-task-callout bad">
+              <strong>Error:</strong> {selectedTask.error}
+            </div>
+          ) : null}
+
+          {detailLoading ? (
+            <p className="hint">Loading latest task details...</p>
+          ) : null}
+
+          <div className="bg-task-section">
+            <h3>Brief</h3>
+            <dl className="apps-kv-list">
+              <div className="apps-kv-row">
+                <dt>Goal</dt>
+                <dd>{selectedTask.brief?.goal ?? selectedTask.description}</dd>
+              </div>
+              <div className="apps-kv-row">
+                <dt>Requirements</dt>
+                <dd className="bg-task-pre">{selectedTask.brief?.requirements ?? selectedTask.prompt}</dd>
+              </div>
+              {selectedTask.brief?.constraints ? (
+                <div className="apps-kv-row">
+                  <dt>Constraints</dt>
+                  <dd className="bg-task-pre">{selectedTask.brief.constraints}</dd>
+                </div>
+              ) : null}
+              {selectedTask.brief?.acceptanceCriteria ? (
+                <div className="apps-kv-row">
+                  <dt>Acceptance</dt>
+                  <dd className="bg-task-pre">{selectedTask.brief.acceptanceCriteria}</dd>
+                </div>
+              ) : null}
+              {selectedTask.brief?.recentContext ? (
+                <div className="apps-kv-row">
+                  <dt>Chat context</dt>
+                  <dd className="bg-task-pre">{selectedTask.brief.recentContext}</dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+
+          {selectedTask.summary || selectedTask.caveats ? (
+            <div className="bg-task-section">
+              <h3>Result</h3>
+              {selectedTask.summary ? (
+                <p className="bg-task-pre">{selectedTask.summary}</p>
+              ) : null}
+              {selectedTask.caveats ? (
+                <p className="hint bg-task-pre">Caveats: {selectedTask.caveats}</p>
+              ) : null}
+              {selectedTask.createdFiles && selectedTask.createdFiles.length > 0 ? (
+                <p className="hint mono">Files: {selectedTask.createdFiles.join(', ')}</p>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="bg-task-section">
+            <h3>Progress timeline ({milestones.length})</h3>
+            {milestones.length === 0 ? (
+              <p className="hint">
+                {selectedTask.currentAction || selectedTask.progressNote || 'No milestones reported yet.'}
+              </p>
+            ) : (
+              <ol className="bg-task-timeline">
+                {milestones.map((m) => (
+                  <li key={m.id} className="bg-task-milestone">
+                    <div className="bg-task-milestone-head">
+                      <strong>
+                        {m.stage}
+                        {typeof m.percent === 'number' ? ` · ${m.percent}%` : ''}
+                      </strong>
+                      <span className="hint mono tabular-nums">{formatTime(m.ts)}</span>
+                    </div>
+                    <div className="bg-task-milestone-body">
+                      <span>Done: {m.done}</span>
+                      <span>Doing: {m.doingNow}</span>
+                      <span>Next: {m.next}</span>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+
+          <div className="bg-task-section">
+            <h3>Mailbox ({mailbox.length})</h3>
+            {mailbox.length === 0 ? (
+              <p className="hint">No mailbox messages yet.</p>
+            ) : (
+              <ul className="bg-task-mailbox">
+                {mailbox.map((msg) => (
+                  <li
+                    key={msg.id}
+                    className={`bg-task-mail-item ${msg.direction}`}
+                  >
+                    <div className="bg-task-mail-head">
+                      <span className="mono">
+                        {msg.direction === 'core_to_worker' ? 'Coordinator -> Worker' : 'Worker -> Coordinator'}
+                        {' · '}
+                        {msg.kind}
+                      </span>
+                      <span className="hint mono tabular-nums">{formatTime(msg.ts)}</span>
+                    </div>
+                    <p className="bg-task-pre">{msg.text}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <form
+              className="bg-task-msg-form"
+              onSubmit={(e) => void handleSendMessage(e, selectedTask)}
+            >
+              <textarea
+                rows={2}
+                value={messageText}
+                onChange={(e) => setMessageText(e.target.value)}
+                placeholder={
+                  active
+                    ? 'Send an update, extra requirement, or answer to this running task...'
+                    : 'Leave a note in this task mailbox before continuing...'
+                }
+                disabled={sendingMsg}
+                aria-label="Send message to background task"
+              />
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={sendingMsg || !messageText.trim()}
+              >
+                <Send size={13} />
+                <span>{sendingMsg ? 'Sending...' : 'Send to task'}</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="bg-tasks-panel" aria-labelledby="bg-tasks-heading">
@@ -126,6 +498,7 @@ export function BackgroundTasksPanel({
             [
               ['all', 'All'],
               ['active', 'Running'],
+              ['paused', 'Paused'],
               ['completed', 'Completed'],
               ['failed', 'Failed'],
             ] as const
@@ -161,7 +534,7 @@ export function BackgroundTasksPanel({
         <div className="bg-tasks-empty">
           <p>
             {filter === 'all'
-              ? 'No background tasks yet. Ask Skye to run a big task from WhatsApp or a connected channel and it will appear here.'
+              ? 'No background tasks yet. Ask your agent to handle a large task from WhatsApp or another connected channel and it will appear here.'
               : `No ${filter === 'active' ? 'running' : filter} background tasks right now.`}
           </p>
         </div>
@@ -172,18 +545,27 @@ export function BackgroundTasksPanel({
             const failed = isTaskFailedLike(task.status);
             const elapsed = formatElapsed(task.startedAt ?? task.createdAt, task.finishedAt ?? now);
             const detail =
-              task.currentAction ||
-              task.progressNote ||
-              (failed ? task.error : undefined) ||
-              task.summary?.slice(0, 120);
+              task.latestMilestone
+                ? `${task.latestMilestone.stage}${typeof task.latestMilestone.percent === 'number' ? ` (${task.latestMilestone.percent}%)` : ''}: ${task.latestMilestone.doingNow}`
+                : task.currentAction ||
+                  task.progressNote ||
+                  (failed ? task.error : undefined) ||
+                  task.summary?.slice(0, 120);
             const isBusy = busyTaskId === task.taskId;
 
             return (
               <div key={task.taskId} className="bg-tasks-row" role="listitem">
-                <div className="bg-tasks-row-main">
+                <button
+                  type="button"
+                  className="bg-tasks-row-main bg-tasks-row-btn"
+                  onClick={() => void handleSelectTask(task.taskId)}
+                >
                   <div className="bg-tasks-row-title">
                     <span className="bg-tasks-id mono tabular-nums">{task.taskId}</span>
                     <span className="bg-tasks-desc">{task.description}</span>
+                    {task.pendingQuestion ? (
+                      <span className="bg-task-flag">Needs answer</span>
+                    ) : null}
                   </div>
                   <div className="bg-tasks-row-meta hint tabular-nums">
                     <span>{formatOriginLabel(task)}</span>
@@ -200,7 +582,7 @@ export function BackgroundTasksPanel({
                       </>
                     ) : null}
                   </div>
-                </div>
+                </button>
 
                 <div className="bg-tasks-row-actions">
                   <span
@@ -232,6 +614,16 @@ export function BackgroundTasksPanel({
                       <X size={14} />
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Open task "${task.description}"`}
+                    title="View details"
+                    onClick={() => void handleSelectTask(task.taskId)}
+                  >
+                    <ChevronRight size={15} />
+                  </button>
                 </div>
               </div>
             );

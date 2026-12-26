@@ -8,7 +8,11 @@ import type { ToolDefinition } from './tools.js';
 export type ProviderId =
   | 'anthropic'
   | 'gemini'
+  | 'nvidia'
+  | 'openai'
   | 'openai-compat'
+  | 'pollinations'
+  | 'pollinations-free'
   | (string & {});
 
 export type StopReason =

@@ -19,6 +19,10 @@ export interface InboundAttachment {
   readonly filename: string;
   readonly mimeType: string;
   readonly data: Buffer;
+  readonly kind?: 'image' | 'video' | 'audio' | 'document';
+  readonly viewOnce?: boolean;
+  readonly ephemeral?: boolean;
+  readonly ptt?: boolean;
 }
 
 export interface InboundParticipantInfo {
@@ -120,6 +124,8 @@ export interface InboundEnvelope {
   readonly isSelfChat?: boolean;
   readonly text: string;
   readonly attachments?: readonly InboundAttachment[];
+  readonly correlationId?: string;
+  readonly debounceWaitedMs?: number;
   readonly timestamp?: number;
   readonly reply?: (message: OutboundMessage) => Promise<void>;
   readonly raw?: unknown;
@@ -131,6 +137,7 @@ export interface OutboundAttachment {
   readonly mimeType: string;
   readonly data: Buffer;
   readonly isImage: boolean;
+  readonly caption?: string;
 }
 
 export interface OutboundMessage {

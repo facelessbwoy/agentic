@@ -4,7 +4,14 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { downloadMediaMessage, type WAMessage, type WASocket, type proto } from '@whiskeysockets/baileys';
+import {
+  downloadMediaMessage,
+  getContentType,
+  normalizeMessageContent,
+  type WAMessage,
+  type WASocket,
+  type proto,
+} from '@whiskeysockets/baileys';
 import type {
   InboundAttachment,
   InboundParticipantInfo,
@@ -32,44 +39,94 @@ export interface ExtractedWhatsappMessage {
   readonly pollCreation?: ExtractedPollCreation;
   readonly pollUpdate?: proto.Message.IPollUpdateMessage;
   readonly media?: {
-    readonly kind: 'image' | 'document' | 'audio';
+    readonly kind: 'image' | 'video' | 'document' | 'audio';
     readonly filename: string;
     readonly mimeType: string;
+    readonly viewOnce?: boolean;
+    readonly ephemeral?: boolean;
+    readonly ptt?: boolean;
   };
 }
 
-function unwrapMessageContent(
-  msg?: proto.IMessage | null,
-): proto.IMessage | null | undefined {
-  if (!msg) return msg;
-  if (msg.ephemeralMessage?.message) {
-    return unwrapMessageContent(msg.ephemeralMessage.message);
+interface UnwrappedWhatsappEnvelope {
+  readonly content: proto.IMessage | null | undefined;
+  readonly isViewOnce: boolean;
+  readonly isEphemeral: boolean;
+}
+
+/**
+ * Inspects outer WhatsApp wrapper layers to capture `viewOnce` / `ephemeral`
+ * flags BEFORE normalizing via Baileys' `normalizeMessageContent()`, because
+ * Baileys strips `viewOnceMessage` / `viewOnceMessageV2` /
+ * `viewOnceMessageV2Extension` wrappers without copying `viewOnce: true` onto
+ * the inner message object.
+ */
+function unwrapWhatsappEnvelope(msg?: proto.IMessage | null): UnwrappedWhatsappEnvelope {
+  if (!msg) {
+    return { content: msg, isViewOnce: false, isEphemeral: false };
   }
-  if (msg.viewOnceMessage?.message) {
-    return unwrapMessageContent(msg.viewOnceMessage.message);
+
+  let isViewOnce = false;
+  let isEphemeral = false;
+  let cursor: proto.IMessage | null | undefined = msg;
+  const maxDepth = 16;
+
+  for (let i = 0; i < maxDepth && cursor; i++) {
+    if (cursor.ephemeralMessage?.message) {
+      isEphemeral = true;
+      cursor = cursor.ephemeralMessage.message;
+      continue;
+    }
+    if (cursor.viewOnceMessage?.message) {
+      isViewOnce = true;
+      cursor = cursor.viewOnceMessage.message;
+      continue;
+    }
+    if (cursor.viewOnceMessageV2?.message) {
+      isViewOnce = true;
+      cursor = cursor.viewOnceMessageV2.message;
+      continue;
+    }
+    if (cursor.viewOnceMessageV2Extension?.message) {
+      isViewOnce = true;
+      cursor = cursor.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (cursor.documentWithCaptionMessage?.message) {
+      cursor = cursor.documentWithCaptionMessage.message;
+      continue;
+    }
+    if (cursor.botInvokeMessage?.message) {
+      cursor = cursor.botInvokeMessage.message;
+      continue;
+    }
+    if (cursor.associatedChildMessage?.message) {
+      cursor = cursor.associatedChildMessage.message;
+      continue;
+    }
+    if (cursor.editedMessage?.message?.protocolMessage?.editedMessage) {
+      cursor = cursor.editedMessage.message.protocolMessage.editedMessage;
+      continue;
+    }
+    if (cursor.editedMessage?.message) {
+      cursor = cursor.editedMessage.message;
+      continue;
+    }
+    break;
   }
-  if (msg.viewOnceMessageV2?.message) {
-    return unwrapMessageContent(msg.viewOnceMessageV2.message);
+
+  const normalized = normalizeMessageContent(cursor ?? msg) ?? cursor;
+  if (normalized) {
+    const type = getContentType(normalized);
+    if (type) {
+      const node = (normalized as Record<string, { viewOnce?: boolean } | undefined>)[type];
+      if (node?.viewOnce === true) {
+        isViewOnce = true;
+      }
+    }
   }
-  if (msg.viewOnceMessageV2Extension?.message) {
-    return unwrapMessageContent(msg.viewOnceMessageV2Extension.message);
-  }
-  if (msg.documentWithCaptionMessage?.message) {
-    return unwrapMessageContent(msg.documentWithCaptionMessage.message);
-  }
-  if (msg.botInvokeMessage?.message) {
-    return unwrapMessageContent(msg.botInvokeMessage.message);
-  }
-  if (msg.associatedChildMessage?.message) {
-    return unwrapMessageContent(msg.associatedChildMessage.message);
-  }
-  if (msg.editedMessage?.message?.protocolMessage?.editedMessage) {
-    return unwrapMessageContent(msg.editedMessage.message.protocolMessage.editedMessage);
-  }
-  if (msg.editedMessage?.message) {
-    return unwrapMessageContent(msg.editedMessage.message);
-  }
-  return msg;
+
+  return { content: normalized, isViewOnce, isEphemeral };
 }
 
 function extractContextInfo(inner: proto.IMessage): proto.IContextInfo | null | undefined {
@@ -88,11 +145,12 @@ function extractContextInfo(inner: proto.IMessage): proto.IContextInfo | null | 
 export function extractWhatsappMessageParts(
   msg: Pick<WAMessage, 'message'>,
 ): ExtractedWhatsappMessage {
-  const inner = unwrapMessageContent(msg.message);
+  const { content: inner, isViewOnce, isEphemeral } = unwrapWhatsappEnvelope(msg.message);
   if (!inner) {
     return { text: '' };
   }
 
+  const contentType = getContentType(inner);
   const contextInfo = extractContextInfo(inner);
   const mentionedJids = (contextInfo?.mentionedJid ?? []).filter(
     (jid): jid is string => typeof jid === 'string' && jid.trim().length > 0,
@@ -104,43 +162,79 @@ export function extractWhatsappMessageParts(
     ...(quotedParticipant ? { quotedParticipant } : {}),
     ...(quotedStanzaId ? { quotedStanzaId } : {}),
   };
+  const privacyMeta = {
+    ...(isViewOnce ? { viewOnce: true } : {}),
+    ...(isEphemeral ? { ephemeral: true } : {}),
+  };
 
-  if (inner.imageMessage) {
-    const mime = inner.imageMessage.mimetype || 'image/jpeg';
-    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+  if (contentType === 'imageMessage' || inner.imageMessage) {
+    const img = inner.imageMessage!;
+    const mime = img.mimetype || 'image/jpeg';
+    const ext = mime.includes('png')
+      ? 'png'
+      : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('gif')
+          ? 'gif'
+          : 'jpg';
     return {
-      text: inner.imageMessage.caption?.trim() ?? '',
+      text: img.caption?.trim() ?? '',
       ...mentionMeta,
       media: {
         kind: 'image',
-        filename: `whatsapp-image.${ext}`,
+        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-image.${ext}`,
         mimeType: mime,
+        ...privacyMeta,
+        ...(img.viewOnce ? { viewOnce: true } : {}),
       },
     };
   }
 
-  if (inner.documentMessage) {
+  if (contentType === 'videoMessage' || inner.videoMessage) {
+    const vid = inner.videoMessage!;
+    const mime = vid.mimetype || 'video/mp4';
+    const ext = mime.includes('webm') ? 'webm' : mime.includes('quicktime') ? 'mov' : 'mp4';
     return {
-      text: inner.documentMessage.caption?.trim() ?? '',
+      text: vid.caption?.trim() ?? '',
+      ...mentionMeta,
+      media: {
+        kind: 'video',
+        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-video.${ext}`,
+        mimeType: mime,
+        ...privacyMeta,
+        ...(vid.viewOnce ? { viewOnce: true } : {}),
+      },
+    };
+  }
+
+  if (contentType === 'documentMessage' || inner.documentMessage) {
+    const doc = inner.documentMessage!;
+    return {
+      text: doc.caption?.trim() ?? '',
       ...mentionMeta,
       media: {
         kind: 'document',
-        filename: inner.documentMessage.fileName?.trim() || 'whatsapp-document',
-        mimeType: inner.documentMessage.mimetype || 'application/octet-stream',
+        filename: doc.fileName?.trim() || 'whatsapp-document',
+        mimeType: doc.mimetype || 'application/octet-stream',
+        ...privacyMeta,
       },
     };
   }
 
-  if (inner.audioMessage) {
-    const mime = inner.audioMessage.mimetype || 'audio/ogg; codecs=opus';
+  if (contentType === 'audioMessage' || inner.audioMessage) {
+    const aud = inner.audioMessage!;
+    const mime = aud.mimetype || 'audio/ogg; codecs=opus';
     const ext = mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'ogg';
     return {
       text: '',
       ...mentionMeta,
       media: {
         kind: 'audio',
-        filename: `whatsapp-audio.${ext}`,
+        filename: isViewOnce ? `whatsapp-view-once.${ext}` : `whatsapp-audio.${ext}`,
         mimeType: mime,
+        ...(aud.ptt ? { ptt: true } : {}),
+        ...privacyMeta,
+        ...(aud.viewOnce ? { viewOnce: true } : {}),
       },
     };
   }
@@ -191,7 +285,6 @@ export function extractWhatsappMessageParts(
   const text =
     inner.conversation ||
     inner.extendedTextMessage?.text ||
-    inner.videoMessage?.caption ||
     inner.buttonsResponseMessage?.selectedDisplayText ||
     inner.listResponseMessage?.title ||
     inner.templateButtonReplyMessage?.selectedDisplayText ||
@@ -388,11 +481,16 @@ export async function downloadWhatsappAttachments(params: {
   try {
     const data = await downloader(params.msg);
     if (!data || data.byteLength === 0) return [];
+    const m = params.extracted.media;
     return [
       {
-        filename: params.extracted.media.filename,
-        mimeType: params.extracted.media.mimeType,
+        filename: m.filename,
+        mimeType: m.mimeType,
         data,
+        kind: m.kind,
+        ...(m.viewOnce ? { viewOnce: true } : {}),
+        ...(m.ephemeral ? { ephemeral: true } : {}),
+        ...(m.ptt ? { ptt: true } : {}),
       },
     ];
   } catch {
@@ -449,7 +547,7 @@ export async function sendWhatsappOutbound(params: {
     const [firstCaption, ...remainingText] = chunks;
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i]!;
-      const rawCaption = i === 0 ? firstCaption : undefined;
+      const rawCaption = att.caption ?? (i === 0 ? firstCaption : undefined);
       const resolvedCap = rawCaption
         ? resolveWhatsappOutboundMentions(rawCaption, participants)
         : undefined;

@@ -13,6 +13,7 @@ import type { AutoCompactResult } from '../memory/compaction/autoCompact.js';
 import type { MicroCompactOptions } from '../memory/compaction/microCompact.js';
 import type { MemoryManager } from '../memory/index.js';
 import { formatImageUnavailableReminder } from '../prompts/attachments.js';
+import { ocrImageBuffer } from '../utils/pdfAndOcr.js';
 import {
   DEFAULT_MAX_RETRIES,
   accumulateUsage,
@@ -249,24 +250,41 @@ function isImageOrSafetyProviderError(err: NormalizedProviderError): boolean {
   );
 }
 
-function replaceImagesWithReminders(
+async function tryExtractOcrText(base64Data: string): Promise<string | undefined> {
+  if (!base64Data || base64Data.length < 32) return undefined;
+  try {
+    const buf = Buffer.from(base64Data, 'base64');
+    const ocr = await ocrImageBuffer(buf, { timeoutMs: 20_000 });
+    return ocr.ok && ocr.text.length > 0 ? ocr.text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function replaceImagesWithReminders(
   messages: readonly Message[],
   errorMessage: string,
-): { readonly messages: Message[]; readonly strippedCount: number } {
+): Promise<{ readonly messages: Message[]; readonly strippedCount: number; readonly ocrCount: number }> {
   let strippedCount = 0;
-  const updated = messages.map((msg): Message => {
+  let ocrCount = 0;
+  const updated: Message[] = [];
+
+  for (const msg of messages) {
     let changed = false;
     const nextContent: ContentBlock[] = [];
     for (const block of msg.content) {
       if (block.type === 'image') {
         changed = true;
         strippedCount++;
+        const ocrText = await tryExtractOcrText(block.data);
+        if (ocrText) ocrCount++;
         nextContent.push({
           type: 'text',
           text: formatImageUnavailableReminder({
             label: block.label ?? block.path ?? block.mimeType,
             path: block.path,
             errorMessage,
+            ocrText,
           }),
         });
         continue;
@@ -274,13 +292,19 @@ function replaceImagesWithReminders(
       if (block.type === 'tool_result' && block.images && block.images.length > 0) {
         changed = true;
         strippedCount += block.images.length;
-        const reminders = block.images.map((img) =>
-          formatImageUnavailableReminder({
-            label: img.label ?? img.path ?? img.mimeType,
-            path: img.path,
-            errorMessage,
-          }),
-        );
+        const reminders: string[] = [];
+        for (const img of block.images) {
+          const ocrText = await tryExtractOcrText(img.data);
+          if (ocrText) ocrCount++;
+          reminders.push(
+            formatImageUnavailableReminder({
+              label: img.label ?? img.path ?? img.mimeType,
+              path: img.path,
+              errorMessage,
+              ocrText,
+            }),
+          );
+        }
         const existingText =
           typeof block.content === 'string'
             ? block.content
@@ -296,9 +320,9 @@ function replaceImagesWithReminders(
       }
       nextContent.push(block);
     }
-    return changed ? { ...msg, content: nextContent } : msg;
-  });
-  return { messages: updated, strippedCount };
+    updated.push(changed ? { ...msg, content: nextContent } : msg);
+  }
+  return { messages: updated, strippedCount, ocrCount };
 }
 
 export async function* queryLoop(
@@ -320,6 +344,8 @@ export async function* queryLoop(
   let transientRetryCount = 0;
   // Isolated per loop / sub-agent run so concurrent sessions never share read/mtime state.
   const readFileState: ReadFileStateMap = new Map();
+
+  let producedAssistantMessageInRun = false;
 
   let state: LoopState = {
     ...params.initialState,
@@ -344,19 +370,28 @@ export async function* queryLoop(
     reason: LoopTerminalReason,
     error?: string,
   ): Promise<LoopTerminalResult> => {
+    const nextMetadata: Record<string, unknown> = {
+      ...state.metadata,
+      modelTarget: activeTarget,
+      lastTerminalReason: reason,
+    };
+    if (error) {
+      nextMetadata.lastTerminalError = error;
+    } else {
+      delete nextMetadata.lastTerminalError;
+    }
     state = {
       ...state,
-      metadata: {
-        ...state.metadata,
-        modelTarget: activeTarget,
-        lastTerminalReason: reason,
-      },
+      metadata: nextMetadata,
     };
     await saveCheckpoint();
     return {
       reason,
       state,
-      finalText: getLastAssistantText(state.messages),
+      finalText:
+        reason === 'error' || !producedAssistantMessageInRun
+          ? ''
+          : getLastAssistantText(state.messages),
       error,
     };
   };
@@ -709,17 +744,21 @@ export async function* queryLoop(
       ) {
         hasAttemptedImageFallback = true;
         transientRetryCount = 0;
-        const replaced = replaceImagesWithReminders(state.messages, providerError.message);
+        const replaced = await replaceImagesWithReminders(state.messages, providerError.message);
         if (replaced.strippedCount > 0) {
           state = {
             ...state,
             messages: replaced.messages,
           };
+          const ocrNote =
+            replaced.ocrCount > 0
+              ? `, OCR extracted text from ${replaced.ocrCount}`
+              : '';
           yield {
             type: 'recovery',
             kind: 'image_fallback',
             attempt: 1,
-            detail: `${providerError.message} (${replaced.strippedCount} image${replaced.strippedCount === 1 ? '' : 's'} replaced with reminder)`,
+            detail: `${providerError.message} (${replaced.strippedCount} image${replaced.strippedCount === 1 ? '' : 's'} replaced with reminder${ocrNote})`,
           };
           continue;
         }
@@ -743,6 +782,7 @@ export async function* queryLoop(
       content: assistantBlocks,
       timestamp: deps.now(),
     };
+    producedAssistantMessageInRun = true;
 
     state = {
       ...state,

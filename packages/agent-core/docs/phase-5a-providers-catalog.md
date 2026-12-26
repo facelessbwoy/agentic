@@ -42,7 +42,8 @@ packages/agent-core/
     ├── sse.ts                   # Zero-dependency SSE async event parser
     ├── openai-compat/
     │   ├── base.ts              # OpenAICompatBase & GenericOpenAICompatProvider
-    │   └── helpers.ts           # Shared Chat Completions translation & incremental tool/reasoning assembly
+    │   ├── helpers.ts           # Shared Chat Completions translation & incremental tool/reasoning assembly
+    │   └── pollinations.ts      # PollinationsProvider (free keyless text.pollinations.ai/openai + keyed gen.pollinations.ai/v1)
     ├── openai/
     │   ├── index.ts             # OpenAIProvider extending OpenAICompatBase
     │   ├── translation.ts       # Maps reasoningEffort -> reasoning_effort when supported
@@ -67,6 +68,7 @@ packages/agent-core/
 
 ### Key Provider Translation Guarantees
 - **OpenAI-compatible shared base (`openai-compat/`):** Maps canonical `role: "tool"` -> `{ role: "tool", tool_call_id, content }`, assembles incremental `delta.tool_calls` fragments across chunks, maps `delta.reasoning_content` / `delta.reasoning` -> `thinking_delta`, and maps `delta.content` -> `text_delta`.
+- **Pollinations (`openai-compat/pollinations.ts`):** Extends `OpenAICompatBase` supporting both the free keyless OpenAI endpoint (`https://text.pollinations.ai/openai`, enriched via `https://text.pollinations.ai/models`, omitting `Authorization`) and the API-key-required endpoint (`https://gen.pollinations.ai/v1`, filtering `category === 'text'` chat models and normalizing array `capabilities`, `tools`, `reasoning`, `vision`, and HTTP `402` pollen-balance errors).
 - **OpenAI (`openai/`):** Extends `OpenAICompatBase` and sets `reasoning_effort` only when `capabilities.reasoning` is `true` (and `reasoningEffort !== 'auto'`).
 - **NVIDIA NIM (`nvidia/`):** Extends `OpenAICompatBase` and configures `chat_template_kwargs: { thinking: ... }` (plus optional `reasoning_effort` when explicitly requested) only when `capabilities.reasoning` is `true`, keeping vendor quirks isolated from OpenAI.
 - **Anthropic (`anthropic/`):** Extracts canonical `role: "system"` into top-level `system` blocks attaching `cache_control: { type: "ephemeral" }` to cacheable segments (`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` split or explicit cacheable system text), groups consecutive canonical `role: "tool"` messages into a single `role: "user"` message containing `tool_result` blocks, and emits `thinking` / `output_config` only when `capabilities.reasoning` is `true`.

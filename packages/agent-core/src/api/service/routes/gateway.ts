@@ -9,6 +9,13 @@
  * - `GET    /v1/gateway/connectors`
  * - `POST   /v1/gateway/connectors/connect`
  * - `DELETE /v1/gateway/connectors/:connectorId`
+ * - `GET    /v1/gateway/tasks`
+ * - `GET    /v1/gateway/tasks/stream`
+ * - `GET    /v1/gateway/tasks/:taskId`
+ * - `POST   /v1/gateway/tasks/:taskId/message`
+ * - `POST   /v1/gateway/tasks/:taskId/continue`
+ * - `POST   /v1/gateway/tasks/:taskId/stop`
+ * - `DELETE /v1/gateway/tasks/:taskId`
  * - `POST   /v1/gateway/webhooks/:channelId`
  */
 
@@ -26,6 +33,7 @@ import type {
 import {
   ApiHttpError,
   DEFAULT_MAX_BODY_BYTES,
+  applyHeaders,
   readJsonBody,
   sendJson,
 } from '../middleware.js';
@@ -121,6 +129,8 @@ export async function handleGatewayStatusRoute(
       activeBackgroundTasksCount: gw.gateway.getActiveBackgroundTaskCount(),
       pendingPairingCount: pending.length,
       connectedConnectorsCount: connectors.filter((c) => c.connected).length,
+      health: gw.gateway.getHealthSnapshot(),
+      recentErrors: gw.gateway.getRecentErrors(10),
     },
     corsHeaders,
   );
@@ -637,6 +647,7 @@ export async function handleGatewayWebhookRoute(
 const VALID_TASK_STATUSES: readonly BackgroundTaskStatus[] = [
   'queued',
   'running',
+  'paused_limit',
   'completed',
   'failed',
   'timed_out',
@@ -710,3 +721,159 @@ export async function handleDismissBackgroundTaskRoute(
   }
   sendJson(res, 200, { deleted: true, taskId }, corsHeaders);
 }
+
+export async function handleGetBackgroundTaskRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  taskId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  await gw.gateway.backgroundTasks.restore();
+  const url = new URL(req.url ?? `/v1/gateway/tasks/${encodeURIComponent(taskId)}`, 'http://localhost');
+  const sessionId = url.searchParams.get('sessionId')?.trim() || undefined;
+  const task = gw.gateway.backgroundTasks.getTask(taskId, sessionId ? { sessionId } : undefined);
+  if (!task) {
+    throw new ApiHttpError(404, `No background task found with ID "${taskId}".`, {
+      param: 'taskId',
+      code: 'task_not_found',
+    });
+  }
+  sendJson(res, 200, { object: 'gateway.task', task }, corsHeaders);
+}
+
+export async function handleSendBackgroundTaskMessageRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  taskId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<{ message?: string; sessionId?: string }>(req, ctx.maxBodyBytes);
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!message) {
+    throw new ApiHttpError(400, 'Message cannot be empty.', {
+      param: 'message',
+      code: 'missing_message',
+    });
+  }
+  const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+  const result = await gw.gateway.backgroundTasks.sendToTask(taskId, message, { sessionId });
+  if (!result.sent) {
+    const status = /not found|does not belong/i.test(result.reason) ? 404 : 400;
+    throw new ApiHttpError(status, result.reason, { param: 'taskId', code: 'task_message_rejected' });
+  }
+  const task = gw.gateway.backgroundTasks.getTask(taskId, sessionId ? { sessionId } : undefined);
+  sendJson(
+    res,
+    200,
+    { ok: true, sent: result.sent, delivered: result.delivered, reason: result.reason, task },
+    corsHeaders,
+  );
+}
+
+export async function handleContinueBackgroundTaskRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  taskId: string,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  const body = await readJsonBody<{
+    note?: string;
+    sessionId?: string;
+    extraTurns?: number;
+    extraTimeoutMinutes?: number;
+  }>(req, ctx.maxBodyBytes).catch(() => ({} as {
+    note?: string;
+    sessionId?: string;
+    extraTurns?: number;
+    extraTimeoutMinutes?: number;
+  }));
+
+  const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+  const extraTurns =
+    typeof body.extraTurns === 'number' && Number.isFinite(body.extraTurns)
+      ? Math.max(5, Math.min(200, Math.round(body.extraTurns)))
+      : undefined;
+  const extraTimeoutMs =
+    typeof body.extraTimeoutMinutes === 'number' && Number.isFinite(body.extraTimeoutMinutes)
+      ? Math.max(1, Math.min(240, body.extraTimeoutMinutes)) * 60_000
+      : undefined;
+
+  const result = await gw.gateway.backgroundTasks.continueTask(taskId, body.note, {
+    sessionId,
+    extraTurns,
+    extraTimeoutMs,
+  });
+  if (!result.continued) {
+    const status = /not found|does not belong/i.test(result.reason) ? 404 : 409;
+    throw new ApiHttpError(status, result.reason, { param: 'taskId', code: 'task_continue_rejected' });
+  }
+  sendJson(
+    res,
+    200,
+    { ok: true, continued: result.continued, reason: result.reason, task: result.task },
+    corsHeaders,
+  );
+}
+
+export async function handleStreamBackgroundTasksRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: AgentApiServiceContext,
+  corsHeaders: Readonly<Record<string, string>>,
+): Promise<void> {
+  const gw = ensureGateway(ctx);
+  await gw.gateway.backgroundTasks.restore();
+  const url = new URL(req.url ?? '/v1/gateway/tasks/stream', 'http://localhost');
+  const sessionId = url.searchParams.get('sessionId')?.trim() || undefined;
+
+  applyHeaders(res, {
+    ...corsHeaders,
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.statusCode = 200;
+  res.flushHeaders?.();
+
+  const writeEvent = (event: string, data: unknown): void => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const initialTasks = gw.gateway.backgroundTasks.listTasks(sessionId ? { sessionId } : {});
+  writeEvent('snapshot', {
+    data: initialTasks,
+    activeCount: gw.gateway.backgroundTasks.getActiveCount(sessionId),
+    health: gw.gateway.getHealthSnapshot(),
+    ts: Date.now(),
+  });
+
+  const unsubscribe = gw.gateway.backgroundTasks.subscribe((ev) => {
+    if (sessionId && ev.task && ev.task.origin.sessionId !== sessionId) {
+      return;
+    }
+    writeEvent('task', ev);
+  });
+
+  const heartbeat = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(': ping\n\n');
+  }, 15_000);
+  heartbeat.unref?.();
+
+  const cleanup = (): void => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  };
+
+  req.once('close', cleanup);
+  res.once('close', cleanup);
+}
+

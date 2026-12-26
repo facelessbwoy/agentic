@@ -26,9 +26,41 @@ function extractBoundary(contentType: string): string | null {
   return match ? (match[1] ?? match[2] ?? null) : null;
 }
 
+function extractMultipartFilename(headerText: string): string | null {
+  const extMatch = headerText.match(
+    /content-disposition:[^\r\n]*filename\*\s*=\s*(?:utf-8''|UTF-8'')([^;\r\n]+)/i,
+  );
+  if (extMatch && extMatch[1]) {
+    try {
+      const decoded = decodeURIComponent(extMatch[1].trim().replace(/^"|"$/g, ''));
+      if (decoded.length > 0) return decoded;
+    } catch {
+      // Fall back to standard filename attribute.
+    }
+  }
+
+  const quotedMatch = headerText.match(
+    /content-disposition:[^\r\n]*\bfilename="((?:\\.|[^"\\])*)"/i,
+  );
+  if (quotedMatch) {
+    return quotedMatch[1]!.replace(/\\(.)/g, '$1');
+  }
+
+  const unquotedMatch = headerText.match(
+    /content-disposition:[^\r\n]*\bfilename=([^;\r\n]+)/i,
+  );
+  if (unquotedMatch && unquotedMatch[1]) {
+    const val = unquotedMatch[1].trim();
+    return val.length > 0 ? val : null;
+  }
+
+  return null;
+}
+
 function parseMultipartFormData(raw: Buffer, boundary: string): ParsedMultipartFile[] {
   const marker = Buffer.from(`--${boundary}`);
-  const headerSep = Buffer.from('\r\n\r\n');
+  const crlfSep = Buffer.from('\r\n\r\n');
+  const lfSep = Buffer.from('\n\n');
   const files: ParsedMultipartFile[] = [];
 
   let start = raw.indexOf(marker);
@@ -40,6 +72,8 @@ function parseMultipartFormData(raw: Buffer, boundary: string): ParsedMultipartF
     }
     if (raw[partStart] === 0x0d && raw[partStart + 1] === 0x0a) {
       partStart += 2;
+    } else if (raw[partStart] === 0x0a) {
+      partStart += 1;
     }
     const nextBoundary = raw.indexOf(marker, partStart);
     if (nextBoundary === -1) break;
@@ -47,15 +81,23 @@ function parseMultipartFormData(raw: Buffer, boundary: string): ParsedMultipartF
     let partEnd = nextBoundary;
     if (raw[partEnd - 2] === 0x0d && raw[partEnd - 1] === 0x0a) {
       partEnd -= 2;
+    } else if (raw[partEnd - 1] === 0x0a) {
+      partEnd -= 1;
     }
 
-    const headerEnd = raw.indexOf(headerSep, partStart);
+    let sepLen = 4;
+    let headerEnd = raw.indexOf(crlfSep, partStart);
+    const lfHeaderEnd = raw.indexOf(lfSep, partStart);
+    if (lfHeaderEnd !== -1 && (headerEnd === -1 || lfHeaderEnd < headerEnd)) {
+      headerEnd = lfHeaderEnd;
+      sepLen = 2;
+    }
+
     if (headerEnd !== -1 && headerEnd < partEnd) {
       const headerText = raw.subarray(partStart, headerEnd).toString('utf8');
-      const bodySlice = raw.subarray(headerEnd + 4, partEnd);
-      const dispMatch = headerText.match(/content-disposition:[^\r\n]*filename="([^"]+)"/i);
-      if (dispMatch) {
-        const filename = dispMatch[1]!;
+      const bodySlice = raw.subarray(headerEnd + sepLen, partEnd);
+      const filename = extractMultipartFilename(headerText);
+      if (filename !== null && filename.length > 0) {
         if (filename.includes('\0')) {
           throw new ApiHttpError(400, 'Uploaded filename contains invalid null byte.', {
             code: 'invalid_filename',
@@ -80,17 +122,26 @@ function parseMultipartFormData(raw: Buffer, boundary: string): ParsedMultipartF
 async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new ApiHttpError(
-        413,
-        `Upload request exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
-        { code: 'payload_too_large' },
-      );
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        chunks.length = 0;
+        req.pause();
+        throw new ApiHttpError(
+          413,
+          `Upload request exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+          { code: 'payload_too_large' },
+        );
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+  } catch (err) {
+    if (err instanceof ApiHttpError) throw err;
+    throw new ApiHttpError(400, `Upload stream failed: ${err instanceof Error ? err.message : String(err)}`, {
+      code: 'request_read_error',
+    });
   }
   return Buffer.concat(chunks);
 }

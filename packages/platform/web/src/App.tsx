@@ -104,13 +104,15 @@ export default function App() {
         const chatModels = list.filter(
           (m) =>
             m.tools !== false &&
-            !/(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner)(?:$|-|\/)/i.test(
+            !/(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner|transcribe|image-preview|nano-banana|antigravity|tts|whisper)(?:$|-|\/)/i.test(
               m.id,
-            ),
+            ) &&
+            !/gemini-2\.5-(?:flash|pro)/i.test(m.id),
         );
         const pool = chatModels.length > 0 ? chatModels : list;
         const preferred =
-          pool.find((m) => /gemini-2\.5-flash$|gemini-flash-latest$/i.test(m.id)) ??
+          pool.find((m) => /gemini-3\.5-flash$|gemini-3-flash-preview$|gemini-3\.6-flash$/i.test(m.id)) ??
+          pool.find((m) => /gemini-flash-latest$|gemini-flash-lite-latest$/i.test(m.id)) ??
           pool.find((m) => /nemotron-3\.5-super-vl-120b|nemotron.*120b/i.test(m.id)) ??
           pool.find((m) => /gpt-4o|gpt-5|claude|nemotron|glm/i.test(m.id)) ??
           pool[0];

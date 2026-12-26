@@ -190,11 +190,11 @@ export abstract class OpenAICompatBase implements CatalogCapableProvider {
     this.config = config;
   }
 
-  protected getBaseUrl(override?: string): string {
+  protected getBaseUrl(override?: string, _params?: LLMStreamParams): string {
     return validateHttpBaseUrl(override ?? this.config.baseUrl ?? this.defaultBaseUrl, this.displayName);
   }
 
-  protected buildHeaders(): Record<string, string> {
+  protected buildHeaders(_params?: LLMStreamParams): Record<string, string> {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'text/event-stream',
@@ -290,7 +290,7 @@ export abstract class OpenAICompatBase implements CatalogCapableProvider {
       return;
     }
 
-    const url = `${this.getBaseUrl(params.config.baseUrl)}/chat/completions`;
+    const url = `${this.getBaseUrl(params.config.baseUrl, params)}/chat/completions`;
     const body = this.buildRequestBody(params);
 
     let response: Response;
@@ -299,7 +299,7 @@ export abstract class OpenAICompatBase implements CatalogCapableProvider {
         url,
         {
           method: 'POST',
-          headers: this.buildHeaders(),
+          headers: this.buildHeaders(params),
           body: JSON.stringify(body),
         },
         {

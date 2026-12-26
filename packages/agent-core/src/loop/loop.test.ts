@@ -646,3 +646,48 @@ test('8. lastReportedInputTokens triggers autoCompact with contextWindowOverride
   assert.equal(result.state.lastReportedInputTokens, 500);
 });
 
+test('9. Failed resumed turn never returns stale prior-turn assistant text and records lastTerminalError', async () => {
+  const env = new InMemoryExecutionEnvironment({ cwd: '/resume-err-ws' });
+  const checkpointStore = new EnvCheckpointStore(env);
+  const { provider } = createScriptedProvider('openai', (idx) => {
+    if (idx === 0) {
+      return { content: [{ type: 'text', text: 'Previous turn old reply.' }] };
+    }
+    return {
+      error: {
+        code: 'server_error',
+        message: 'This model is currently experiencing high demand.',
+        retryable: false,
+      },
+    };
+  });
+
+  const providerRegistry = new ProviderRegistry().register(provider);
+  const engine = new AgentEngine({
+    providerRegistry,
+    toolRegistry: createDefaultToolRegistry(),
+    env,
+    checkpointStore,
+    enableAutoDream: false,
+  });
+
+  const first = await drainLoop(
+    engine.run({
+      sessionId: 'sess-err-stale',
+      input: 'First question',
+      model: 'openai/main-model',
+    }),
+  );
+  assert.equal(first.result.reason, 'completed');
+  assert.equal(first.result.finalText, 'Previous turn old reply.');
+
+  const second = await drainLoop(
+    engine.resume('sess-err-stale', 'Hi', { maxTransientRetries: 0 }),
+  );
+  assert.equal(second.result.reason, 'error');
+  assert.equal(second.result.finalText, '');
+  assert.match(second.result.error ?? '', /high demand/i);
+  assert.equal(second.result.state.metadata.lastTerminalReason, 'error');
+  assert.match(String(second.result.state.metadata.lastTerminalError ?? ''), /high demand/i);
+});
+

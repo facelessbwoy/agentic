@@ -223,6 +223,39 @@ export interface ChannelPairingSummary {
   observedGroups: ObservedGroupEntry[];
 }
 
+export interface GatewayErrorRecord {
+  ts: string;
+  corrId: string;
+  channelId?: string;
+  event: string;
+  message: string;
+}
+
+export interface GatewayTimingSummary {
+  count: number;
+  avgMs: number;
+  lastMs: number;
+  maxMs: number;
+}
+
+export interface GatewayHealthSnapshot {
+  healthy: boolean;
+  lastError?: GatewayErrorRecord;
+  recentErrorCount: number;
+  totalTurns: number;
+  failedTurns: number;
+  timedOutTurns: number;
+  lastTurnAt?: string;
+  timings: {
+    debounce?: GatewayTimingSummary;
+    setup?: GatewayTimingSummary;
+    ttft?: GatewayTimingSummary;
+    tools?: GatewayTimingSummary;
+    send?: GatewayTimingSummary;
+    total?: GatewayTimingSummary;
+  };
+}
+
 export interface GatewayStatusResponse {
   object: 'gateway.status';
   channels: ChannelStatusSnapshot[];
@@ -230,11 +263,14 @@ export interface GatewayStatusResponse {
   activeBackgroundTasksCount?: number;
   pendingPairingCount: number;
   connectedConnectorsCount: number;
+  health?: GatewayHealthSnapshot;
+  recentErrors?: GatewayErrorRecord[];
 }
 
 export type BackgroundTaskStatus =
   | 'queued'
   | 'running'
+  | 'paused_limit'
   | 'completed'
   | 'failed'
   | 'timed_out'
@@ -254,25 +290,72 @@ export interface BackgroundTaskOrigin {
   agentName: string;
 }
 
+export interface BackgroundTaskBrief {
+  goal: string;
+  requirements: string;
+  constraints?: string;
+  acceptanceCriteria?: string;
+  recentContext?: string;
+}
+
+export interface BackgroundTaskMilestone {
+  id: string;
+  stage: string;
+  done: string;
+  doingNow: string;
+  next: string;
+  percent?: number;
+  ts: number;
+}
+
+export interface BackgroundTaskMailboxMessage {
+  id: string;
+  direction: 'core_to_worker' | 'worker_to_core';
+  kind: 'directive' | 'progress' | 'question' | 'result' | 'system';
+  text: string;
+  ts: number;
+  deliveredAt?: number;
+  data?: Record<string, unknown>;
+}
+
 export interface BackgroundTaskRecord {
   taskId: string;
   runId: string;
+  bgSessionId?: string;
+  workingDir?: string;
   origin: BackgroundTaskOrigin;
   description: string;
   prompt: string;
+  brief?: BackgroundTaskBrief;
   status: BackgroundTaskStatus;
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
   deadlineAt: number;
   turnsUsed: number;
+  maxTurns?: number;
   currentAction?: string;
   progressNote?: string;
+  latestMilestone?: BackgroundTaskMilestone;
+  milestones?: BackgroundTaskMilestone[];
+  mailbox?: BackgroundTaskMailboxMessage[];
+  pendingQuestion?: string;
   progressUpdatesSent: number;
   summary?: string;
+  caveats?: string;
   error?: string;
   createdFiles?: string[];
+  canContinue?: boolean;
+  resumedCount?: number;
+  nonIdempotentWarning?: string;
   announceStatus: 'pending' | 'steered' | 'direct' | 'queued' | 'failed' | 'skipped';
+}
+
+export interface BackgroundTaskStreamEvent {
+  type: 'task_created' | 'task_updated' | 'task_deleted';
+  taskId: string;
+  task?: BackgroundTaskRecord;
+  ts: number;
 }
 
 export interface GatewayPairingSnapshot {

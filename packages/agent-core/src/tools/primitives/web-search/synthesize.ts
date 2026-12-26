@@ -6,6 +6,9 @@
 import type { ToolContext } from '../../../types/tools.js';
 import type { SearchHit } from './providers.js';
 
+export const DEFAULT_SYNTHESIS_TIMEOUT_MS = 15_000;
+export const DEFAULT_SYNTHESIS_MAX_TOKENS = 700;
+
 export function formatSearchLinksList(hits: readonly SearchHit[]): string {
   if (hits.length === 0) {
     return 'Links:\n(No links found.)';
@@ -55,6 +58,7 @@ export async function synthesizeSearchResults(
   hits: readonly SearchHit[],
   context: ToolContext,
   modelTargetOverride?: string,
+  timeoutMs = DEFAULT_SYNTHESIS_TIMEOUT_MS,
 ): Promise<{ readonly text: string; readonly synthesized: boolean }> {
   const linksSection = formatSearchLinksList(hits);
   const header = `Web search results for query: "${query}"`;
@@ -76,35 +80,74 @@ export async function synthesizeSearchResults(
     };
   }
 
-  const stream = registry.stream(target, {
-    messages: [
-      {
-        role: 'user',
-        content: [{ type: 'text', text: buildSynthesisPrompt(query, hits) }],
-      },
-    ],
-    systemPrompt: 'You synthesize web search results into concise, well-cited answers using inline markdown hyperlinks.',
-    tools: undefined,
-    config: {},
-    signal: context.signal,
-  });
-
-  let synthesizedText = '';
-  for await (const chunk of stream) {
-    if (chunk.type === 'text_delta') {
-      synthesizedText += chunk.delta;
-    } else if (chunk.type === 'message_complete' && synthesizedText.length === 0) {
-      for (const block of chunk.content) {
-        if (block.type === 'text') {
-          synthesizedText += block.text;
-        }
-      }
-    } else if (chunk.type === 'error') {
-      throw new Error(chunk.error.message);
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(context.signal?.reason);
+  if (context.signal) {
+    if (context.signal.aborted) {
+      throw context.signal.reason ?? new Error('Search cancelled.');
     }
+    context.signal.addEventListener('abort', onParentAbort, { once: true });
   }
 
-  const body = synthesizedText.trim() || formatRawSearchSummary(hits);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutErr = new Error(`Search synthesis timed out after ${timeoutMs}ms.`);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(timeoutErr);
+      reject(timeoutErr);
+    }, Math.max(200, timeoutMs));
+  });
+  timeoutPromise.catch(() => undefined);
+
+  let synthesizedText = '';
+  try {
+    const consume = async (): Promise<void> => {
+      const stream = registry.stream(target, {
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: buildSynthesisPrompt(query, hits) }],
+          },
+        ],
+        systemPrompt:
+          'You synthesize web search results into concise, well-cited answers using inline markdown hyperlinks.',
+        tools: undefined,
+        config: {
+          maxOutputTokens: DEFAULT_SYNTHESIS_MAX_TOKENS,
+          reasoningEffort: 'none',
+        },
+        signal: controller.signal,
+      });
+
+      for await (const chunk of stream) {
+        if (chunk.type === 'text_delta') {
+          synthesizedText += chunk.delta;
+        } else if (chunk.type === 'message_complete' && synthesizedText.length === 0) {
+          for (const block of chunk.content) {
+            if (block.type === 'text') {
+              synthesizedText += block.text;
+            }
+          }
+        } else if (chunk.type === 'error') {
+          throw new Error(chunk.error.message);
+        }
+      }
+    };
+
+    await Promise.race([consume(), timeoutPromise]);
+  } catch (err) {
+    // Propagate explicit caller cancellation; fall back to raw hits on slow/failing synthesis.
+    if (context.signal?.aborted) {
+      throw err;
+    }
+    synthesizedText = '';
+  } finally {
+    if (timer) clearTimeout(timer);
+    context.signal?.removeEventListener('abort', onParentAbort);
+  }
+
+  const trimmed = synthesizedText.trim();
+  const body = trimmed || formatRawSearchSummary(hits);
   return {
     text: [
       header,
@@ -115,6 +158,6 @@ export async function synthesizeSearchResults(
       '',
       'REMINDER: Include relevant sources above in your response using markdown hyperlinks.',
     ].join('\n'),
-    synthesized: synthesizedText.trim().length > 0,
+    synthesized: trimmed.length > 0,
   };
 }

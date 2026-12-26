@@ -379,6 +379,7 @@ export class SteeringGate<T = unknown> implements SteeringGateDrainSource {
   private _phase: SteeringGatePhase = 'accepting';
   private readonly buffer: SteeringMailItem<T>[] = [];
   private readonly consumedIds: string[] = [];
+  private readonly drainedItems: SteeringMailItem<T>[] = [];
   private readonly maxItems: number;
   private onAdmit?: (item: SteeringMailItem<T>) => void;
 
@@ -422,12 +423,17 @@ export class SteeringGate<T = unknown> implements SteeringGateDrainSource {
     const items = this.buffer.splice(0, this.buffer.length);
     for (const item of items) {
       this.consumedIds.push(item.id);
+      this.drainedItems.push(item);
     }
     return items;
   }
 
   public getConsumedIds(): readonly string[] {
     return this.consumedIds;
+  }
+
+  public getDrainedItems(): readonly SteeringMailItem<T>[] {
+    return this.drainedItems;
   }
 
   public pause(): void {

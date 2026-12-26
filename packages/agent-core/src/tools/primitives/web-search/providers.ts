@@ -22,6 +22,34 @@ export interface SearchProvider {
   search(query: string, options?: SearchOptions): Promise<SearchHit[]>;
 }
 
+export const DEFAULT_SEARCH_TIMEOUT_MS = 12_000;
+
+async function fetchWithSearchTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_SEARCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const parent = init.signal;
+  const onParentAbort = () => controller.abort(parent?.reason);
+  if (parent) {
+    if (parent.aborted) {
+      throw parent.reason ?? new Error('Search aborted.');
+    }
+    parent.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Web search request timed out after ${timeoutMs}ms.`));
+  }, Math.max(200, timeoutMs));
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener('abort', onParentAbort);
+  }
+}
+
 function normalizeDomainPattern(raw: string): string {
   return raw
     .trim()
@@ -102,7 +130,7 @@ export class TavilySearchProvider implements SearchProvider {
     const includeDomains = extractDomainListForQuery(options.allowedDomains);
     const excludeDomains = extractDomainListForQuery(options.blockedDomains);
 
-    const res = await this.fetchFn(`${this.baseUrl}/search`, {
+    const res = await fetchWithSearchTimeout(this.fetchFn, `${this.baseUrl}/search`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -177,7 +205,10 @@ export class BraveSearchProvider implements SearchProvider {
       count: String(options.maxResults ?? 8),
     });
 
-    const res = await this.fetchFn(`${this.baseUrl}/res/v1/web/search?${params.toString()}`, {
+    const res = await fetchWithSearchTimeout(
+      this.fetchFn,
+      `${this.baseUrl}/res/v1/web/search?${params.toString()}`,
+      {
       method: 'GET',
       headers: {
         Accept: 'application/json',
@@ -244,7 +275,7 @@ export class SerperSearchProvider implements SearchProvider {
       throw new Error('SerperSearchProvider requires SERPER_API_KEY.');
     }
 
-    const res = await this.fetchFn(`${this.baseUrl}/search`, {
+    const res = await fetchWithSearchTimeout(this.fetchFn, `${this.baseUrl}/search`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -314,7 +345,10 @@ export class SearxngSearchProvider implements SearchProvider {
       format: 'json',
     });
 
-    const res = await this.fetchFn(`${this.baseUrl}/search?${params.toString()}`, {
+    const res = await fetchWithSearchTimeout(
+      this.fetchFn,
+      `${this.baseUrl}/search?${params.toString()}`,
+      {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal: options.signal,
@@ -450,7 +484,7 @@ export class DuckDuckGoLiteSearchProvider implements SearchProvider {
 
   public async search(query: string, options: SearchOptions = {}): Promise<SearchHit[]> {
     const body = new URLSearchParams({ q: query });
-    const res = await this.fetchFn(`${this.baseUrl}/lite/`, {
+    const res = await fetchWithSearchTimeout(this.fetchFn, `${this.baseUrl}/lite/`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

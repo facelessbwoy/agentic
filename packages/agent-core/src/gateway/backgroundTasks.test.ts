@@ -184,6 +184,8 @@ test('BackgroundTaskStore persists records and marks orphaned active tasks inter
   const sample: BackgroundTaskRecord = {
     taskId: 'task-ab12',
     runId: 'run-1',
+    bgSessionId: 'bg:task-ab12',
+    workingDir: 'tasks/task-ab12',
     origin: {
       sessionId: 'gw:whatsapp:256700111222@s.whatsapp.net',
       channelId: 'whatsapp',
@@ -195,13 +197,19 @@ test('BackgroundTaskStore persists records and marks orphaned active tasks inter
     },
     description: 'Build migration guide',
     prompt: 'Analyze all docs',
+    brief: { goal: 'Build migration guide', requirements: 'Analyze all docs' },
     maxTurns: 20,
+    timeoutMs: 60_000,
     status: 'running',
     createdAt: 1_000,
     startedAt: 1_100,
     deadlineAt: 60_000,
     turnsUsed: 3,
+    milestones: [],
+    mailbox: [],
     progressUpdatesSent: 0,
+    canContinue: false,
+    resumedCount: 0,
     announceStatus: 'pending',
   };
 
@@ -221,7 +229,7 @@ test('BackgroundTaskStore persists records and marks orphaned active tasks inter
   const recovered = manager.store.get('task-ab12');
   assert.equal(recovered?.status, 'interrupted');
   assert.equal(recovered?.finishedAt, 5_000);
-  assert.equal(recovered?.announceStatus, 'skipped');
+  assert.equal(recovered?.announceStatus, 'pending');
 });
 
 test('BackgroundTaskManager enforces per-chat cap, returns accepted immediately, settles and scopes strictly', async () => {
@@ -336,7 +344,13 @@ test('Background task tools, debouncer, and WhatsApp prompt enforce LLM-driven p
   });
   assert.deepEqual(
     tools.map((t) => t.name),
-    ['start_background_task', 'list_background_tasks', 'stop_background_task'],
+    [
+      'start_background_task',
+      'send_to_task',
+      'get_task_status',
+      'list_background_tasks',
+      'stop_background_task',
+    ],
   );
 
   const sections = buildWhatsappPromptSections({

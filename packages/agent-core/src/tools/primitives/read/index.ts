@@ -6,6 +6,11 @@ import {
 } from '../../../prompts/attachments.js';
 import type { ImageMediaType } from '../../../types/messages.js';
 import type { AgentTool, ToolExecutionResult } from '../../../types/tools.js';
+import {
+  formatImageProcessingSummary,
+  MAX_INPUT_IMAGE_BYTES,
+  processImageForModel,
+} from '../../../utils/imageProcessor.js';
 import { recordFileState, safeStatFile } from '../statePath.js';
 import { isVisionModelEnabled, readPdfDocument } from './pdfReader.js';
 import { READ_TOOL_NAME, READ_TOOL_PROMPT } from './prompt.js';
@@ -15,7 +20,6 @@ import { readZipArchiveDocument } from './zipReader.js';
 export const DEFAULT_READ_LIMIT = 2_000;
 export const MAX_LINE_LENGTH = 2_000;
 const BINARY_SAMPLE_LENGTH = 8_192;
-const MAX_READ_IMAGE_BYTES = 5 * 1024 * 1024;
 
 const IMAGE_EXT_TO_MIME: Readonly<Record<string, ImageMediaType>> = {
   '.png': 'image/png',
@@ -103,9 +107,9 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
       const b64 = await context.env.readFile(input.path, 'base64');
       const rawBytes = Buffer.from(b64, 'base64');
       const byteSize = rawBytes.byteLength;
-      if (byteSize > MAX_READ_IMAGE_BYTES) {
+      if (byteSize > MAX_INPUT_IMAGE_BYTES) {
         return {
-          content: `Cannot read image "${input.path}": file size (${(byteSize / (1024 * 1024)).toFixed(2)} MB) exceeds the 5 MB limit.`,
+          content: `Cannot read image "${input.path}": file size (${(byteSize / (1024 * 1024)).toFixed(2)} MB) exceeds the ${(MAX_INPUT_IMAGE_BYTES / (1024 * 1024)).toFixed(0)} MB processing limit.`,
           isError: true,
         };
       }
@@ -126,18 +130,38 @@ export const readTool: AgentTool<ReadToolInput, ReadToolOutput> = {
           metadata: { path: input.path, kind: 'image', mimeType: imageMime, byteSize },
         };
       }
+      const processed = await processImageForModel(rawBytes, { hintMimeType: imageMime });
+      if (!processed.ok) {
+        return {
+          content: `Cannot read image "${input.path}": ${processed.message}`,
+          isError: true,
+        };
+      }
       return {
-        content: `Image loaded: "${input.path}" (${imageMime}, ${(byteSize / 1024).toFixed(1)} KB).`,
+        content: `Image loaded: "${input.path}" (${formatImageProcessingSummary(processed)}).`,
         images: [
           {
             type: 'image',
-            mimeType: imageMime,
-            data: b64,
+            mimeType: processed.mimeType,
+            data: processed.base64,
             label: input.path,
             path: input.path,
           },
         ],
-        metadata: { path: input.path, kind: 'image', mimeType: imageMime, byteSize },
+        metadata: {
+          path: input.path,
+          kind: 'image',
+          mimeType: processed.mimeType,
+          originalMimeType: processed.originalMimeType,
+          byteSize: processed.processedBytes,
+          originalBytes: processed.originalBytes,
+          width: processed.width,
+          height: processed.height,
+          originalWidth: processed.originalWidth,
+          originalHeight: processed.originalHeight,
+          resized: processed.resized,
+          compressed: processed.compressed,
+        },
       };
     }
 

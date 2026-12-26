@@ -297,7 +297,9 @@ export class ModelCatalog {
 }
 
 const NON_CHAT_MODEL_RE =
-  /(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner|rerank|whisper|tts)(?:$|-|\/)/i;
+  /(?:^|\/|-)(?:embed|nvclip|safety-guard|nemoguard|guard|topic-control|video-detector|starcoder|decider|decision|riva-translate|gliner|rerank|whisper|tts|transcribe|image-preview|nano-banana|antigravity)(?:$|-|\/)/i;
+
+const DEPRECATED_MODEL_RE = /gemini-2\.5-(?:flash|pro)/i;
 
 export function isUtilityOrNonChatModel(model: ModelInfo): boolean {
   if (NON_CHAT_MODEL_RE.test(model.id)) return true;
@@ -306,17 +308,27 @@ export function isUtilityOrNonChatModel(model: ModelInfo): boolean {
 }
 
 const PREFERRED_MODEL_PATTERNS: readonly RegExp[] = [
-  /gemini-2\.5-flash$|gemini-flash-latest$/i,
+  /gemini-3\.5-flash$|gemini-3-flash-preview$|gemini-3\.6-flash$/i,
+  /gemini-flash-latest$|gemini-flash-lite-latest$/i,
   /nemotron-3\.5-super-vl-120b|nemotron.*120b/i,
   /gpt-4o|gpt-5|claude-sonnet|claude-3\.7|claude-4/i,
   /nemotron-3-ultra|nemotron-3\.5-lightning|nemotron/i,
   /glm-5|qwen|kimi|minimax|claude|gpt-/i,
 ];
 
+const FALLBACK_MODEL_PATTERNS: readonly RegExp[] = [
+  /gemini-flash-lite-latest$|gemini-3\.5-flash-lite$/i,
+  /gemini-3\.5-flash$|gemini-3-flash-preview$/i,
+  /nemotron-3\.5-super-vl-120b|nemotron.*120b/i,
+  /glm-5|qwen|kimi|minimax|nemotron/i,
+  /gpt-4o|gpt-5|claude-sonnet|claude/i,
+  /gemini-flash-latest$|gemini-pro-latest$/i,
+];
+
 /**
  * Selects the best general-purpose conversational + tool-capable model from a
- * discovered catalog list, avoiding safety guards, embeddings, and non-chat
- * utility models that return empty completions on agentic prompts.
+ * discovered catalog list, avoiding safety guards, embeddings, deprecated
+ * models, and non-chat utility models.
  */
 export function selectPreferredModel(models: readonly ModelInfo[]): ModelInfo | undefined {
   if (models.length === 0) return undefined;
@@ -325,7 +337,9 @@ export function selectPreferredModel(models: readonly ModelInfo[]): ModelInfo | 
     chatCapable.length > 0
       ? chatCapable
       : models.filter((m) => !NON_CHAT_MODEL_RE.test(m.id));
-  const searchPool = pool.length > 0 ? pool : models;
+  const basePool = pool.length > 0 ? pool : models;
+  const nonDeprecated = basePool.filter((m) => !DEPRECATED_MODEL_RE.test(m.id));
+  const searchPool = nonDeprecated.length > 0 ? nonDeprecated : basePool;
 
   for (const pattern of PREFERRED_MODEL_PATTERNS) {
     const match = searchPool.find((m) => pattern.test(m.id));
@@ -333,4 +347,46 @@ export function selectPreferredModel(models: readonly ModelInfo[]): ModelInfo | 
   }
 
   return searchPool.find((m) => m.capabilities.toolCall) ?? searchPool[0];
+}
+
+/**
+ * Selects an automatic backup model distinct from `primaryTarget` for transient
+ * capacity/demand failover without manual intervention.
+ */
+export function selectFallbackModel(
+  models: readonly ModelInfo[],
+  primaryTarget: string,
+): ModelInfo | undefined {
+  if (models.length === 0) return undefined;
+  const normalizedPrimary = primaryTarget.trim().toLowerCase();
+  const slashIdx = normalizedPrimary.indexOf('/');
+  const primaryProvider = slashIdx > 0 ? normalizedPrimary.slice(0, slashIdx) : '';
+  const primaryModelId = slashIdx > 0 ? normalizedPrimary.slice(slashIdx + 1) : normalizedPrimary;
+
+  const candidates = models.filter((m) => {
+    const fullId = `${m.provider}/${m.id}`.toLowerCase();
+    return fullId !== normalizedPrimary && m.id.toLowerCase() !== primaryModelId;
+  });
+  if (candidates.length === 0) return undefined;
+
+  const chatCapable = candidates.filter(
+    (m) => !isUtilityOrNonChatModel(m) && !DEPRECATED_MODEL_RE.test(m.id),
+  );
+  const nonDeprecated = candidates.filter(
+    (m) => !NON_CHAT_MODEL_RE.test(m.id) && !DEPRECATED_MODEL_RE.test(m.id),
+  );
+  const searchPool =
+    chatCapable.length > 0
+      ? chatCapable
+      : nonDeprecated.length > 0
+        ? nonDeprecated
+        : candidates;
+
+  for (const pattern of FALLBACK_MODEL_PATTERNS) {
+    const match = searchPool.find((m) => pattern.test(m.id));
+    if (match) return match;
+  }
+
+  const differentProvider = searchPool.find((m) => m.provider.toLowerCase() !== primaryProvider);
+  return differentProvider ?? searchPool.find((m) => m.capabilities.toolCall) ?? searchPool[0];
 }

@@ -104,8 +104,12 @@ export interface AgentRunParams {
   readonly initialMessages?: readonly Message[];
   /** Optional per-turn/per-scope MemoryManager overriding the engine-wide memory store. */
   readonly memoryManager?: MemoryManager;
+  /** Optional per-run ExecutionEnvironment override (e.g. isolated background task working folder). */
+  readonly env?: ExecutionEnvironment;
   /** Optional per-turn extra tools merged into an ephemeral ToolRegistry without mutating engine.toolRegistry. */
   readonly additionalTools?: readonly AnyAgentTool[];
+  /** Optional tool names excluded from this run (e.g. prevent background workers from calling send_file/start_background_task). */
+  readonly excludedToolNames?: readonly string[];
   /** Optional per-turn steering gate for mid-run message admission. */
   readonly steeringGate?: SteeringGateDrainSource;
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -362,7 +366,9 @@ export class AgentEngine {
       readonly additionalSystemPrompt?: string;
       readonly additionalSystemSections?: readonly PromptSection[];
       readonly memoryManager?: MemoryManager;
+      readonly env?: ExecutionEnvironment;
       readonly additionalTools?: readonly AnyAgentTool[];
+      readonly excludedToolNames?: readonly string[];
       readonly steeringGate?: SteeringGateDrainSource;
       readonly signal?: AbortSignal;
     },
@@ -370,9 +376,17 @@ export class AgentEngine {
     await this.initializeWorkspace();
 
     const activeMemoryManager = params.memoryManager ?? this.memoryManager;
+    const excludedSet =
+      params.excludedToolNames && params.excludedToolNames.length > 0
+        ? new Set(params.excludedToolNames)
+        : undefined;
     const effectiveToolRegistry =
-      params.additionalTools && params.additionalTools.length > 0
-        ? new ToolRegistry([...this.toolRegistry.list(), ...params.additionalTools])
+      (params.additionalTools && params.additionalTools.length > 0) || excludedSet
+        ? new ToolRegistry(
+            [...this.toolRegistry.list(), ...(params.additionalTools ?? [])].filter(
+              (t) => !excludedSet?.has(t.name),
+            ),
+          )
         : this.toolRegistry;
     const prompts = await this.assemblePrompts(
       params.workspaceInstructionsOverride,
@@ -401,7 +415,7 @@ export class AgentEngine {
       providerRegistry: this.providerRegistry,
       catalog: this.catalog,
       toolRegistry: effectiveToolRegistry,
-      env: this.env,
+      env: params.env ?? this.env,
       stateEnv: this.stateEnv,
       hookRunner: this.hookRunner,
       memoryManager: activeMemoryManager,
@@ -473,7 +487,9 @@ export class AgentEngine {
       additionalSystemPrompt: params.additionalSystemPrompt,
       additionalSystemSections: params.additionalSystemSections,
       memoryManager: params.memoryManager,
+      env: params.env,
       additionalTools: params.additionalTools,
+      excludedToolNames: params.excludedToolNames,
       steeringGate: params.steeringGate,
       signal: params.signal,
     });
@@ -542,7 +558,9 @@ export class AgentEngine {
       additionalSystemPrompt: params.additionalSystemPrompt,
       additionalSystemSections: params.additionalSystemSections,
       memoryManager: params.memoryManager,
+      env: params.env,
       additionalTools: params.additionalTools,
+      excludedToolNames: params.excludedToolNames,
       steeringGate: params.steeringGate,
       signal: params.signal,
     });

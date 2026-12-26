@@ -17,6 +17,7 @@ import {
   listGatewayPairing,
   searchMarketplace,
   setApiKey,
+  subscribeBackgroundTasks,
 } from '../lib/api.ts';
 import { loadSettings, loadTheme, saveTheme } from '../lib/storage.ts';
 import type {
@@ -31,6 +32,12 @@ import '../styles/app.css';
 import '../styles/mobile/apps.css';
 import '../styles/desktop/apps.css';
 
+function formatMs(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 export default function AppsPage() {
   const [theme, setTheme] = useState<'light' | 'dark'>(loadTheme);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
@@ -38,6 +45,7 @@ export default function AppsPage() {
   const [connectors, setConnectors] = useState<AppConnectorSummary[]>([]);
   const [tasks, setTasks] = useState<BackgroundTaskRecord[]>([]);
   const [tasksError, setTasksError] = useState('');
+  const [sseConnected, setSseConnected] = useState(false);
   const [marketSkills, setMarketSkills] = useState<MarketplaceSkill[]>([]);
   const [marketSource, setMarketSource] = useState<'all' | MarketplaceSourceId>('all');
   const [filter, setFilter] = useState<AppsCategoryFilter>('all');
@@ -56,6 +64,18 @@ export default function AppsPage() {
     document.documentElement.setAttribute('data-theme', theme);
     saveTheme(theme);
   }, [theme]);
+
+  const upsertTask = useCallback((updated: BackgroundTaskRecord) => {
+    setTasks((prev) => {
+      const idx = prev.findIndex((t) => t.taskId === updated.taskId);
+      if (idx === -1) {
+        return [updated, ...prev].sort((a, b) => b.createdAt - a.createdAt);
+      }
+      const next = [...prev];
+      next[idx] = updated;
+      return next.sort((a, b) => b.createdAt - a.createdAt);
+    });
+  }, []);
 
   const refreshTasks = useCallback(async () => {
     try {
@@ -92,14 +112,37 @@ export default function AppsPage() {
     void refreshAll();
   }, [refreshAll]);
 
+  // Live SSE stream for background tasks with automatic polling fallback.
+  useEffect(() => {
+    const unsubscribe = subscribeBackgroundTasks({
+      onConnectionChange: (connected) => setSseConnected(connected),
+      onSnapshot: (payload) => {
+        setTasks(payload.data);
+        setTasksError('');
+        if (payload.health) {
+          setGatewayStatus((prev) => (prev ? { ...prev, health: payload.health } : prev));
+        }
+      },
+      onTaskEvent: (ev) => {
+        if (ev.type === 'task_deleted') {
+          setTasks((prev) => prev.filter((t) => t.taskId !== ev.taskId));
+        } else if (ev.task) {
+          upsertTask(ev.task);
+        }
+      },
+    });
+    return unsubscribe;
+  }, [upsertTask]);
+
   const hasActiveTasks = tasks.some((t) => t.status === 'queued' || t.status === 'running');
   useEffect(() => {
-    if (!hasActiveTasks) return;
+    if (sseConnected) return;
+    const intervalMs = hasActiveTasks ? 4_000 : 12_000;
     const timer = setInterval(() => {
       void refreshTasks();
-    }, 4_000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [hasActiveTasks, refreshTasks]);
+  }, [sseConnected, hasActiveTasks, refreshTasks]);
 
   const handleInstallSkill = async (skill: MarketplaceSkill) => {
     const key = `${skill.source}:${skill.id}`;
@@ -126,6 +169,9 @@ export default function AppsPage() {
   const connectedCount =
     (gatewayStatus?.channels.filter((c) => c.status === 'connected').length ?? 0) +
     connectors.filter((c) => c.connected).length;
+
+  const health = gatewayStatus?.health;
+  const lastError = health?.lastError;
 
   return (
     <div className="apps-shell">
@@ -195,11 +241,58 @@ export default function AppsPage() {
                 />
               ) : null}
 
+              {health ? (
+                <section className="gw-health-card" aria-labelledby="gw-health-heading">
+                  <div className="gw-health-head">
+                    <h2 id="gw-health-heading">Gateway Health</h2>
+                    <span className={`bg-tasks-status${health.healthy ? ' ok' : ' bad'}`}>
+                      {health.healthy ? 'Healthy' : 'Needs attention'}
+                    </span>
+                  </div>
+                  <div className="gw-health-metrics tabular-nums">
+                    <div>
+                      <span className="hint">Turns</span>
+                      <strong>{health.totalTurns}</strong>
+                    </div>
+                    <div>
+                      <span className="hint">Failed</span>
+                      <strong>{health.failedTurns}</strong>
+                    </div>
+                    <div>
+                      <span className="hint">Timed out</span>
+                      <strong>{health.timedOutTurns}</strong>
+                    </div>
+                    <div>
+                      <span className="hint">Avg TTFT</span>
+                      <strong>{formatMs(health.timings.ttft?.avgMs)}</strong>
+                    </div>
+                    <div>
+                      <span className="hint">Avg total</span>
+                      <strong>{formatMs(health.timings.total?.avgMs)}</strong>
+                    </div>
+                    <div>
+                      <span className="hint">Active queues</span>
+                      <strong>{gatewayStatus?.activeQueues ?? 0}</strong>
+                    </div>
+                  </div>
+                  {lastError ? (
+                    <div className="gw-health-error" role="status">
+                      <strong>Last error:</strong> {lastError.message}{' '}
+                      <span className="hint mono">
+                        ({lastError.event} · {lastError.corrId})
+                      </span>
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+
               <BackgroundTasksPanel
                 tasks={tasks}
                 loading={loading}
                 error={tasksError}
+                liveConnected={sseConnected}
                 onRefresh={refreshTasks}
+                onTaskUpdated={upsertTask}
               />
 
               <AppCatalog

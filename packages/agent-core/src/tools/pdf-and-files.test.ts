@@ -217,7 +217,7 @@ describe('Phase 9A: PDF reader 3-pathway pipeline', () => {
 
     assert.equal(res.isError, undefined);
     assert.equal(res.metadata.pathway, 'text_fallback');
-    assert.match(res.content, /pdftoppm is not installed/);
+    assert.match(res.content, /Visual page rendering was unavailable/);
     assert.match(res.content, /Page one has readable text layer content/);
   });
 });

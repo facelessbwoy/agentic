@@ -24,6 +24,10 @@ import {
 import type { ContentBlock, ImageMediaType } from '../../types/messages.js';
 import type { ExecutionEnvironment } from '../../types/tools.js';
 import {
+  MAX_INPUT_IMAGE_BYTES,
+  processImageForModel,
+} from '../../utils/imageProcessor.js';
+import {
   detectMagicSignature,
   isValidUtf8Text,
   type MagicDetection,
@@ -42,7 +46,7 @@ export const MAX_TEXT_LINE_CHARS = 2_000;
 export const MAX_ARCHIVE_FILES = 1_000;
 export const MAX_ARCHIVE_CD_ENTRIES = 5_000;
 export const MAX_EXTRACTED_BYTES = 25 * 1024 * 1024;
-export const MAX_UPLOAD_REQUEST_BYTES = 24 * 1024 * 1024;
+export const MAX_UPLOAD_REQUEST_BYTES = 28 * 1024 * 1024;
 
 const IMAGE_EXT_MIME: Readonly<Record<string, ImageMediaType>> = {
   '.png': 'image/png',
@@ -628,6 +632,7 @@ export async function processAndStageUpload(params: {
   let extractedDir: string | undefined;
   let extractedFiles: string[] | undefined;
   let formatLabel: string;
+  let storedBytes = data.byteLength;
 
   if (magic.kind === 'image') {
     if (ext && imageExtMime !== magic.mimeType) {
@@ -637,17 +642,26 @@ export async function processAndStageUpload(params: {
         { code: 'file_type_mismatch', param: 'file' },
       );
     }
-    if (data.byteLength > MAX_IMAGE_BYTES) {
+    if (data.byteLength > MAX_INPUT_IMAGE_BYTES) {
       throw new ApiHttpError(
         413,
-        `Image "${originalName}" (${formatBytes(data.byteLength)}) exceeds the 5 MB image limit.`,
+        `Image "${originalName}" (${formatBytes(data.byteLength)}) exceeds the ${formatBytes(MAX_INPUT_IMAGE_BYTES)} image limit.`,
         { code: 'file_too_large', param: 'file' },
       );
     }
+    const processed = await processImageForModel(data, { hintMimeType: magic.mimeType });
+    if (!processed.ok) {
+      throw new ApiHttpError(
+        processed.code === 'exceeds_api_limit' || processed.code === 'input_too_large' ? 413 : 415,
+        `Image "${originalName}" could not be processed: ${processed.message}`,
+        { code: processed.code, param: 'file' },
+      );
+    }
     category = 'image';
-    finalMime = magic.mimeType;
+    finalMime = processed.mimeType;
     formatLabel = 'IMG';
-    await writeBytesToEnv(env, workspacePath, data);
+    storedBytes = processed.processedBytes;
+    await writeBytesToEnv(env, workspacePath, processed.data);
   } else if (magic.kind === 'pdf') {
     if (ext && ext !== '.pdf') {
       throw new ApiHttpError(
@@ -765,7 +779,7 @@ export async function processAndStageUpload(params: {
     mimeType: finalMime,
     category,
     formatLabel,
-    sizeBytes: data.byteLength,
+    sizeBytes: storedBytes,
     uploadedAt: Date.now(),
     ...(pageCount !== undefined ? { pageCount } : {}),
     ...(isScanned !== undefined ? { isScanned } : {}),
@@ -854,16 +868,36 @@ export async function buildAttachmentContext(params: {
         continue;
       }
       try {
-        const b64 = await env.readFile(ref.path, 'base64');
+        const rawB64 = await env.readFile(ref.path, 'base64');
+        const rawBuf = Buffer.from(rawB64, 'base64');
+        const processed = await processImageForModel(rawBuf, {
+          hintMimeType: (ref.mimeType as ImageMediaType) || 'image/png',
+        });
+        if (!processed.ok) {
+          blocks.push({
+            type: 'text',
+            text: wrapInSystemReminder(
+              `Image file attached: ${displayName} (path: ${ref.path}). ${processed.message}`,
+            ),
+          });
+          continue;
+        }
         blocks.push(
           ...normalizeAttachmentToBlocks(
             {
               type: 'file_image',
               path: ref.path,
               displayName,
-              mimeType: (ref.mimeType as ImageMediaType) || 'image/png',
-              sizeBytes: ref.sizeBytes,
-              base64Data: b64,
+              mimeType: processed.mimeType,
+              sizeBytes: processed.processedBytes,
+              base64Data: processed.base64,
+              width: processed.width,
+              height: processed.height,
+              originalWidth: processed.originalWidth,
+              originalHeight: processed.originalHeight,
+              originalBytes: processed.originalBytes,
+              resized: processed.resized,
+              compressed: processed.compressed,
             },
             { visionEnabled: true },
           ),

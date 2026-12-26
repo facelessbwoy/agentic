@@ -750,3 +750,211 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Gateway Health Card */
+.gw-health-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.gw-health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gw-health-head h2 {
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.gw-health-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.gw-health-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.gw-health-metrics strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.gw-health-error {
+  padding: 8px 10px;
+  border: 1px solid var(--bad);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--bad);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Background Task Detail, Timeline & Mailbox */
+.bg-tasks-row-btn {
+  flex: 1;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+}
+
+.bg-task-flag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e5a93c;
+}
+
+.bg-task-detail-title {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.bg-task-notice {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.bg-task-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px 16px 18px;
+}
+
+.bg-task-meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12.5px;
+}
+
+.bg-task-callout {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.bg-task-callout.bad {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.bg-task-callout.warn,
+.bg-task-callout.question {
+  border-color: #e5a93c;
+}
+
+.bg-task-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.bg-task-section h3 {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.bg-task-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.bg-task-timeline,
+.bg-task-mailbox {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bg-task-milestone,
+.bg-task-mail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.bg-task-mail-item.core_to_worker {
+  border-left: 3px solid var(--accent);
+}
+
+.bg-task-mail-item.worker_to_core {
+  border-left: 3px solid var(--muted);
+}
+
+.bg-task-milestone-head,
+.bg-task-mail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.bg-task-milestone-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.bg-task-msg-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.bg-task-msg-form textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  resize: vertical;
+}
+
+.bg-task-msg-form .btn {
+  align-self: flex-start;
+}
+
+
