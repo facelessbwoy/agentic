@@ -36,6 +36,9 @@ import type {
   DmPolicy,
   GatewayInboundSink,
   InboundAttachment,
+  InboundForwardAccess,
+  InboundForwardContext,
+  InboundForwardTarget,
   InboundGroupTranscriptAccess,
   InboundParticipantInfo,
   InboundPollSummary,
@@ -64,6 +67,7 @@ import {
 import {
   downloadWhatsappAttachmentsDetailed,
   extractWhatsappMessageParts,
+  forwardWhatsappMessage,
   resolveInboundWhatsappMentions,
   sendWhatsappOutbound,
 } from './media.js';
@@ -78,8 +82,8 @@ import {
   loadWhatsappMeta,
   sanitizeStatusReactionMode,
   sanitizeWhatsappAgentName,
+  sanitizeWhatsappModelTarget,
   sanitizeWhatsappPhoneNumber,
-  saveWhatsappMeta,
   updateWhatsappMeta,
 } from './pairingAuth.js';
 import { WhatsappPollStore } from './polls.js';
@@ -195,6 +199,8 @@ interface BufferedWhatsappTurn {
   readonly isSelfChat: boolean;
   readonly text: string;
   readonly replyContext?: InboundReplyContext;
+  readonly forwardContext?: InboundForwardContext;
+  readonly forwardAccess?: InboundForwardAccess;
   readonly attachments?: readonly InboundAttachment[];
   readonly timestamp: number;
   readonly msg: WAMessage;
@@ -266,6 +272,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   private agentName: string = DEFAULT_WHATSAPP_AGENT_NAME;
   private statusReactions: StatusReactionMode = DEFAULT_WHATSAPP_STATUS_REACTIONS;
   private progressDrafts: boolean = DEFAULT_WHATSAPP_PROGRESS_DRAFTS;
+  private modelTarget?: string;
   private botMentionNames: string[] = [];
   private phoneNumber?: string;
   private linkedJid?: string;
@@ -370,11 +377,27 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     return cleaned;
   }
 
+  public async setModelTarget(raw?: string | null): Promise<string | undefined> {
+    const cleaned = sanitizeWhatsappModelTarget(raw);
+    this.modelTarget = cleaned;
+    await updateWhatsappMeta(this.stateEnv, { modelTarget: cleaned });
+    return cleaned;
+  }
+
   public async setStatusSettings(settings: {
     readonly statusReactions?: StatusReactionMode;
     readonly progressDrafts?: boolean;
-  }): Promise<{ readonly statusReactions: StatusReactionMode; readonly progressDrafts: boolean }> {
-    const patch: { statusReactions?: StatusReactionMode; progressDrafts?: boolean } = {};
+    readonly modelTarget?: string | null;
+  }): Promise<{
+    readonly statusReactions: StatusReactionMode;
+    readonly progressDrafts: boolean;
+    readonly modelTarget?: string;
+  }> {
+    const patch: {
+      statusReactions?: StatusReactionMode;
+      progressDrafts?: boolean;
+      modelTarget?: string;
+    } = {};
     if (settings.statusReactions !== undefined) {
       this.statusReactions = sanitizeStatusReactionMode(settings.statusReactions);
       patch.statusReactions = this.statusReactions;
@@ -383,29 +406,42 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       this.progressDrafts = settings.progressDrafts;
       patch.progressDrafts = this.progressDrafts;
     }
+    if (settings.modelTarget !== undefined) {
+      this.modelTarget = sanitizeWhatsappModelTarget(settings.modelTarget);
+      patch.modelTarget = this.modelTarget;
+    }
     await updateWhatsappMeta(this.stateEnv, patch);
     return {
       statusReactions: this.statusReactions,
       progressDrafts: this.progressDrafts,
+      modelTarget: this.modelTarget,
     };
+  }
+
+  private async hydrateMeta(): Promise<void> {
+    const meta = await loadWhatsappMeta(this.stateEnv);
+    if (!meta) return;
+    if (meta.agentName) {
+      this.agentName = sanitizeWhatsappAgentName(meta.agentName);
+      this.rebuildMentionNames();
+    }
+    if (meta.statusReactions !== undefined) {
+      this.statusReactions = sanitizeStatusReactionMode(meta.statusReactions);
+    }
+    if (typeof meta.progressDrafts === 'boolean') {
+      this.progressDrafts = meta.progressDrafts;
+    }
+    if (meta.modelTarget !== undefined && !this.modelTarget) {
+      this.modelTarget = sanitizeWhatsappModelTarget(meta.modelTarget);
+    }
+    if (meta.phoneNumber && !this.phoneNumber) this.phoneNumber = meta.phoneNumber;
+    if (meta.linkedJid && !this.linkedJid) this.linkedJid = meta.linkedJid;
+    if (meta.linkedLid && !this.linkedLid) this.linkedLid = meta.linkedLid;
   }
 
   public async restoreIfLinked(): Promise<void> {
     this.dmPolicy = await this.pairing.getDmPolicy(this.id);
-    const meta = await loadWhatsappMeta(this.stateEnv);
-    if (meta?.agentName) {
-      this.agentName = sanitizeWhatsappAgentName(meta.agentName);
-      this.rebuildMentionNames();
-    }
-    if (meta?.statusReactions !== undefined) {
-      this.statusReactions = sanitizeStatusReactionMode(meta.statusReactions);
-    }
-    if (typeof meta?.progressDrafts === 'boolean') {
-      this.progressDrafts = meta.progressDrafts;
-    }
-    if (meta?.phoneNumber) this.phoneNumber = meta.phoneNumber;
-    if (meta?.linkedJid) this.linkedJid = meta.linkedJid;
-    if (meta?.linkedLid) this.linkedLid = meta.linkedLid;
+    await this.hydrateMeta();
     if (await hasLinkedWhatsappCreds(this.stateEnv)) {
       await this.start().catch((err) => {
         this.state = 'error';
@@ -416,6 +452,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
   public async start(): Promise<void> {
     this.dmPolicy = await this.pairing.getDmPolicy(this.id);
+    await this.hydrateMeta();
     this.stoppedManually = false;
     this.completingHandshake = false;
     this.clearReconnectTimer();
@@ -490,11 +527,18 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     rawPhoneNumber: string,
     policyOverride?: DmPolicy,
     agentNameOverride?: string,
+    modelTargetOverride?: string,
   ): Promise<{
     readonly pairingCode: string;
     readonly phoneNumber: string;
     readonly qrDataUrl?: string;
   }> {
+    if (modelTargetOverride !== undefined) {
+      this.modelTarget = sanitizeWhatsappModelTarget(modelTargetOverride);
+    }
+    if (!this.modelTarget) {
+      throw new Error('Choose a model for WhatsApp before pairing or enabling communications.');
+    }
     const cleanPhone = sanitizeWhatsappPhoneNumber(rawPhoneNumber);
     if (agentNameOverride !== undefined) {
       this.agentName = sanitizeWhatsappAgentName(agentNameOverride);
@@ -502,9 +546,10 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     }
     const { generation, readyPromise } = await this.initializePairingSession(policyOverride);
     this.phoneNumber = cleanPhone;
-    await saveWhatsappMeta(this.stateEnv, {
+    await updateWhatsappMeta(this.stateEnv, {
       phoneNumber: cleanPhone,
       agentName: this.agentName,
+      modelTarget: this.modelTarget,
     });
 
     try {
@@ -552,7 +597,14 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
   public async startQrLogin(
     policyOverride?: DmPolicy,
     agentNameOverride?: string,
+    modelTargetOverride?: string,
   ): Promise<{ readonly qrDataUrl?: string; readonly connected: boolean }> {
+    if (modelTargetOverride !== undefined) {
+      this.modelTarget = sanitizeWhatsappModelTarget(modelTargetOverride);
+    }
+    if (!this.modelTarget) {
+      throw new Error('Choose a model for WhatsApp before pairing or enabling communications.');
+    }
     this.phoneNumber = undefined;
     if (agentNameOverride !== undefined) {
       this.agentName = sanitizeWhatsappAgentName(agentNameOverride);
@@ -562,6 +614,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     await updateWhatsappMeta(this.stateEnv, {
       agentName: this.agentName,
       phoneNumber: undefined,
+      modelTarget: this.modelTarget,
     });
 
     try {
@@ -700,6 +753,9 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     draft?.start();
 
     return {
+      onThinking: () => {
+        draft?.markThinking();
+      },
       onToolStart: (toolName: string) => {
         reactions?.markTool(toolName);
         draft?.update(formatToolProgressLabel(toolName));
@@ -803,6 +859,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       configured: Boolean(this.phoneNumber || this.linkedJid),
       statusReactions: this.statusReactions,
       progressDrafts: this.progressDrafts,
+      modelTarget: this.modelTarget,
     };
   }
 
@@ -894,12 +951,13 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
             .catch(() => undefined);
         }
         void this.refreshAllParticipatingGroups().catch(() => undefined);
-        void saveWhatsappMeta(this.stateEnv, {
+        void updateWhatsappMeta(this.stateEnv, {
           phoneNumber: this.phoneNumber,
           linkedJid: this.linkedJid,
           linkedLid: this.linkedLid,
           linkedAt: this.connectedAt,
           agentName: this.agentName,
+          ...(this.modelTarget ? { modelTarget: this.modelTarget } : {}),
         }).catch(() => undefined);
         return;
       }
@@ -1191,17 +1249,24 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     if (extracted.isViewOnce || extracted.media?.viewOnce) {
       return '';
     }
+    const fwdPrefix = extracted.forwarded?.newsletterName
+      ? `[Forwarded from ${extracted.forwarded.newsletterName}] `
+      : extracted.forwarded?.isFrequentlyForwarded
+        ? '[Frequently forwarded] '
+        : extracted.forwarded?.isForwarded
+          ? '[Forwarded] '
+          : '';
     if (extracted.text.trim()) {
-      return extracted.text.trim();
+      return `${fwdPrefix}${extracted.text.trim()}`;
     }
     if (extracted.media) {
-      if (extracted.media.kind === 'image') return '[Image attached]';
-      if (extracted.media.kind === 'video') return extracted.media.ptv ? '[Video note]' : '[Video attached]';
+      if (extracted.media.kind === 'image') return `${fwdPrefix}[Image attached]`;
+      if (extracted.media.kind === 'video') return `${fwdPrefix}${extracted.media.ptv ? '[Video note]' : '[Video attached]'}`;
       if (extracted.media.kind === 'audio') {
-        return extracted.media.ptt ? '[Voice note]' : '[Audio message]';
+        return `${fwdPrefix}${extracted.media.ptt ? '[Voice note]' : '[Audio message]'}`;
       }
-      if (extracted.media.kind === 'sticker') return '[Sticker]';
-      return `[Document attached: ${extracted.media.filename}]`;
+      if (extracted.media.kind === 'sticker') return `${fwdPrefix}[Sticker]`;
+      return `${fwdPrefix}[Document attached: ${extracted.media.filename}]`;
     }
     return '';
   }
@@ -2047,6 +2112,104 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       }
     }
 
+    const forwardContext: InboundForwardContext | undefined = extracted.forwarded
+      ? {
+          isForwarded: true,
+          ...(extracted.forwarded.forwardingScore ? { forwardingScore: extracted.forwarded.forwardingScore } : {}),
+          ...(extracted.forwarded.isFrequentlyForwarded ? { isFrequentlyForwarded: true } : {}),
+          ...(extracted.forwarded.newsletterName ? { newsletterName: extracted.forwarded.newsletterName } : {}),
+          ...(extracted.forwarded.newsletterJid ? { newsletterJid: extracted.forwarded.newsletterJid } : {}),
+        }
+      : undefined;
+
+    let forwardAccess: InboundForwardAccess | undefined;
+    if (preAccess.allowed) {
+      const targetMap = new Map<string, InboundForwardTarget>();
+      targetMap.set(remoteJid, {
+        chatId: remoteJid,
+        label: isGroup ? groupName || 'Current group' : decision.isSelfChat ? 'Self chat' : 'Current chat',
+        isGroup,
+      });
+      if (decision.isSelfChat) {
+        const groups = await this.historyStore.listRecordedGroups();
+        for (const g of groups) {
+          if (!targetMap.has(g.chatId)) {
+            targetMap.set(g.chatId, { chatId: g.chatId, label: g.name, isGroup: true });
+          }
+        }
+        const summaryList = await this.pairing.getSummary([this.id]).catch(() => []);
+        const waSummary = summaryList.find((s) => s.channelId === this.id);
+        for (const entry of waSummary?.allowFrom ?? []) {
+          const digits = normalizeJidDigits(entry);
+          if (!digits) continue;
+          const dmJid = `${digits}@s.whatsapp.net`;
+          if (!targetMap.has(dmJid)) {
+            const label = contactDirectory[digits] || `+${digits}`;
+            targetMap.set(dmJid, { chatId: dmJid, label, isGroup: false });
+          }
+        }
+      }
+      const allowedTargets = Array.from(targetMap.values());
+      const quotedRaw = extracted.quoted?.rawQuotedMessage;
+      const quotedMeta = extracted.quoted;
+      const currentMsgSnapshot = msg;
+      forwardAccess = {
+        allowedTargets,
+        forwardMessage: async ({ targetChatId, sourceMessageId, force }) => {
+          if (!this.sock) {
+            return { ok: false, error: 'WhatsApp socket is not connected.' };
+          }
+          if (!targetMap.has(targetChatId)) {
+            return { ok: false, error: `Target chat "${targetChatId}" is not authorized for forwarding.` };
+          }
+          let sourceMsg: WAMessage | undefined;
+          const lookupId = sourceMessageId?.trim();
+          if (lookupId) {
+            sourceMsg = this.recentInboundMessages.get(lookupId);
+            if (!sourceMsg && currentMsgSnapshot.key?.id === lookupId) {
+              sourceMsg = currentMsgSnapshot;
+            }
+            if (!sourceMsg && quotedRaw && quotedMeta?.stanzaId === lookupId) {
+              sourceMsg = {
+                key: {
+                  id: quotedMeta.stanzaId,
+                  remoteJid: quotedMeta.remoteJid ?? remoteJid,
+                  participant: quotedMeta.participant,
+                  fromMe: false,
+                },
+                message: quotedRaw,
+              } as WAMessage;
+            }
+          } else if (quotedRaw) {
+            sourceMsg = {
+              key: {
+                id: quotedMeta?.stanzaId,
+                remoteJid: quotedMeta?.remoteJid ?? remoteJid,
+                participant: quotedMeta?.participant,
+                fromMe: false,
+              },
+              message: quotedRaw,
+            } as WAMessage;
+          } else {
+            sourceMsg = currentMsgSnapshot;
+          }
+          if (!sourceMsg) {
+            return {
+              ok: false,
+              error: `Message "${lookupId ?? ''}" is not available in recent cache to forward. Reply to/quote the message you want forwarded and try again.`,
+            };
+          }
+          return forwardWhatsappMessage({
+            sock: this.sock,
+            targetChatId,
+            sourceMessage: sourceMsg,
+            loopGuard: this.loopGuard,
+            force: force ?? true,
+          });
+        },
+      };
+    }
+
     const activePolls = this.pollStore.listActivePolls(remoteJid);
 
     await this.debouncer.enqueue({
@@ -2072,6 +2235,8 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       isSelfChat: decision.isSelfChat,
       text: finalText,
       replyContext,
+      forwardContext,
+      forwardAccess,
       attachments: attachments.length > 0 ? attachments : undefined,
       timestamp: msgTimestampMs,
       msg,
@@ -2202,6 +2367,24 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
     this.rememberInboundMessage(latest.msg);
     try {
+      if (!this.modelTarget) {
+        this.getLogger()?.log('error', {
+          corrId,
+          channelId: this.id,
+          chatId: latest.chatId,
+          reason: 'missing_model_target',
+          detail: 'WhatsApp replies are disabled until a model is selected in Apps & Plugins -> WhatsApp.',
+        });
+        await this.send({
+          channelId: this.id,
+          chatId: latest.chatId,
+          replyToMessageId: latest.messageId,
+          text: 'No model is selected for WhatsApp yet. Choose a model under *Apps & Plugins → WhatsApp* to enable replies.',
+        }).catch(() => undefined);
+        await this.historyStore.markDelivered(latest.canonicalChatId, batchIds).catch(() => undefined);
+        return;
+      }
+
       await this.gateway.handleInbound({
         channelId: this.id,
         correlationId: corrId,
@@ -2232,8 +2415,12 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
         isSelfChat: latest.isSelfChat,
         text: combinedText,
         replyContext: latest.replyContext,
+        forwardContext: latest.forwardContext,
+        forwardAccess: latest.forwardAccess,
         attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
         timestamp: latest.timestamp,
+        modelTarget: this.modelTarget,
+        disableFallback: true,
         raw: latest.msg,
       });
     } finally {

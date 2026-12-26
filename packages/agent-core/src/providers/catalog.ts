@@ -317,9 +317,9 @@ const PREFERRED_MODEL_PATTERNS: readonly RegExp[] = [
 ];
 
 const FALLBACK_MODEL_PATTERNS: readonly RegExp[] = [
+  /nemotron-3\.5-super-vl-120b|nemotron.*120b/i,
   /gemini-flash-lite-latest$|gemini-3\.5-flash-lite$/i,
   /gemini-3\.5-flash$|gemini-3-flash-preview$/i,
-  /nemotron-3\.5-super-vl-120b|nemotron.*120b/i,
   /glm-5|qwen|kimi|minimax|nemotron/i,
   /gpt-4o|gpt-5|claude-sonnet|claude/i,
   /gemini-flash-latest$|gemini-pro-latest$/i,

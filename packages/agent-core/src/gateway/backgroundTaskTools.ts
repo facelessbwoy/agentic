@@ -3,6 +3,7 @@
  * to the originating chat session.
  */
 
+import type { UploadedFileRef } from '../api/service/types.js';
 import type { MemoryManager } from '../memory/index.js';
 import type { AgentTool, ToolExecutionResult } from '../types/tools.js';
 import type {
@@ -22,10 +23,32 @@ export function formatDurationShort(ms: number): string {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
+function mergeRecentContext(
+  explicitContext: string | undefined,
+  autoChatContext: string | undefined,
+): string | undefined {
+  const explicit = explicitContext?.trim() || '';
+  const auto = autoChatContext?.trim() || '';
+  if (!explicit && !auto) return undefined;
+  if (!explicit) return auto;
+  if (!auto) return explicit;
+  if (auto.includes(explicit)) return auto;
+  if (explicit.includes(auto)) return explicit;
+  return `${auto}\n\nAdditional handoff note:\n${explicit}`;
+}
+
 export function createBackgroundTaskTools(params: {
   readonly manager: BackgroundTaskManager;
   readonly origin: BackgroundTaskOrigin;
   readonly memoryManager?: MemoryManager;
+  /** Non-view-once staged attachments from the originating turn (view-once MUST never be passed here). */
+  readonly attachments?: readonly UploadedFileRef[];
+  /** Optional provider/model target inherited by the worker if no dedicated workerModelTarget is set. */
+  readonly modelTarget?: string;
+  /** When true, workers pinned to `modelTarget` skip fallback models and transient retries. */
+  readonly disableFallback?: boolean;
+  /** Lazy getter returning a bounded, strictly same-chat recent conversation excerpt (ephemeral media scrubbed). */
+  readonly getRecentChatContext?: () => string | undefined;
 }): AgentTool[] {
   const startTool: AgentTool<{
     goal: string;
@@ -33,12 +56,14 @@ export function createBackgroundTaskTools(params: {
     constraints?: string;
     acceptance_criteria?: string;
     recent_context?: string;
+    include_attachments?: boolean;
+    include_chat_context?: boolean;
     max_turns?: number;
     timeout_minutes?: number;
   }> = {
     name: 'start_background_task',
     description:
-      'Hand off a large, multi-step, or time-consuming request (>30s, building, deep research) to a Background Worker Agent. Returns immediately with `{ status: "accepted", taskId, runId }` or `{ status: "rejected" }`. NEVER claim a task started unless this returned accepted. Reply naturally in your own words once accepted.',
+      'ONLY use when you judge the task is genuine multi-step or long-running work (>5 steps: building projects, multi-file edits, deep research reports, large multi-page documents, long builds/downloads). Do NOT use for quick questions, casual chat, single-photo questions, or 1-2 tool-call lookups — answer those directly right now. Non-view-once photos/files and recent originating chat context are carried over automatically. Returns immediately with `{ status: "accepted", taskId, runId }` or `{ status: "rejected" }`. NEVER claim a task started unless this returned accepted. Reply naturally like yourself once accepted (e.g., "On it! I handed it over to a background worker so we can keep chatting while it runs.").',
     isReadOnly: false,
     isConcurrencySafe: () => true,
     inputSchema: {
@@ -62,7 +87,15 @@ export function createBackgroundTaskTools(params: {
         },
         recent_context: {
           type: 'string',
-          description: 'Optional relevant recent turns from THIS originating chat only (never other chats).',
+          description: 'Optional extra notes from THIS originating chat only (recent chat turns are included automatically).',
+        },
+        include_attachments: {
+          type: 'boolean',
+          description: 'Forward non-view-once photos/files attached to this turn to the worker (default true). View-once media is never forwarded.',
+        },
+        include_chat_context: {
+          type: 'boolean',
+          description: 'Include recent conversation context from THIS originating chat only (default true).',
         },
         max_turns: {
           type: 'integer',
@@ -79,6 +112,16 @@ export function createBackgroundTaskTools(params: {
       additionalProperties: false,
     },
     async execute(input): Promise<ToolExecutionResult> {
+      const includeAttachments = input.include_attachments !== false;
+      const includeChatContext = input.include_chat_context !== false;
+      const forwardedAttachments =
+        includeAttachments && params.attachments && params.attachments.length > 0
+          ? params.attachments
+          : undefined;
+      const autoContext = includeChatContext ? params.getRecentChatContext?.() : undefined;
+      const mergedContext = mergeRecentContext(input.recent_context, autoContext);
+      const agentName = params.origin.agentName?.trim() || 'Skye';
+
       const result = await params.manager.launch({
         origin: params.origin,
         description: input.goal,
@@ -88,17 +131,39 @@ export function createBackgroundTaskTools(params: {
           requirements: input.requirements,
           constraints: input.constraints,
           acceptanceCriteria: input.acceptance_criteria,
-          recentContext: input.recent_context,
+          recentContext: mergedContext,
         },
+        attachments: forwardedAttachments,
+        modelTarget: params.modelTarget,
+        ...(params.disableFallback ? { disableFallback: true } : {}),
         maxTurns: input.max_turns,
         timeoutMs: input.timeout_minutes ? input.timeout_minutes * 60_000 : undefined,
         memoryManager: params.memoryManager,
       });
 
+      const carriedNote =
+        result.status === 'accepted' && forwardedAttachments && forwardedAttachments.length > 0
+          ? ` Carried ${forwardedAttachments.length} attachment(s) and chat context along.`
+          : result.status === 'accepted' && mergedContext
+            ? ' Carried recent chat context along.'
+            : '';
+
+      const enriched =
+        result.status === 'accepted'
+          ? {
+              ...result,
+              ...(forwardedAttachments
+                ? { attachmentsForwarded: forwardedAttachments.map((a) => a.originalName || a.filename) }
+                : {}),
+              ...(mergedContext ? { chatContextIncluded: true } : {}),
+              note: `Task accepted and running in the background.${carriedNote} Reply naturally in ${agentName}'s voice — short, warm, and human, no robotic templates. Mention the short taskId naturally so they can check or stop it.`,
+            }
+          : result;
+
       return {
-        content: JSON.stringify(result),
-        isError: result.status === 'rejected',
-        data: result,
+        content: JSON.stringify(enriched),
+        isError: enriched.status === 'rejected',
+        data: enriched,
       };
     },
   };

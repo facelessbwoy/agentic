@@ -17,6 +17,7 @@ import { normalizeJidDigits } from './loopGuard.js';
 
 export {
   WHATSAPP_MAX_TEXT_CHARS,
+  forwardWhatsappMessage,
   resolveWhatsappOutboundMentions,
   sanitizeWhatsappDocumentFilename,
   sendWhatsappOutbound,
@@ -51,12 +52,21 @@ export interface ExtractedQuotedWhatsappMessage {
   readonly rawQuotedMessage?: proto.IMessage;
 }
 
+export interface ExtractedForwardInfo {
+  readonly isForwarded: boolean;
+  readonly forwardingScore?: number;
+  readonly isFrequentlyForwarded?: boolean;
+  readonly newsletterName?: string;
+  readonly newsletterJid?: string;
+}
+
 export interface ExtractedWhatsappMessage {
   readonly text: string;
   readonly mentionedJids?: readonly string[];
   readonly quotedParticipant?: string;
   readonly quotedStanzaId?: string;
   readonly quoted?: ExtractedQuotedWhatsappMessage;
+  readonly forwarded?: ExtractedForwardInfo;
   readonly pollCreation?: ExtractedPollCreation;
   readonly pollUpdate?: proto.Message.IPollUpdateMessage;
   readonly media?: ExtractedWhatsappMedia;
@@ -499,11 +509,42 @@ export function extractWhatsappMessageParts(
     };
   }
 
+  const newsletterInfo = (
+    contextInfo as
+      | (proto.IContextInfo & {
+          forwardedNewsletterMessageInfo?: {
+            newsletterJid?: string | null;
+            newsletterName?: string | null;
+          } | null;
+        })
+      | null
+      | undefined
+  )?.forwardedNewsletterMessageInfo;
+  const rawScore = typeof contextInfo?.forwardingScore === 'number' ? contextInfo.forwardingScore : 0;
+  const hasForwardedFlag =
+    Boolean(contextInfo?.isForwarded) ||
+    rawScore > 0 ||
+    Boolean(newsletterInfo?.newsletterJid || newsletterInfo?.newsletterName);
+  const forwarded: ExtractedForwardInfo | undefined = hasForwardedFlag
+    ? {
+        isForwarded: true,
+        ...(rawScore > 0 ? { forwardingScore: rawScore } : {}),
+        ...(rawScore >= 5 ? { isFrequentlyForwarded: true } : {}),
+        ...(newsletterInfo?.newsletterName?.trim()
+          ? { newsletterName: newsletterInfo.newsletterName.trim() }
+          : {}),
+        ...(newsletterInfo?.newsletterJid?.trim()
+          ? { newsletterJid: newsletterInfo.newsletterJid.trim() }
+          : {}),
+      }
+    : undefined;
+
   const mentionMeta = {
     ...(mentionedJids.length > 0 ? { mentionedJids } : {}),
     ...(quotedParticipant ? { quotedParticipant } : {}),
     ...(quotedStanzaId ? { quotedStanzaId } : {}),
     ...(quoted ? { quoted } : {}),
+    ...(forwarded ? { forwarded } : {}),
     ...(isViewOnce ? { isViewOnce: true } : {}),
     ...(isEphemeral ? { isEphemeral: true } : {}),
   };

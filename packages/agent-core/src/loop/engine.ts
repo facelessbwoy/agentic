@@ -172,6 +172,10 @@ export class AgentEngine {
     this.checkpointStore = options.checkpointStore ?? new EnvCheckpointStore(this.stateEnv);
   }
 
+  public get defaultFallbackModelTarget(): string | undefined {
+    return this.options.defaultFallbackModelTarget;
+  }
+
   public createScopedMemoryManager(scopeKey: string): MemoryManager {
     const safeScope =
       scopeKey

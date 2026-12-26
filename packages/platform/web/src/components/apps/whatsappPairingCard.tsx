@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { Check, Copy, Loader2, Phone, PowerOff, QrCode, RefreshCw } from 'lucide-react';
-import { disconnectGatewayChannel, connectGatewayChannel, pairWhatsapp } from '../../lib/api.ts';
-import type { ChannelStatusSnapshot, DmPolicy, StatusReactionMode } from '../../lib/types.ts';
+import { disconnectGatewayChannel, connectGatewayChannel, listModels, pairWhatsapp } from '../../lib/api.ts';
+import type { ChannelStatusSnapshot, DmPolicy, Model, StatusReactionMode } from '../../lib/types.ts';
 
 interface Props {
   readonly channel: ChannelStatusSnapshot;
@@ -12,6 +12,8 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   const [linkMode, setLinkMode] = useState<'code' | 'qr'>('code');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [agentName, setAgentName] = useState<string>(channel.botUsername || 'Skye');
+  const [modelTarget, setModelTarget] = useState<string>(channel.modelTarget ?? '');
+  const [availableModels, setAvailableModels] = useState<Model[]>([]);
   const [statusReactions, setStatusReactions] = useState<StatusReactionMode>(
     channel.statusReactions ?? 'status',
   );
@@ -25,10 +27,23 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let active = true;
+    void listModels()
+      .then((models) => {
+        if (active) setAvailableModels(models);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     setDmPolicy(channel.dmPolicy);
     if (channel.botUsername) {
       setAgentName(channel.botUsername);
     }
+    setModelTarget(channel.modelTarget ?? '');
     if (channel.statusReactions) {
       setStatusReactions(channel.statusReactions);
     }
@@ -48,6 +63,7 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   }, [
     channel.botUsername,
     channel.dmPolicy,
+    channel.modelTarget,
     channel.pairingCode,
     channel.progressDrafts,
     channel.qrDataUrl,
@@ -67,6 +83,10 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
 
   const handlePhonePairing = async (e: FormEvent) => {
     e.preventDefault();
+    if (!modelTarget.trim()) {
+      setError('Choose a model before enabling WhatsApp communications.');
+      return;
+    }
     if (!phoneNumber.trim()) {
       setError('Enter your WhatsApp phone number with country code and no leading 0 (e.g. +256760997092).');
       return;
@@ -79,6 +99,7 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
         phoneNumber: phoneNumber.trim(),
         dmPolicy,
         agentName: agentName.trim() || 'Skye',
+        modelTarget: modelTarget.trim(),
       });
       setPairingCode(res.pairingCode ?? '');
       setQrDataUrl(res.qrDataUrl ?? '');
@@ -93,6 +114,10 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
   };
 
   const handleStartQr = async () => {
+    if (!modelTarget.trim()) {
+      setError('Choose a model before enabling WhatsApp communications.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -100,6 +125,7 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
         mode: 'qr',
         dmPolicy,
         agentName: agentName.trim() || 'Skye',
+        modelTarget: modelTarget.trim(),
       });
       setPairingCode('');
       setQrDataUrl(res.qrDataUrl ?? '');
@@ -114,6 +140,10 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
 
   const handleSaveAgentName = async (e: FormEvent) => {
     e.preventDefault();
+    if (!modelTarget.trim()) {
+      setError('Choose a model before saving — WhatsApp requires an explicit model to reply.');
+      return;
+    }
     setBusy(true);
     setError('');
     setNameSaved(false);
@@ -122,6 +152,7 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
         agentName: agentName.trim() || 'Skye',
         statusReactions,
         progressDrafts,
+        modelTarget: modelTarget.trim(),
       });
       setNameSaved(true);
       await onRefresh();
@@ -235,6 +266,36 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
                 </span>
               </label>
             </div>
+            {!channel.modelTarget ? (
+              <div className="banner bad" role="alert">
+                <span>
+                  Replies are paused until you choose a model below and click <strong>Save Settings</strong>.
+                </span>
+              </div>
+            ) : null}
+            <label className="apps-field">
+              <span>Model to Use (Required — No Fallback)</span>
+              <select
+                value={modelTarget}
+                onChange={(e) => setModelTarget(e.target.value)}
+                disabled={busy}
+                required
+              >
+                <option value="" disabled>Select a model (required)...</option>
+                {modelTarget && !availableModels.some((m) => m.id === modelTarget) ? (
+                  <option value={modelTarget}>{modelTarget}</option>
+                ) : null}
+                {availableModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                    {m.vision ? ' (vision)' : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="hint">
+                Required to enable WhatsApp replies. Calls this exact model straight with zero fallback and zero retries — returning the exact provider error if it fails.
+              </span>
+            </label>
             <div className="apps-form-actions">
               <button type="submit" className="btn" disabled={busy}>
                 {nameSaved ? <Check size={14} /> : null}
@@ -315,6 +376,29 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
                   Disclaimer: This name must match the WhatsApp contact or profile display name other members see and use when <code>@mentioning</code> the agent so <code>@mentions</code> work smoothly.
                 </span>
               </label>
+              <label className="apps-field">
+                <span>Model to Use (Required — No Fallback)</span>
+                <select
+                  value={modelTarget}
+                  onChange={(e) => setModelTarget(e.target.value)}
+                  disabled={busy}
+                  required
+                >
+                  <option value="" disabled>Select a model (required)...</option>
+                  {modelTarget && !availableModels.some((m) => m.id === modelTarget) ? (
+                    <option value={modelTarget}>{modelTarget}</option>
+                  ) : null}
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                      {m.vision ? ' (vision)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint">
+                  Required to enable WhatsApp replies. Calls this exact model straight with zero fallback and zero retries — returning the exact provider error if it fails.
+                </span>
+              </label>
 
               <div className="apps-form-actions">
                 <button type="submit" className="btn primary" disabled={busy}>
@@ -353,6 +437,29 @@ export function WhatsappPairingCard({ channel, onRefresh }: Props) {
               <span className="hint">
                 Disclaimer: The agent name must match the WhatsApp contact or profile display name others see and use when <code>@mentioning</code> the agent so <code>@mentions</code> work smoothly.
               </span>
+              <label className="apps-field">
+                <span>Model to Use (Required — No Fallback)</span>
+                <select
+                  value={modelTarget}
+                  onChange={(e) => setModelTarget(e.target.value)}
+                  disabled={busy}
+                  required
+                >
+                  <option value="" disabled>Select a model (required)...</option>
+                  {modelTarget && !availableModels.some((m) => m.id === modelTarget) ? (
+                    <option value={modelTarget}>{modelTarget}</option>
+                  ) : null}
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                      {m.vision ? ' (vision)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint">
+                  Required to enable WhatsApp replies. Calls this exact model straight with zero fallback and zero retries — returning the exact provider error if it fails.
+                </span>
+              </label>
               <div className="apps-form-actions">
                 <button
                   type="button"

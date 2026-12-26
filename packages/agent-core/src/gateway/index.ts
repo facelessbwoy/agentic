@@ -23,6 +23,7 @@ export * from './channels/whatsapp/prompts.js';
 export * from './channels/whatsapp/polls.js';
 export * from './channels/whatsapp/media.js';
 export * from './channels/whatsapp/outbound.js';
+export * from './channels/whatsapp/thinkingAnimations.js';
 export * from './channels/whatsapp/status.js';
 export * from './channels/whatsapp/index.js';
 export * from './channels/telegram/media.js';

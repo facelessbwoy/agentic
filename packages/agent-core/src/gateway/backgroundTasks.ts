@@ -22,9 +22,12 @@
 import * as crypto from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { buildAttachmentContext } from '../api/service/files.js';
+import type { UploadedFileRef } from '../api/service/types.js';
 import type { AgentEngine } from '../loop/engine.js';
 import type { LoopEvent } from '../loop/queryLoop.js';
 import type { MemoryManager } from '../memory/index.js';
+import { wrapInSystemReminder } from '../prompts/attachments.js';
 import type { PromptSection } from '../prompts/defaults.js';
 import { LocalExecutionEnvironment } from '../tools/environments/local.js';
 import { InMemoryExecutionEnvironment } from '../tools/environments/memory.js';
@@ -142,7 +145,10 @@ export interface BackgroundTaskRecord {
   readonly description: string;
   readonly prompt: string;
   readonly brief: BackgroundTaskBrief;
+  /** Non-view-once staged attachments handed off from the originating turn (metadata only, never base64). */
+  readonly attachments?: readonly UploadedFileRef[];
   readonly modelTarget?: string;
+  readonly disableFallback?: boolean;
   readonly maxTurns: number;
   readonly timeoutMs: number;
   readonly idleTimeoutMs?: number;
@@ -180,7 +186,10 @@ export interface BackgroundTaskLaunchRequest {
   readonly description: string;
   readonly prompt: string;
   readonly brief?: Partial<BackgroundTaskBrief>;
+  /** Non-view-once staged attachments from the originating turn (view-once MUST never be passed). */
+  readonly attachments?: readonly UploadedFileRef[];
   readonly modelTarget?: string;
+  readonly disableFallback?: boolean;
   readonly timeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly toolTimeoutMs?: number;
@@ -194,9 +203,12 @@ export interface BackgroundTaskPromoteRequest {
   readonly prompt: string;
   readonly checkpointState: LoopState;
   readonly promotionReason: 'steps' | 'time';
+  /** Non-view-once staged attachments from the originating turn (view-once MUST never be passed). */
+  readonly attachments?: readonly UploadedFileRef[];
   readonly completedNonRepeatableActions?: readonly string[];
   readonly partialSummary?: string;
   readonly modelTarget?: string;
+  readonly disableFallback?: boolean;
   readonly timeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly toolTimeoutMs?: number;
@@ -261,11 +273,7 @@ export interface BackgroundTaskManagerOptions {
   readonly workdirPrefix?: string;
   readonly resolveModelTarget?: () => Promise<string>;
   readonly resolveFallbackModelTarget?: (primaryTarget: string) => Promise<string | undefined>;
-  readonly onProgressUpdate?: (event: BackgroundTaskProgressEvent) => Promise<boolean>;
-  readonly onTaskSettled?: (
-    task: BackgroundTaskRecord,
-    createdFilePaths: readonly string[],
-  ) => Promise<BackgroundTaskAnnounceResult>;
+  /** Required coordinator sink: background workers NEVER send directly to DMs or group chats. */
   readonly onInternalEvent?: (
     event: BackgroundTaskInternalEvent,
   ) => Promise<BackgroundTaskAnnounceResult>;
@@ -393,7 +401,11 @@ function normalizePersistedRecord(raw: Partial<BackgroundTaskRecord>): Backgroun
       ...(raw.brief?.acceptanceCriteria ? { acceptanceCriteria: raw.brief.acceptanceCriteria } : {}),
       ...(raw.brief?.recentContext ? { recentContext: raw.brief.recentContext } : {}),
     },
+    ...(Array.isArray(raw.attachments) && raw.attachments.length > 0
+      ? { attachments: raw.attachments.filter((a) => a && typeof a.path === 'string' && a.path.startsWith('uploads/')) }
+      : {}),
     modelTarget: raw.modelTarget,
+    ...(raw.disableFallback ? { disableFallback: true } : {}),
     maxTurns: raw.maxTurns ?? DEFAULT_TASK_MAX_TURNS,
     timeoutMs: raw.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
     ...(typeof raw.idleTimeoutMs === 'number' ? { idleTimeoutMs: raw.idleTimeoutMs } : {}),
@@ -557,7 +569,7 @@ export function extractCompletedNonRepeatableActions(
   return completedActions.slice(-20);
 }
 
-function extractPartialResultsSummary(params: {
+export function extractPartialResultsSummary(params: {
   readonly finalText: string;
   readonly checkpoint?: LoopState | null;
   readonly record: BackgroundTaskRecord;
@@ -579,6 +591,8 @@ function extractPartialResultsSummary(params: {
   if (!params.finalText.trim() && params.checkpoint) {
     for (let i = params.checkpoint.messages.length - 1; i >= 0; i--) {
       const m = params.checkpoint.messages[i]!;
+      // Never leak an assistant reply from an earlier user turn into this task's summary.
+      if (m.role === 'user') break;
       if (m.role !== 'assistant') continue;
       const txt = m.content
         .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
@@ -730,8 +744,6 @@ export class BackgroundTaskManager {
   private readonly workdirPrefix: string;
   private readonly resolveModelTarget?: () => Promise<string>;
   private readonly resolveFallbackModelTarget?: (primaryTarget: string) => Promise<string | undefined>;
-  private readonly onProgressUpdate?: BackgroundTaskManagerOptions['onProgressUpdate'];
-  private readonly onTaskSettled?: BackgroundTaskManagerOptions['onTaskSettled'];
   private readonly onInternalEvent?: BackgroundTaskManagerOptions['onInternalEvent'];
   private readonly now: () => number;
   private readonly workers = new Map<string, ActiveWorkerHandle>();
@@ -757,8 +769,6 @@ export class BackgroundTaskManager {
     this.workdirPrefix = (options.workdirPrefix ?? 'tasks').replace(/^\/+|\/+$/g, '');
     this.resolveModelTarget = options.resolveModelTarget;
     this.resolveFallbackModelTarget = options.resolveFallbackModelTarget;
-    this.onProgressUpdate = options.onProgressUpdate;
-    this.onTaskSettled = options.onTaskSettled;
     this.onInternalEvent = options.onInternalEvent;
     this.now = options.now ?? (() => Date.now());
   }
@@ -874,20 +884,14 @@ export class BackgroundTaskManager {
         task.status !== 'canceled' &&
         (task.announceStatus === 'pending' || task.announceStatus === 'failed')
       ) {
-        // Redeliver undelivered results after reconnect/restart.
-        const deliverFn = this.onInternalEvent
-          ? () =>
-              this.onInternalEvent!({
-                kind: 'settled',
-                task,
-                summary: task.summary ?? task.error ?? task.progressNote ?? task.status,
-                createdFilePaths: task.createdFiles ?? [],
-              })
-          : this.onTaskSettled
-            ? () => this.onTaskSettled!(task, task.createdFiles ?? [])
-            : undefined;
-        if (deliverFn) {
-          void deliverFn()
+        // Redeliver undelivered results strictly through Core/Coordinator after restart.
+        if (this.onInternalEvent) {
+          void this.onInternalEvent({
+            kind: 'settled',
+            task,
+            summary: task.summary ?? task.error ?? task.progressNote ?? task.status,
+            createdFilePaths: task.createdFiles ?? [],
+          })
             .then((res) => {
               const latest = this.store.get(task.taskId);
               if (latest) {
@@ -971,6 +975,11 @@ export class BackgroundTaskManager {
       ...(req.brief?.recentContext?.trim() ? { recentContext: req.brief.recentContext.trim() } : {}),
     };
 
+    const safeAttachments =
+      req.attachments && req.attachments.length > 0
+        ? req.attachments.filter((a) => a.path.startsWith('uploads/') && !a.path.includes('..'))
+        : undefined;
+
     const record: BackgroundTaskRecord = {
       taskId,
       runId,
@@ -980,7 +989,9 @@ export class BackgroundTaskManager {
       description: req.description.trim() || brief.goal,
       prompt: formatBriefPrompt(taskId, brief, req.prompt),
       brief,
+      ...(safeAttachments && safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
       modelTarget: req.modelTarget,
+      ...(req.disableFallback ? { disableFallback: true } : {}),
       maxTurns,
       timeoutMs,
       idleTimeoutMs,
@@ -1087,6 +1098,11 @@ export class BackgroundTaskManager {
       constraints: actionsListText,
     };
 
+    const safePromoAttachments =
+      req.attachments && req.attachments.length > 0
+        ? req.attachments.filter((a) => a.path.startsWith('uploads/') && !a.path.includes('..'))
+        : undefined;
+
     const record: BackgroundTaskRecord = {
       taskId,
       runId,
@@ -1096,7 +1112,9 @@ export class BackgroundTaskManager {
       description: req.description.trim() || brief.goal,
       prompt: formatBriefPrompt(taskId, brief, req.prompt),
       brief,
+      ...(safePromoAttachments && safePromoAttachments.length > 0 ? { attachments: safePromoAttachments } : {}),
       modelTarget: req.modelTarget,
+      ...(req.disableFallback ? { disableFallback: true } : {}),
       maxTurns,
       timeoutMs,
       idleTimeoutMs,
@@ -1611,18 +1629,10 @@ export class BackgroundTaskManager {
       if (this.onInternalEvent) {
         return this.onInternalEvent(event);
       }
-      if (event.kind === 'settled' && this.onTaskSettled) {
-        return this.onTaskSettled(event.task, event.createdFilePaths ?? []);
-      }
-      if (event.kind === 'milestone' && this.onProgressUpdate) {
-        const sent = await this.onProgressUpdate({
-          task: event.task,
-          recentActions: [...recentActions],
-          milestone: event.milestone,
-        });
-        return { status: sent ? 'direct' : 'skipped' };
-      }
-      return { status: 'skipped' };
+      return {
+        status: 'skipped',
+        detail: 'No Core coordinator event handler configured; background workers never send directly to chat.',
+      };
     };
 
     const maybeNotifyMilestone = (milestone: BackgroundTaskMilestone): void => {
@@ -1668,11 +1678,12 @@ export class BackgroundTaskManager {
       const modelTarget =
         initial.modelTarget ??
         (this.resolveModelTarget ? await this.resolveModelTarget() : undefined);
+      const noFallback = Boolean(initial.disableFallback);
       const fallbackModelTarget =
-        modelTarget && this.resolveFallbackModelTarget
+        !noFallback && modelTarget && this.resolveFallbackModelTarget
           ? await this.resolveFallbackModelTarget(modelTarget).catch(() => undefined)
           : undefined;
-      const maxTransientRetries = fallbackModelTarget ? 1 : undefined;
+      const maxTransientRetries = noFallback ? 0 : 1;
 
       // Flush any undelivered core_to_worker directives that arrived before worker started.
       const pendingDirectives = current.mailbox.filter(
@@ -1710,6 +1721,64 @@ export class BackgroundTaskManager {
         .filter(Boolean)
         .join('\n\n') || 'Continue executing the task carefully from your checkpoint.';
 
+      let initialMessages: Message[] | undefined;
+      if (!isResume && initial.attachments && initial.attachments.length > 0) {
+        let visionEnabled = true;
+        if (modelTarget && this.engine.catalog) {
+          const slash = modelTarget.indexOf('/');
+          const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
+          const modelId = slash === -1 ? modelTarget : modelTarget.slice(slash + 1);
+          if (providerId) {
+            const info = await this.engine.catalog
+              .resolveModel(providerId as never, modelId)
+              .catch(() => undefined);
+            if (info) {
+              visionEnabled = info.capabilities.vision !== false;
+            }
+          }
+        }
+        const workerContentBlocks: ContentBlock[] = [];
+        try {
+          const attBlocks = await buildAttachmentContext({
+            attachments: initial.attachments,
+            env: this.engine.env,
+            stateEnv: this.engine.stateEnv,
+            activeModelTarget: modelTarget,
+            visionEnabled,
+          });
+          if (attBlocks.length > 0) {
+            workerContentBlocks.push(
+              {
+                type: 'text',
+                text: wrapInSystemReminder(
+                  `Staged handoff attachments from the originating chat (located under workspace root "${this.engine.env.cwd}"):\n` +
+                    initial.attachments
+                      .map((a) => `- ${a.path} (${a.originalName || a.filename}, ${a.category})`)
+                      .join('\n'),
+                ),
+              },
+              ...attBlocks,
+            );
+          }
+        } catch (attErr) {
+          const msg = attErr instanceof Error ? attErr.message : String(attErr);
+          workerContentBlocks.push({
+            type: 'text',
+            text: wrapInSystemReminder(
+              `Note: Could not reload handed-off attachment(s) from uploads/: ${msg.slice(0, 200)}`,
+            ),
+          });
+        }
+        workerContentBlocks.push({ type: 'text', text: initial.prompt });
+        initialMessages = [
+          {
+            role: 'user',
+            content: workerContentBlocks,
+            timestamp: startedAt,
+          },
+        ];
+      }
+
       const generator = isResume
         ? this.engine.resume(initial.bgSessionId, resumePromptText, {
             model: modelTarget,
@@ -1728,6 +1797,7 @@ export class BackgroundTaskManager {
         : this.engine.run({
             sessionId: initial.bgSessionId,
             input: initial.prompt,
+            ...(initialMessages ? { initialMessages } : {}),
             model: modelTarget,
             fallbackModel: fallbackModelTarget,
             maxTransientRetries,

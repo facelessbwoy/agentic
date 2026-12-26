@@ -32,7 +32,14 @@ import {
 import type { UploadedFileRef } from '../api/service/types.js';
 import type { ConnectorManager } from './connectors.js';
 import { buildWhatsappPromptSections } from './channels/whatsapp/prompts.js';
-import { createWhatsappGroupTranscriptTools } from './channels/whatsapp/tools.js';
+import {
+  createWhatsappChatStyleTool,
+  type WhatsappChatStyleId,
+} from './channels/whatsapp/chatStyles.js';
+import {
+  createWhatsappForwardTool,
+  createWhatsappGroupTranscriptTools,
+} from './channels/whatsapp/tools.js';
 import {
   BackgroundTaskManager,
   createBackgroundTaskTools,
@@ -84,7 +91,7 @@ import {
 const DEFAULT_GATEWAY_MAX_TURNS_PER_TURN = 6;
 const DEFAULT_GATEWAY_MODEL_IDLE_TIMEOUT_MS = DEFAULT_TASK_IDLE_TIMEOUT_MS;
 const DEFAULT_GATEWAY_MAX_TOTAL_TIMEOUT_MS = DEFAULT_TASK_TIMEOUT_MS;
-const DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS = 90_000;
+const DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS = 0;
 const DEFAULT_DELIVERY_RETRIES = 3;
 const DEFAULT_DELIVERY_RETRY_BASE_MS = 40;
 const MODEL_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -414,6 +421,94 @@ export function scrubEphemeralMediaFromState(state: LoopState): {
   return changed ? { state: { ...state, messages }, changed: true } : { state, changed: false };
 }
 
+const MAX_HANDOFF_CONTEXT_MESSAGES = 12;
+const MAX_HANDOFF_CONTEXT_CHARS = 3_500;
+const MAX_HANDOFF_LINE_CHARS = 500;
+
+/**
+ * Extracts a concise, strictly same-chat conversation excerpt for background
+ * task handoffs while scrubbing view-once/ephemeral media and tool noise.
+ */
+export function buildRecentChatContextExcerpt(params: {
+  readonly messages: readonly Message[];
+  readonly agentName?: string;
+  readonly replyContextText?: string;
+  readonly maxMessages?: number;
+  readonly maxChars?: number;
+}): string | undefined {
+  const maxMessages = Math.max(1, params.maxMessages ?? MAX_HANDOFF_CONTEXT_MESSAGES);
+  const maxChars = Math.max(200, params.maxChars ?? MAX_HANDOFF_CONTEXT_CHARS);
+  const assistantLabel = params.agentName?.trim() || 'Skye';
+
+  const lines: string[] = [];
+  for (const msg of params.messages) {
+    if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+    const parts: string[] = [];
+    for (const block of msg.content) {
+      if (block.type === 'text') {
+        const trimmed = block.text.trim();
+        if (!trimmed) continue;
+        // Skip internal system reminders / ephemeral placeholders / internal event headers.
+        if (trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')) {
+          continue;
+        }
+        const cleaned = trimmed
+          .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+          .trim();
+        if (cleaned) parts.push(cleaned);
+      } else if (block.type === 'image') {
+        const isViewOnce = typeof block.label === 'string' && block.label.endsWith('(view-once)');
+        if (isViewOnce) {
+          parts.push('[View-once image omitted for privacy]');
+        } else {
+          const safeLabel = sanitizeUntrustedDisplayName(block.label || 'image', 'image');
+          parts.push(`[Attached image: ${safeLabel}]`);
+        }
+      } else if (block.type === 'media') {
+        if (block.ephemeral) {
+          parts.push(`[View-once ${block.mediaKind} omitted for privacy]`);
+        } else {
+          const safeLabel = sanitizeUntrustedDisplayName(
+            block.label || block.filename || block.mediaKind,
+            block.mediaKind,
+          );
+          parts.push(`[Attached ${block.mediaKind}: ${safeLabel}]`);
+        }
+      }
+    }
+    const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+    if (!joined) continue;
+    const clipped =
+      joined.length > MAX_HANDOFF_LINE_CHARS
+        ? `${joined.slice(0, MAX_HANDOFF_LINE_CHARS - 3)}...`
+        : joined;
+    const speaker = msg.role === 'assistant' ? assistantLabel : 'User';
+    lines.push(`${speaker}: ${clipped}`);
+  }
+
+  const trimmedReply = params.replyContextText?.replace(/\s+/g, ' ').trim();
+  if (trimmedReply && !lines.some((l) => l.includes(trimmedReply.slice(0, 80)))) {
+    const replyLine = `Replying to: ${trimmedReply.slice(0, 300)}`;
+    if (lines.length > 0) {
+      lines.splice(lines.length - 1, 0, replyLine);
+    } else {
+      lines.push(replyLine);
+    }
+  }
+
+  if (lines.length === 0) return undefined;
+  const recent = lines.slice(-maxMessages);
+  const selected: string[] = [];
+  let usedChars = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const line = recent[i]!;
+    if (selected.length > 0 && usedChars + line.length + 1 > maxChars) break;
+    selected.unshift(line);
+    usedChars += line.length + 1;
+  }
+  return selected.length > 0 ? selected.join('\n') : undefined;
+}
+
 export class AgentGateway implements GatewayInboundSink {
   public readonly engine: AgentEngine;
   public readonly pairing: PairingStore;
@@ -425,7 +520,11 @@ export class AgentGateway implements GatewayInboundSink {
   private readonly activeSessionAborts = new Map<string, ActiveTurnHandle>();
   private readonly sessionResetGenerations = new Map<string, number>();
   private readonly scopedMemoryManagers = new Map<string, MemoryManager>();
-  private readonly internalBackgroundEnvelopes = new WeakSet<InboundEnvelope>();
+  private readonly whatsappChatStyles = new Map<string, WhatsappChatStyleId>();
+  private readonly internalBackgroundEnvelopes = new WeakMap<
+    InboundEnvelope,
+    { kind: BackgroundTaskInternalEvent['kind']; taskId: string; goal: string }
+  >();
   private defaultModelTarget?: string;
   private coreModelTarget?: string;
   private workerModelTarget?: string;
@@ -467,12 +566,9 @@ export class AgentGateway implements GatewayInboundSink {
       100,
       Math.floor(options.maxTotalTimeoutMs ?? DEFAULT_GATEWAY_MAX_TOTAL_TIMEOUT_MS),
     );
-    this.foregroundPromoteAfterMs =
-      options.foregroundPromoteAfterMs !== undefined
-        ? Math.max(0, Math.floor(options.foregroundPromoteAfterMs))
-        : options.turnTimeoutMs !== undefined
-          ? 0
-          : DEFAULT_GATEWAY_FOREGROUND_PROMOTE_MS;
+    // Automatic time-based promotion is disabled: only the LLM Coordinator decides
+    // when to hand multi-step work (>5 steps) to a background worker via start_background_task.
+    this.foregroundPromoteAfterMs = 0;
     this.mediaMaxMb =
       typeof options.mediaMaxMb === 'number' && Number.isFinite(options.mediaMaxMb) && options.mediaMaxMb > 0
         ? options.mediaMaxMb
@@ -574,6 +670,10 @@ export class AgentGateway implements GatewayInboundSink {
   }
 
   private async resolveFallbackModelTarget(primaryTarget: string): Promise<string | undefined> {
+    const configured = this.engine.defaultFallbackModelTarget?.trim();
+    if (configured && configured.toLowerCase() !== primaryTarget.trim().toLowerCase()) {
+      return configured;
+    }
     const models = await this.engine.catalog.listAllModels().catch(() => []);
     const fallback = selectFallbackModel(models, primaryTarget);
     if (fallback) {
@@ -1065,7 +1165,8 @@ export class AgentGateway implements GatewayInboundSink {
     overflowSummary?: string,
   ): Promise<void> {
     const corrId = envelope.correlationId ?? createCorrelationId('turn');
-    const isInternalBgEvent = this.internalBackgroundEnvelopes.has(envelope);
+    const internalEventMeta = this.internalBackgroundEnvelopes.get(envelope);
+    const isInternalBgEvent = Boolean(internalEventMeta);
     const turnWallStart = Date.now();
     const turnAbort = new AbortController();
     const steeringGate = new SteeringGate<InboundEnvelope>();
@@ -1129,15 +1230,8 @@ export class AgentGateway implements GatewayInboundSink {
         promoteTimer = undefined;
       }
     };
-    if (this.foregroundPromoteAfterMs > 0 && !isInternalBgEvent) {
-      promoteTimer = setTimeout(() => {
-        if (!activeHandle.reason && hasObservedProgress) {
-          activeHandle.reason = 'promote_time';
-          turnAbort.abort(promoteTimeError);
-          rejectAbortRace?.(promoteTimeError);
-        }
-      }, this.foregroundPromoteAfterMs);
-    }
+    // Never automatically promote a foreground chat turn after N seconds.
+    // Only the LLM Coordinator may hand work off via `start_background_task`.
 
     let deliveredHistoryIds: string[] = [];
     let turnStarted = false;
@@ -1171,6 +1265,7 @@ export class AgentGateway implements GatewayInboundSink {
     let hasEphemeralMedia = false;
     let savedCheckpointForPromo: LoopState | null = null;
     let initialMessagesForPromo: Message[] | undefined;
+    let channelAttachmentRefsForPromo: UploadedFileRef[] = [];
     let attributedTextForPromo = envelope.text;
     let modelTargetForPromo: string | undefined;
     let scopedMemoryForPromo: MemoryManager | undefined;
@@ -1254,6 +1349,9 @@ export class AgentGateway implements GatewayInboundSink {
         prompt: attributedTextForPromo || envelope.text,
         checkpointState: baseState,
         promotionReason: reason,
+        ...(channelAttachmentRefsForPromo.length > 0
+          ? { attachments: channelAttachmentRefsForPromo }
+          : {}),
         completedNonRepeatableActions: mergedActions,
         partialSummary,
         modelTarget: workerModel ?? modelTargetForPromo,
@@ -1263,19 +1361,24 @@ export class AgentGateway implements GatewayInboundSink {
         memoryManager: scopedMemoryForPromo,
       });
 
+      const carriedText =
+        channelAttachmentRefsForPromo.length > 0
+          ? 'with your photo/files and our chat context'
+          : 'with our chat context';
+
       const handoffReply =
         promo.status === 'accepted'
           ? [
               partialSummary ? `${partialSummary}\n\n` : '',
-              `Still working on this — I moved it to the background (${promo.taskId}) with your context saved`,
+              `Still on this — it needs a bit more time, so I moved it to the background (\`${promo.taskId}\`) ${carriedText} saved`,
               mergedActions.length > 0
-                ? ' so completed actions will not be repeated'
+                ? ' so I won\'t redo what\'s already done'
                 : '',
-              '. Ask "how far?" or keep chatting normally while I finish.',
+              '. Keep chatting normally — ask "how far?" anytime and I\'ll update you as it goes.',
             ].join('')
           : [
               partialSummary ? `${partialSummary}\n\n` : '',
-              `I saved partial progress so far, though background task slots are currently full (${promo.error ?? 'limit reached'}). Finish or stop a task, or ask me to continue shortly.`,
+              `I saved where I got so far, though my background slots are full right now (${promo.error ?? 'limit reached'}). Stop or finish one, or tell me to pick this back up in a bit.`,
             ].join('');
 
       // Reset foreground checkpoint cleanly onto an assistant turn so live follow-up
@@ -1327,7 +1430,8 @@ export class AgentGateway implements GatewayInboundSink {
     };
 
     const executeTurnBody = async (): Promise<void> => {
-      const modelTarget = await this.resolveModelTarget();
+      const pinnedModelTarget = envelope.modelTarget?.trim() || undefined;
+      const modelTarget = pinnedModelTarget ?? (await this.resolveModelTarget());
       modelTargetForPromo = modelTarget;
       const slash = modelTarget.indexOf('/');
       const providerId = slash === -1 ? '' : modelTarget.slice(0, slash);
@@ -1517,6 +1621,8 @@ export class AgentGateway implements GatewayInboundSink {
         }
       }
 
+      channelAttachmentRefsForPromo = channelAttachmentRefs;
+
       const channelAttachmentBlocks: ContentBlock[] =
         channelAttachmentRefs.length > 0
           ? await buildAttachmentContext({
@@ -1562,6 +1668,15 @@ export class AgentGateway implements GatewayInboundSink {
             text: `[Replying to ${rcSender}]: ${rcDetails}`,
           });
         }
+      }
+      if (envelope.forwardContext?.isForwarded) {
+        const fc = envelope.forwardContext;
+        const fwdLabel = fc.newsletterName
+          ? `[Forwarded from WhatsApp Channel: ${sanitizeUntrustedDisplayName(fc.newsletterName, 'channel')}]`
+          : fc.isFrequentlyForwarded
+            ? `[Frequently forwarded message${fc.forwardingScore ? ` (×${fc.forwardingScore})` : ''}]`
+            : `[Forwarded message${fc.forwardingScore && fc.forwardingScore > 1 ? ` (×${fc.forwardingScore})` : ''}]`;
+        contentBlocks.push({ type: 'text', text: fwdLabel });
       }
       if (ephemeralBlocks.length > 0) {
         contentBlocks.push(...ephemeralBlocks);
@@ -1651,6 +1766,46 @@ export class AgentGateway implements GatewayInboundSink {
             })
           : [];
 
+      const whatsappDynamicTools =
+        envelope.channelId === 'whatsapp'
+          ? [
+              createWhatsappChatStyleTool({
+                sessionId,
+                getActiveStyle: (sid) => this.whatsappChatStyles.get(sid),
+                setActiveStyle: (sid, style) => {
+                  this.whatsappChatStyles.set(sid, style);
+                },
+              }),
+              ...(envelope.forwardAccess && envelope.forwardAccess.allowedTargets.length > 0
+                ? [
+                    createWhatsappForwardTool({
+                      access: envelope.forwardAccess,
+                      currentMessageId: envelope.messageId,
+                      quotedMessageId: envelope.replyContext?.stanzaId,
+                    }),
+                  ]
+                : []),
+            ]
+          : [];
+
+      const replyContextSummaryText =
+        envelope.replyContext && (envelope.replyContext.text || envelope.replyContext.mediaSummary)
+          ? [
+              envelope.replyContext.participantName || envelope.replyContext.participant
+                ? `${sanitizeUntrustedDisplayName(envelope.replyContext.participantName || envelope.replyContext.participant || 'message', 'message')}:`
+                : '',
+              envelope.replyContext.mediaSummary
+                ? `[${escapeDelimiterTags(envelope.replyContext.mediaSummary)}]`
+                : '',
+              envelope.replyContext.text
+                ? escapeDelimiterTags(envelope.replyContext.text.slice(0, 400))
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ')
+          : undefined;
+
+      const noFallback = Boolean(envelope.disableFallback || envelope.modelTarget?.trim());
       const backgroundTools = createBackgroundTaskTools({
         manager: this.backgroundTasks,
         origin: {
@@ -1667,6 +1822,19 @@ export class AgentGateway implements GatewayInboundSink {
           agentName: agentDisplayName,
         },
         memoryManager: scopedMemoryManager,
+        attachments: channelAttachmentRefs,
+        modelTarget,
+        disableFallback: noFallback,
+        getRecentChatContext: () => {
+          const priorMessages = savedCheckpoint
+            ? [...savedCheckpoint.messages, { role: 'user' as const, content: resumeContentBlocks, timestamp: envelope.timestamp ?? Date.now() }]
+            : (initialMessagesForRun ?? []);
+          return buildRecentChatContextExcerpt({
+            messages: priorMessages,
+            agentName: agentDisplayName,
+            replyContextText: replyContextSummaryText,
+          });
+        },
       });
 
       const sendFileTool = createSendFileTool({
@@ -1677,12 +1845,17 @@ export class AgentGateway implements GatewayInboundSink {
         maxBytes: MAX_OUTBOUND_FILE_BYTES,
       });
 
-      const additionalTools = [...transcriptTools, ...backgroundTools, sendFileTool];
+      const additionalTools = [
+        ...transcriptTools,
+        ...whatsappDynamicTools,
+        ...backgroundTools,
+        sendFileTool,
+      ];
 
       await this.backgroundTasks.restore();
       const pendingTasksSection = this.backgroundTasks.buildPendingPromptSection(sessionId);
 
-      const coordinatorSection = buildCoordinatorPromptSection();
+      const coordinatorSection = buildCoordinatorPromptSection(agentDisplayName);
 
       let channelContextPrompt: string | undefined;
       let additionalSystemSections: PromptSection[] | undefined;
@@ -1705,6 +1878,7 @@ export class AgentGateway implements GatewayInboundSink {
             accessibleGroups: accessibleTranscriptGroups,
             activePolls: envelope.activePolls,
             syncedHistoryDigest,
+            activeChatStyle: this.whatsappChatStyles.get(sessionId),
           }),
           ...(pendingTasksSection ? [pendingTasksSection] : []),
         ];
@@ -1725,7 +1899,7 @@ export class AgentGateway implements GatewayInboundSink {
                 `Sender: ${speakerLabel}`,
                 `Context Rules: This is a private 1-to-1 chat isolated from all other users and group chats.`,
               ]),
-          `Big tasks: Use \`start_background_task\` with a full structured brief for long multi-step work so you can reply naturally right away and keep chatting.`,
+          `Quick questions vs. background tasks: Answer casual chat, quick questions, single-photo questions, and short tasks (<=5 steps) directly right away. ONLY when you judge a request is genuine multi-step work (>5 steps, like building a project, multi-file edits, or deep research) call \`start_background_task\` — non-view-once photos/files and recent chat context go along automatically. After it returns accepted, tell the user warmly in ${agentDisplayName}'s voice that you handed it to a background worker so you can keep chatting while it runs.`,
           `Files are NOT sent automatically. Call \`send_file(path, caption?)\` explicitly to send a workspace file back to the user on ${envelope.channelId}.`,
         ].join('\n');
         additionalSystemSections = [
@@ -1738,8 +1912,10 @@ export class AgentGateway implements GatewayInboundSink {
         return;
       }
 
-      const fallbackModelTarget = await this.resolveFallbackModelTarget(modelTarget);
-      const maxTransientRetries = fallbackModelTarget ? 1 : undefined;
+      const fallbackModelTarget = noFallback
+        ? undefined
+        : await this.resolveFallbackModelTarget(modelTarget);
+      const maxTransientRetries = noFallback ? 0 : 1;
 
       const effectiveMaxTurns = isInternalBgEvent
         ? (savedCheckpoint?.turnCount ?? 0) + Math.max(this.maxTurnsPerTurn, 6)
@@ -1841,6 +2017,7 @@ export class AgentGateway implements GatewayInboundSink {
           inToolBatch = false;
           if (ev.turnCount > 1) {
             hasObservedProgress = true;
+            turnFeedback?.onThinking?.();
           }
           armIdleTimer();
           modelReqAt = Date.now();
@@ -1934,12 +2111,36 @@ export class AgentGateway implements GatewayInboundSink {
         return;
       }
 
-      // Auto-promote foreground turns that exceed step budget (unless already announcing a background event).
+      // Never auto-promote foreground turns to the background on max_turns —
+      // only the LLM Coordinator hands off via `start_background_task`.
       if (terminalReason === 'max_turns' && !isInternalBgEvent) {
-        turnFeedbackOutcome = 'promoted';
+        turnFeedbackOutcome = 'error';
         clearPromoteTimer();
         clearIdleTimer();
-        await promoteActiveTurnToBackground('steps', terminalState, terminalFinalText);
+        this.logger.log('error', {
+          corrId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          reason: 'max_turns_reached',
+          detail: 'Foreground turn reached maxTurnsPerTurn without explicit LLM handoff.',
+        });
+        const partial = terminalFinalText.trim();
+        const limitMsg = partial
+          ? `${partial}\n\nI hit my step limit before finishing this one. Want me to hand the rest off to a background worker so we can keep chatting while it finishes?`
+          : 'I hit my step limit before finishing this one. Tell me if you want me to pick it back up or hand it off to a background worker.';
+        const limitOutbound: OutboundMessage = {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: limitMsg,
+        };
+        const editedLimit = turnFeedback?.onFinalReply
+          ? await turnFeedback.onFinalReply(limitOutbound).catch(() => false)
+          : false;
+        if (!editedLimit) {
+          await this.deliverMessage(envelope, limitOutbound, corrId);
+        }
+        await markHistoryOnce();
         return;
       }
 
@@ -1954,8 +2155,24 @@ export class AgentGateway implements GatewayInboundSink {
         });
       }
 
-      const replyText =
-        activeHandle.reason === 'idle_timeout'
+      // Never spam the user when a background milestone fails to render on a dead model.
+      const isTurnFailure = terminalReason === 'error' || activeHandle.reason === 'idle_timeout';
+      if (isTurnFailure && isInternalBgEvent && internalEventMeta?.kind === 'milestone') {
+        turnFeedbackOutcome = 'cancelled';
+        this.logger.log('error', {
+          corrId,
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          reason: 'milestone_suppressed_on_error',
+          detail: terminalError || activeHandle.reason || 'model_error',
+        });
+        await markHistoryOnce();
+        return;
+      }
+
+      const replyText = isTurnFailure && isInternalBgEvent
+        ? `Quick heads-up on "${internalEventMeta?.goal ?? 'your background task'}" (${internalEventMeta?.taskId ?? 'task'}): it ended, but I hit a temporary model issue while summarizing it. Ask me for an update once things are back.`
+        : activeHandle.reason === 'idle_timeout'
           ? 'The model stopped responding (idle timeout) — please try again shortly.'
           : terminalReason === 'error'
             ? terminalError
@@ -1988,7 +2205,7 @@ export class AgentGateway implements GatewayInboundSink {
         await this.deliverMessage(envelope, outboundMsg, corrId);
       }
 
-      if (terminalReason !== 'error' && activeHandle.reason !== 'idle_timeout') {
+      if (!isTurnFailure) {
         turnSucceeded = true;
         turnFeedbackOutcome = 'ok';
       } else {
@@ -2015,19 +2232,14 @@ export class AgentGateway implements GatewayInboundSink {
         activeHandle.reason !== 'stop' &&
         activeHandle.reason !== 'reset'
       ) {
-        if (
-          (activeHandle.reason === 'promote_time' || activeHandle.reason === 'ceiling_timeout') &&
-          !isInternalBgEvent
-        ) {
-          turnFeedbackOutcome = 'promoted';
-          await promoteActiveTurnToBackground('time').catch(() => undefined);
-          return;
-        }
         turnFeedbackOutcome = 'error';
         const isIdleTimeout =
           activeHandle.reason === 'idle_timeout' ||
+          activeHandle.reason === 'ceiling_timeout' ||
+          activeHandle.reason === 'promote_time' ||
           err === idleTimeoutError ||
-          err === ceilingTimeoutError;
+          err === ceilingTimeoutError ||
+          err === promoteTimeError;
         this.logger.log(isIdleTimeout ? 'turn_timeout' : 'error', {
           corrId,
           channelId: envelope.channelId,
@@ -2038,19 +2250,29 @@ export class AgentGateway implements GatewayInboundSink {
           detail: err instanceof Error ? err.message : String(err),
         });
         this.onTurnError?.(err, envelope);
-        const errMsg = isIdleTimeout
-          ? 'The model stopped responding (idle timeout — timed out waiting for output). Please try again shortly.'
-          : `Sorry, something went wrong while handling your message: ${err instanceof Error ? err.message : String(err)}`;
-        await this.deliverMessage(
-          envelope,
-          {
-            channelId: envelope.channelId,
-            chatId: envelope.chatId,
-            replyToMessageId: envelope.messageId,
-            text: errMsg,
-          },
-          corrId,
-        ).catch(() => undefined);
+        // Never spam the chat when a background milestone fails on a broken/timed-out model.
+        if (isInternalBgEvent && internalEventMeta?.kind === 'milestone') {
+          turnFeedbackOutcome = 'cancelled';
+          await markHistoryOnce();
+          return;
+        }
+        const errMsg = isInternalBgEvent
+          ? `Quick heads-up on "${internalEventMeta?.goal ?? 'your background task'}" (${internalEventMeta?.taskId ?? 'task'}): it finished, though I hit a temporary model issue writing the summary. Ask me for an update shortly.`
+          : isIdleTimeout
+            ? 'The model stopped responding (idle timeout — timed out waiting for output). Please try again shortly.'
+            : `Sorry, something went wrong while handling your message: ${err instanceof Error ? err.message : String(err)}`;
+        const errOutbound: OutboundMessage = {
+          channelId: envelope.channelId,
+          chatId: envelope.chatId,
+          replyToMessageId: envelope.messageId,
+          text: errMsg,
+        };
+        const editedErrInPlace = turnFeedback?.onFinalReply
+          ? await turnFeedback.onFinalReply(errOutbound).catch(() => false)
+          : false;
+        if (!editedErrInPlace) {
+          await this.deliverMessage(envelope, errOutbound, corrId).catch(() => undefined);
+        }
         // Ensure undelivered message IDs do not loop forever after an honest failure reply.
         await markHistoryOnce();
       } else {
@@ -2071,16 +2293,36 @@ export class AgentGateway implements GatewayInboundSink {
         await markHistoryOnce();
         await scrubViewOnceImagesFromCheckpoint();
       }
+      const isTimeoutFailure =
+        activeHandle.reason === 'idle_timeout' ||
+        activeHandle.reason === 'ceiling_timeout';
       if ((this.sessionResetGenerations.get(sessionId) ?? 0) !== turnGeneration) {
         await this.engine.checkpointStore.delete?.(sessionId).catch(() => undefined);
+      } else if (isTimeoutFailure) {
+        // Hanging/timed-out model: inform the user once and STOP — never auto-requeue into another timeout loop.
+        const droppedCount = withdrawnMail.length + activeHandle.steeringGate.getDrainedItems().length;
+        if (droppedCount > 0) {
+          this.logger.log('dropped', {
+            corrId,
+            channelId: envelope.channelId,
+            chatId: envelope.chatId,
+            reason: 'requeue_skipped_on_timeout',
+            data: { droppedCount, abortReason: activeHandle.reason ?? 'idle_timeout' },
+          });
+        }
       } else if (activeHandle.reason !== 'reset' && activeHandle.reason !== 'stop') {
-        // Requeue any unconsumed withdrawn mail AND any drained user steering messages
-        // if this turn failed or timed out so zero steered messages vanish!
         const toRequeue: SteeringMailItem<InboundEnvelope>[] = [...withdrawnMail];
         if (!turnSucceeded) {
           const seenIds = new Set(toRequeue.map((i) => i.id));
           for (const drained of activeHandle.steeringGate.getDrainedItems()) {
-            if (drained.source === 'user' && drained.payload && !seenIds.has(drained.id)) {
+            // Never requeue the exact same failed envelope or background events — only distinct user follow-ups.
+            if (
+              drained.source === 'user' &&
+              drained.payload &&
+              drained.payload !== envelope &&
+              !this.internalBackgroundEnvelopes.has(drained.payload) &&
+              !seenIds.has(drained.id)
+            ) {
               seenIds.add(drained.id);
               toRequeue.push(drained);
             }
@@ -2157,13 +2399,14 @@ export class AgentGateway implements GatewayInboundSink {
         : '';
     const caveatsNote = task.caveats ? `\nCaveats: ${task.caveats}` : '';
 
+    const agentName = task.origin.agentName?.trim() || 'Skye';
     let internalInstruction: string;
     if (event.kind === 'question') {
       internalInstruction = [
         `[Internal background event — QUESTION from ${task.taskId} ("${task.brief.goal}")]`,
         `The background worker is blocked and needs this from the user:`,
         event.question ?? event.summary,
-        `Write a concise, natural message in the chat's tone asking the user this question so you can pass their answer back via \`send_to_task\`.`,
+        `Write a short, natural message in ${agentName}'s voice asking the user this question so you can pass their answer back via \`send_to_task\`.`,
       ].join('\n');
     } else if (event.kind === 'milestone') {
       const ms = event.milestone;
@@ -2172,13 +2415,13 @@ export class AgentGateway implements GatewayInboundSink {
         ms
           ? `Stage: ${ms.stage}\nDone: ${ms.done}\nDoing now: ${ms.doingNow}\nNext: ${ms.next}${typeof ms.percent === 'number' ? ` (${ms.percent}%)` : ''}`
           : event.summary,
-        `Share this real milestone briefly and naturally with the user in the chat's tone. Do not add filler.`,
+        `Share this real milestone briefly and naturally in ${agentName}'s voice. No filler or robotic phrasing.`,
       ].join('\n');
     } else if (event.kind === 'interrupted') {
       internalInstruction = [
         `[Internal background event — INTERRUPTED ${task.taskId} ("${task.brief.goal}")]`,
         event.summary,
-        `Let the user know honestly that this task was interrupted by a restart and had no checkpoint to resume from.`,
+        `Let the user know honestly in ${agentName}'s natural voice that this task got interrupted by a restart and had no checkpoint to resume from.`,
       ].join('\n');
     } else {
       internalInstruction = [
@@ -2189,7 +2432,7 @@ export class AgentGateway implements GatewayInboundSink {
         task.canContinue
           ? 'Note: Partial progress is saved and this task can be continued if the user wants.'
           : '',
-        `Share the outcome naturally with the user using full chat context. Never dump raw JSON or internal IDs unnecessarily.`,
+        `Share the outcome naturally in ${agentName}'s voice using full chat context. Skip robotic status templates, raw JSON, or unnecessary internal IDs.`,
       ]
         .filter(Boolean)
         .join('\n');
@@ -2200,6 +2443,7 @@ export class AgentGateway implements GatewayInboundSink {
 
     // Enqueue behind foreground user messages on the chat's serialized lane so
     // live replies come first and two replies NEVER interleave.
+    const adapterModelTarget = adapter.getStatus().modelTarget?.trim() || undefined;
     const synthEnvelope: InboundEnvelope = {
       channelId: task.origin.channelId,
       chatId: task.origin.chatId,
@@ -2213,8 +2457,14 @@ export class AgentGateway implements GatewayInboundSink {
       correlationId: corrId,
       text: internalInstruction,
       timestamp: Date.now(),
+      modelTarget: adapterModelTarget,
+      disableFallback: Boolean(adapterModelTarget || task.origin.channelId === 'whatsapp'),
     };
-    this.internalBackgroundEnvelopes.add(synthEnvelope);
+    this.internalBackgroundEnvelopes.set(synthEnvelope, {
+      kind: event.kind,
+      taskId: task.taskId,
+      goal: task.brief.goal,
+    });
 
     void this.enqueueSession(
       sessionId,

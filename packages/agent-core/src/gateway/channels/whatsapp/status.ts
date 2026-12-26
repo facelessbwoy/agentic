@@ -11,6 +11,11 @@
 
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import type { StatusReactionMode } from '../../types.js';
+import {
+  createThinkingVerbRotator,
+  DEFAULT_THINKING_ANIMATION_INTERVAL_MS,
+  formatThinkingDraftText,
+} from './thinkingAnimations.js';
 
 export const DEFAULT_STATUS_REACTION_DELAY_MS = 800;
 export const DEFAULT_PROGRESS_DRAFT_DELAY_MS = 4_000;
@@ -146,6 +151,7 @@ export function createWhatsappStatusReactionController(params: {
 
 export interface ProgressDraftController {
   start(): void;
+  markThinking(): void;
   update(label: string): void;
   finalizeWithText(finalText: string): Promise<boolean>;
   clearOrComplete(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void>;
@@ -159,20 +165,45 @@ export function createWhatsappProgressDraftController(params: {
   readonly quotedMessage?: WAMessage;
   readonly delayMs?: number;
   readonly minEditIntervalMs?: number;
+  readonly thinkingIntervalMs?: number;
+  readonly thinkingVerbs?: readonly string[];
+  readonly random?: () => number;
   readonly onBotMessageId?: (id: string) => void;
 }): ProgressDraftController {
   const { enabled, chatId, sendMessage, quotedMessage, onBotMessageId } = params;
   const delayMs = params.delayMs ?? DEFAULT_PROGRESS_DRAFT_DELAY_MS;
   const minEditIntervalMs = params.minEditIntervalMs ?? DEFAULT_PROGRESS_DRAFT_MIN_EDIT_MS;
+  const thinkingIntervalMs = Math.max(
+    50,
+    params.thinkingIntervalMs ?? DEFAULT_THINKING_ANIMATION_INTERVAL_MS,
+  );
+  const thinkingRotator = createThinkingVerbRotator({
+    verbs: params.thinkingVerbs,
+    random: params.random,
+  });
 
-  let disposed = false;
+  // OpenClaw-style sealed lifecycle state & single in-flight coalescing so two
+  // initial sends can never race out and produce duplicate bubbles for one turn.
+  let stopped = false;
+  let finalized = false;
+  let mode: 'thinking' | 'tool' = 'thinking';
   let draftKey: WAMessage['key'] | undefined;
-  let currentLabel = 'Working on your request';
+  let initialSendAttempted = false;
+  let currentLabel = thinkingRotator.next();
   let lastRenderedText = '';
+  let pendingDraftText: string | undefined;
   let lastEditAt = 0;
   let startTimer: ReturnType<typeof setTimeout> | undefined;
   let editTimer: ReturnType<typeof setTimeout> | undefined;
-  let queue: Promise<void> = Promise.resolve();
+  let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  const clearThinkingTimer = (): void => {
+    if (thinkingTimer !== undefined) {
+      clearTimeout(thinkingTimer);
+      thinkingTimer = undefined;
+    }
+  };
 
   const clearTimers = (): void => {
     if (startTimer !== undefined) {
@@ -183,45 +214,92 @@ export function createWhatsappProgressDraftController(params: {
       clearTimeout(editTimer);
       editTimer = undefined;
     }
+    clearThinkingTimer();
   };
 
-  const renderDraftText = (label: string): string => `⏳ _${label}..._`;
+  const renderDraftText = (label: string): string => formatThinkingDraftText(label);
 
-  const flushSendOrEdit = (text: string, force = false): void => {
-    if (!enabled || (disposed && !force)) return;
-    if (text === lastRenderedText && !force) return;
-    queue = queue
-      .then(async () => {
-        if (!draftKey) {
-          if (disposed && !force) return;
-          const sendText = text;
-          let sent: WAMessage | undefined;
-          if (quotedMessage) {
-            try {
-              sent = await sendMessage(chatId, { text: sendText }, { quoted: quotedMessage });
-            } catch {
-              sent = await sendMessage(chatId, { text: sendText });
+  const scheduleNextThinkingTick = (): void => {
+    clearThinkingTimer();
+    if (!enabled || stopped || finalized || mode !== 'thinking' || !draftKey) return;
+    thinkingTimer = setTimeout(() => {
+      thinkingTimer = undefined;
+      if (stopped || finalized || mode !== 'thinking' || !draftKey) return;
+      currentLabel = thinkingRotator.next();
+      scheduleEdit();
+      scheduleNextThinkingTick();
+    }, thinkingIntervalMs);
+    thinkingTimer.unref?.();
+  };
+
+  const runPump = (): void => {
+    if (inFlight) return;
+    inFlight = (async () => {
+      try {
+        while (pendingDraftText !== undefined) {
+          const text = pendingDraftText;
+          pendingDraftText = undefined;
+          if (!enabled || stopped || finalized) return;
+          if (text === lastRenderedText && draftKey) continue;
+
+          if (!draftKey) {
+            if (initialSendAttempted) return;
+            initialSendAttempted = true;
+            let sent: WAMessage | undefined;
+            if (quotedMessage) {
+              try {
+                sent = await sendMessage(chatId, { text }, { quoted: quotedMessage });
+              } catch {
+                sent = await sendMessage(chatId, { text });
+              }
+            } else {
+              sent = await sendMessage(chatId, { text });
             }
-          } else {
-            sent = await sendMessage(chatId, { text: sendText });
+            if (sent?.key?.id) {
+              draftKey = sent.key;
+              onBotMessageId?.(sent.key.id);
+            }
+            lastRenderedText = text;
+            lastEditAt = Date.now();
+            // Start rotating thinking verbs once the single bubble exists and no tool ran yet.
+            if (!stopped && !finalized && mode === 'thinking' && draftKey) {
+              scheduleNextThinkingTick();
+            }
+            continue;
           }
-          if (sent?.key?.id) {
-            draftKey = sent.key;
-            onBotMessageId?.(sent.key.id);
-          }
-          lastRenderedText = sendText;
+
+          await sendMessage(chatId, { text, edit: draftKey });
+          lastRenderedText = text;
           lastEditAt = Date.now();
-          return;
         }
-        await sendMessage(chatId, { text, edit: draftKey });
-        lastRenderedText = text;
-        lastEditAt = Date.now();
-      })
-      .catch(() => undefined);
+      } catch {
+        // Best-effort draft update — never crash the turn.
+      } finally {
+        inFlight = undefined;
+        if (pendingDraftText !== undefined && !stopped && !finalized) {
+          runPump();
+        }
+      }
+    })();
+  };
+
+  const flushSendOrEdit = (text: string): void => {
+    if (!enabled || stopped || finalized) return;
+    if (text === lastRenderedText && draftKey && pendingDraftText === undefined) return;
+    pendingDraftText = text;
+    runPump();
   };
 
   const scheduleEdit = (): void => {
-    if (!enabled || disposed || !draftKey) return;
+    if (!enabled || stopped || finalized) return;
+    if (!draftKey) {
+      // Initial send is either waiting for delayMs or currently in-flight;
+      // remember the latest text so the very next edit picks it up without a second send.
+      if (inFlight) {
+        pendingDraftText = renderDraftText(currentLabel);
+      }
+      return;
+    }
     const elapsed = Date.now() - lastEditAt;
     if (elapsed >= minEditIntervalMs) {
       flushSendOrEdit(renderDraftText(currentLabel));
@@ -230,45 +308,64 @@ export function createWhatsappProgressDraftController(params: {
     if (editTimer !== undefined) return;
     editTimer = setTimeout(() => {
       editTimer = undefined;
-      if (!disposed && draftKey) {
+      if (!stopped && !finalized && draftKey) {
         flushSendOrEdit(renderDraftText(currentLabel));
       }
     }, Math.max(50, minEditIntervalMs - elapsed));
     editTimer.unref?.();
   };
 
+  const waitForInFlight = async (): Promise<void> => {
+    while (inFlight) {
+      await inFlight.catch(() => undefined);
+    }
+  };
+
   return {
     start(): void {
-      if (!enabled || disposed || startTimer !== undefined || draftKey) return;
+      if (!enabled || stopped || finalized || startTimer !== undefined || draftKey || initialSendAttempted) return;
       startTimer = setTimeout(() => {
         startTimer = undefined;
-        if (!disposed && !draftKey) {
+        if (!stopped && !finalized && !draftKey && !initialSendAttempted) {
           flushSendOrEdit(renderDraftText(currentLabel));
         }
       }, delayMs);
       startTimer.unref?.();
     },
 
-    update(label: string): void {
-      if (!enabled || disposed) return;
-      const clean = label.trim();
-      if (!clean) return;
-      currentLabel = clean;
+    markThinking(): void {
+      if (!enabled || stopped || finalized) return;
+      if (mode === 'thinking') return;
+      mode = 'thinking';
+      currentLabel = thinkingRotator.next();
       if (draftKey) {
         scheduleEdit();
+        scheduleNextThinkingTick();
       }
+    },
+
+    update(label: string): void {
+      if (!enabled || stopped || finalized) return;
+      const clean = label.trim();
+      if (!clean) return;
+      mode = 'tool';
+      clearThinkingTimer();
+      currentLabel = clean;
+      scheduleEdit();
     },
 
     async finalizeWithText(finalText: string): Promise<boolean> {
       clearTimers();
-      disposed = true;
-      await queue;
-      if (!draftKey) {
+      stopped = true;
+      pendingDraftText = undefined;
+      await waitForInFlight();
+      if (!draftKey || finalized) {
         return false;
       }
       try {
         await sendMessage(chatId, { text: finalText, edit: draftKey });
         lastRenderedText = finalText;
+        finalized = true;
         return true;
       } catch {
         return false;
@@ -277,32 +374,34 @@ export function createWhatsappProgressDraftController(params: {
 
     async clearOrComplete(outcome: 'ok' | 'error' | 'promoted' | 'cancelled'): Promise<void> {
       clearTimers();
-      disposed = true;
-      await queue;
-      if (!draftKey) return;
+      stopped = true;
+      pendingDraftText = undefined;
+      await waitForInFlight();
+      if (!draftKey || finalized) return;
       if (outcome === 'cancelled' || outcome === 'ok') {
         try {
           await sendMessage(chatId, { delete: draftKey });
+          finalized = true;
           return;
         } catch {
           // Fall back to short status text if delete isn't supported.
         }
       }
       const fallbackText =
-        outcome === 'promoted'
-          ? '🚀 _Moved to background — I will keep you posted._'
-          : outcome === 'error'
-            ? '⚠️ _Hit an error — see details below._'
-            : '✅ _Done._';
+        outcome === 'error'
+          ? '⚠️ _Something went wrong — please try again shortly._'
+          : '✅ _Done._';
       try {
         await sendMessage(chatId, { text: fallbackText, edit: draftKey });
+        finalized = true;
       } catch {
         // Best-effort draft cleanup.
       }
     },
 
     dispose(): void {
-      disposed = true;
+      stopped = true;
+      pendingDraftText = undefined;
       clearTimers();
     },
   };

@@ -190,6 +190,7 @@ export interface ChannelStatusSnapshot {
   maskedConfig?: Record<string, string>;
   statusReactions?: StatusReactionMode;
   progressDrafts?: boolean;
+  modelTarget?: string;
 }
 
 export interface PairingRequest {

@@ -12,6 +12,8 @@
 
 import type { AgentTool } from '../../../types/tools.js';
 import type {
+  InboundForwardAccess,
+  InboundForwardTarget,
   InboundGroupTranscriptAccess,
   InboundHistoryMessage,
   InboundSharedGroupInfo,
@@ -19,6 +21,7 @@ import type {
 
 export const WHATSAPP_LIST_GROUPS_TOOL = 'whatsapp_list_groups';
 export const WHATSAPP_READ_GROUP_TRANSCRIPT_TOOL = 'whatsapp_read_group_transcript';
+export const WHATSAPP_FORWARD_MESSAGE_TOOL = 'whatsapp_forward_message';
 
 function normalizeGroupMatch(raw: string): string {
   return raw
@@ -286,3 +289,119 @@ export function createWhatsappGroupTranscriptTools(
     readTranscriptTool as unknown as AgentTool<Record<string, unknown>, unknown>,
   ];
 }
+
+function resolveForwardTarget(
+  requested: string,
+  allowedTargets: readonly InboundForwardTarget[],
+): { readonly target: InboundForwardTarget } | { readonly error: string } {
+  const trimmed = requested.trim();
+  if (!trimmed) {
+    return {
+      error: `Please specify a target chat. Authorized targets: ${allowedTargets.map((t) => `"${t.label}" (${t.chatId})`).join(', ')}.`,
+    };
+  }
+  const lower = trimmed.toLowerCase();
+  const digits = trimmed.replace(/\D+/g, '');
+  const exact = allowedTargets.find(
+    (t) =>
+      t.chatId.toLowerCase() === lower ||
+      t.label.trim().toLowerCase() === lower ||
+      (digits.length >= 7 && t.chatId.replace(/\D+/g, '') === digits),
+  );
+  if (exact) return { target: exact };
+
+  const normQuery = normalizeGroupMatch(trimmed);
+  if (normQuery) {
+    const partials = allowedTargets.filter((t) => {
+      const nl = normalizeGroupMatch(t.label);
+      return nl.includes(normQuery) || t.chatId.toLowerCase().includes(lower);
+    });
+    if (partials.length === 1) return { target: partials[0]! };
+    if (partials.length > 1) {
+      return {
+        error: `Multiple authorized targets matched "${trimmed}": ${partials.map((t) => `"${t.label}"`).join(', ')}. Be more specific.`,
+      };
+    }
+  }
+  return {
+    error: `Target "${trimmed}" is not authorized for forwarding from this chat. Authorized targets: ${allowedTargets.map((t) => `"${t.label}"`).join(', ')}.`,
+  };
+}
+
+export interface CreateWhatsappForwardToolParams {
+  readonly access: InboundForwardAccess;
+  readonly currentMessageId?: string;
+  readonly quotedMessageId?: string;
+}
+
+export function createWhatsappForwardTool(
+  params: CreateWhatsappForwardToolParams,
+): AgentTool<
+  {
+    target_chat: string;
+    message_id?: string;
+  },
+  unknown
+> {
+  const { access, currentMessageId, quotedMessageId } = params;
+  const targetSummary = access.allowedTargets.map((t) => `"${t.label}"`).join(', ');
+  return {
+    name: WHATSAPP_FORWARD_MESSAGE_TOOL,
+    isReadOnly: false,
+    description:
+      `Forward a WhatsApp message natively (preserving media/captions and the "Forwarded" header). ` +
+      `Defaults to the quoted message (if replying to one) or the current inbound message. ` +
+      `View-once messages are blocked for privacy. Authorized target chats: ${targetSummary}.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_chat: {
+          type: 'string',
+          description: `Authorized destination chat name, phone/JID, or "current". Allowed: ${targetSummary}.`,
+        },
+        message_id: {
+          type: 'string',
+          description: 'Optional specific recent message ID to forward (defaults to quoted or current message).',
+        },
+      },
+      required: ['target_chat'],
+      additionalProperties: false,
+    },
+    async execute(input) {
+      const requestedTarget = String(input.target_chat ?? '').trim();
+      const targetCandidate =
+        requestedTarget.toLowerCase() === 'current' || requestedTarget.toLowerCase() === 'here'
+          ? access.allowedTargets[0]
+          : undefined;
+      const resolved = targetCandidate
+        ? { target: targetCandidate }
+        : resolveForwardTarget(requestedTarget, access.allowedTargets);
+      if ('error' in resolved) {
+        return { content: resolved.error, isError: true };
+      }
+      const sourceMessageId =
+        input.message_id?.trim() || quotedMessageId?.trim() || currentMessageId?.trim();
+      const res = await access.forwardMessage({
+        targetChatId: resolved.target.chatId,
+        sourceMessageId,
+        force: true,
+      });
+      if (!res.ok) {
+        return {
+          content: res.error || 'Failed to forward the WhatsApp message.',
+          isError: true,
+        };
+      }
+      return {
+        content: `Forwarded message to "${resolved.target.label}".`,
+        data: {
+          ok: true,
+          targetChatId: resolved.target.chatId,
+          targetLabel: resolved.target.label,
+          forwardedMessageId: res.forwardedMessageId,
+        },
+      };
+    },
+  };
+}
+

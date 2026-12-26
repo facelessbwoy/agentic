@@ -286,6 +286,7 @@ export const pairWhatsapp = (body: {
   mode?: 'code' | 'qr';
   dmPolicy?: DmPolicy;
   agentName?: string;
+  modelTarget?: string | null;
 }) =>
   json<{
     channelId: string;

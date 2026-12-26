@@ -39,6 +39,29 @@ export interface InboundReplyContext {
   readonly mediaSummary?: string;
 }
 
+export interface InboundForwardContext {
+  readonly isForwarded: boolean;
+  readonly forwardingScore?: number;
+  readonly isFrequentlyForwarded?: boolean;
+  readonly newsletterName?: string;
+  readonly newsletterJid?: string;
+}
+
+export interface InboundForwardTarget {
+  readonly chatId: string;
+  readonly label: string;
+  readonly isGroup: boolean;
+}
+
+export interface InboundForwardAccess {
+  readonly allowedTargets: readonly InboundForwardTarget[];
+  forwardMessage(params: {
+    readonly targetChatId: string;
+    readonly sourceMessageId?: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly ok: boolean; readonly forwardedMessageId?: string; readonly error?: string }>;
+}
+
 export interface InboundParticipantInfo {
   readonly jid: string;
   readonly senderId: string;
@@ -140,11 +163,18 @@ export interface InboundEnvelope {
   readonly isSelfChat?: boolean;
   readonly text: string;
   readonly replyContext?: InboundReplyContext;
+  readonly forwardContext?: InboundForwardContext;
+  /** Per-turn permission-scoped WhatsApp native message forwarding hook. */
+  readonly forwardAccess?: InboundForwardAccess;
   readonly attachments?: readonly InboundAttachment[];
   readonly correlationId?: string;
   readonly debounceWaitedMs?: number;
   readonly timestamp?: number;
   readonly reply?: (message: OutboundMessage) => Promise<void>;
+  /** Optional per-message model override pinned by the channel (e.g. WhatsApp settings). */
+  readonly modelTarget?: string;
+  /** When true, skip fallback model selection and transient retries so raw provider errors surface directly. */
+  readonly disableFallback?: boolean;
   readonly raw?: unknown;
 }
 
@@ -186,9 +216,11 @@ export interface ChannelStatusSnapshot {
   readonly maskedConfig?: Readonly<Record<string, string>>;
   readonly statusReactions?: StatusReactionMode;
   readonly progressDrafts?: boolean;
+  readonly modelTarget?: string;
 }
 
 export interface TurnFeedbackHandle {
+  onThinking?(): void;
   onToolStart?(toolName: string): void;
   onStage?(label: string): void;
   /** Optional final-reply delivery hook (e.g. edits an active progress draft in place). Return true if delivered. */

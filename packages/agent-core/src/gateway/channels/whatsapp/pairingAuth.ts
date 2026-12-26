@@ -22,6 +22,13 @@ export interface WhatsappPersistedMeta {
   readonly agentName?: string;
   readonly statusReactions?: StatusReactionMode;
   readonly progressDrafts?: boolean;
+  readonly modelTarget?: string;
+}
+
+export function sanitizeWhatsappModelTarget(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().slice(0, 180);
+  return cleaned || undefined;
 }
 
 export function sanitizeStatusReactionMode(raw?: unknown): StatusReactionMode {
@@ -99,22 +106,44 @@ export async function loadWhatsappMeta(
   }
 }
 
+const metaWriteQueues = new WeakMap<ExecutionEnvironment, Promise<void>>();
+
+function enqueueMetaOp<T>(
+  stateEnv: ExecutionEnvironment,
+  op: () => Promise<T>,
+): Promise<T> {
+  const prev = metaWriteQueues.get(stateEnv) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(op);
+  metaWriteQueues.set(
+    stateEnv,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
 export async function saveWhatsappMeta(
   stateEnv: ExecutionEnvironment,
   meta: WhatsappPersistedMeta,
 ): Promise<void> {
-  await stateEnv.writeFile(WHATSAPP_META_PATH, JSON.stringify(meta, null, 2));
+  return enqueueMetaOp(stateEnv, async () => {
+    await stateEnv.writeFile(WHATSAPP_META_PATH, JSON.stringify(meta, null, 2));
+  });
 }
 
 export async function updateWhatsappMeta(
   stateEnv: ExecutionEnvironment,
   patch: Partial<WhatsappPersistedMeta>,
 ): Promise<WhatsappPersistedMeta> {
-  const existing = (await loadWhatsappMeta(stateEnv)) ?? {};
-  const merged: WhatsappPersistedMeta = {
-    ...existing,
-    ...patch,
-  };
-  await saveWhatsappMeta(stateEnv, merged);
-  return merged;
+  return enqueueMetaOp(stateEnv, async () => {
+    const existing = (await loadWhatsappMeta(stateEnv)) ?? {};
+    const merged: WhatsappPersistedMeta = {
+      ...existing,
+      ...patch,
+    };
+    await stateEnv.writeFile(WHATSAPP_META_PATH, JSON.stringify(merged, null, 2));
+    return merged;
+  });
 }

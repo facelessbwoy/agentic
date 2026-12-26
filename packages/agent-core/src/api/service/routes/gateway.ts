@@ -176,11 +176,29 @@ export async function handleWhatsappPairRoute(
     mode?: 'code' | 'qr';
     dmPolicy?: DmPolicy;
     agentName?: string;
+    modelTarget?: string | null;
   }>(req, ctx.maxBodyBytes);
   const mode = body.mode === 'qr' ? 'qr' : 'code';
   const phoneNumber = body.phoneNumber?.trim();
   const policy = parseDmPolicy(body.dmPolicy);
   const agentName = body.agentName?.trim();
+  if (Object.prototype.hasOwnProperty.call(body, 'modelTarget')) {
+    const rawModel = typeof body.modelTarget === 'string' ? body.modelTarget.trim() : '';
+    if (!rawModel) {
+      throw new ApiHttpError(
+        400,
+        'Choose a model for WhatsApp before pairing or enabling communications.',
+        { param: 'modelTarget', code: 'missing_model_target' },
+      );
+    }
+    await gw.whatsapp.setModelTarget(rawModel);
+  } else if (!gw.whatsapp.getStatus().modelTarget?.trim()) {
+    throw new ApiHttpError(
+      400,
+      'Choose a model for WhatsApp before pairing or enabling communications.',
+      { param: 'modelTarget', code: 'missing_model_target' },
+    );
+  }
 
   if (mode === 'qr') {
     try {
@@ -259,9 +277,31 @@ export async function handleChannelConnectRoute(
       const statusReactions = parseStatusReactions(body.statusReactions);
       const progressDrafts =
         typeof body.progressDrafts === 'boolean' ? body.progressDrafts : undefined;
+      const hasModelTarget =
+        Object.prototype.hasOwnProperty.call(body, 'modelTarget') &&
+        (typeof body.modelTarget === 'string' || body.modelTarget === null);
+      const rawModelTarget =
+        hasModelTarget && typeof body.modelTarget === 'string' ? body.modelTarget.trim() : undefined;
+      if (hasModelTarget && !rawModelTarget) {
+        throw new ApiHttpError(
+          400,
+          'A model must be selected to enable WhatsApp communications.',
+          { param: 'modelTarget', code: 'missing_model_target' },
+        );
+      }
+      const effectiveModelTarget =
+        rawModelTarget || gw.whatsapp.getStatus().modelTarget?.trim() || undefined;
+      if (!effectiveModelTarget) {
+        throw new ApiHttpError(
+          400,
+          'Choose a model for WhatsApp before pairing or enabling communications.',
+          { param: 'modelTarget', code: 'missing_model_target' },
+        );
+      }
+      const modelTarget = rawModelTarget;
       if (phone) {
-        if (statusReactions !== undefined || progressDrafts !== undefined) {
-          await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts });
+        if (statusReactions !== undefined || progressDrafts !== undefined || hasModelTarget) {
+          await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts, modelTarget });
         }
         const resPair = await gw.whatsapp.startPairing(phone, policy, agentName);
         sendJson(
@@ -275,14 +315,17 @@ export async function handleChannelConnectRoute(
       if (agentName !== undefined) {
         await gw.whatsapp.setAgentName(agentName);
       }
-      if (statusReactions !== undefined || progressDrafts !== undefined) {
-        await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts });
+      if (statusReactions !== undefined || progressDrafts !== undefined || hasModelTarget) {
+        await gw.whatsapp.setStatusSettings({ statusReactions, progressDrafts, modelTarget });
       }
       if (policy) {
         await gw.pairing.setDmPolicy('whatsapp', policy);
       }
       const hasMetaOnlyUpdate =
-        (agentName !== undefined || statusReactions !== undefined || progressDrafts !== undefined) &&
+        (agentName !== undefined ||
+          statusReactions !== undefined ||
+          progressDrafts !== undefined ||
+          hasModelTarget) &&
         !policy;
       const curStatus = gw.whatsapp.getStatus().status;
       if (hasMetaOnlyUpdate && (curStatus === 'connected' || curStatus === 'connecting')) {

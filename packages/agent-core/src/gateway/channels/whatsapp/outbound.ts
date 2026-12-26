@@ -380,3 +380,70 @@ export async function sendWhatsappOutbound(params: {
     }
   }
 }
+
+/**
+ * Checks whether a raw WhatsApp message contains a view-once wrapper or flag
+ * so forwarding NEVER leaks ephemeral view-once media.
+ */
+function hasViewOnceWrapper(message: WAMessage['message']): boolean {
+  let cursor = message;
+  for (let i = 0; i < 8 && cursor; i++) {
+    if (
+      cursor.viewOnceMessage ||
+      cursor.viewOnceMessageV2 ||
+      cursor.viewOnceMessageV2Extension ||
+      cursor.imageMessage?.viewOnce ||
+      cursor.videoMessage?.viewOnce ||
+      cursor.audioMessage?.viewOnce
+    ) {
+      return true;
+    }
+    cursor =
+      cursor.ephemeralMessage?.message ??
+      cursor.documentWithCaptionMessage?.message ??
+      cursor.editedMessage?.message ??
+      undefined;
+  }
+  return false;
+}
+
+/**
+ * Forwards an existing WhatsApp `WAMessage` using Baileys' native
+ * `{ forward, force }` payload so WhatsApp renders the genuine "Forwarded"
+ * header, increments `forwardingScore`, and preserves media/caption types.
+ * Records the sent ID in `loopGuard` to prevent echo loops.
+ */
+export async function forwardWhatsappMessage(params: {
+  readonly sock: WhatsappSendSocket;
+  readonly targetChatId: string;
+  readonly sourceMessage: WAMessage;
+  readonly loopGuard: SentMessageLoopGuard;
+  readonly force?: boolean;
+}): Promise<{ readonly ok: boolean; readonly forwardedMessageId?: string; readonly error?: string }> {
+  const { sock, targetChatId, sourceMessage, loopGuard, force = true } = params;
+  if (!sourceMessage?.message) {
+    return { ok: false, error: 'Source message has no forwardable content.' };
+  }
+  if (hasViewOnceWrapper(sourceMessage.message)) {
+    return { ok: false, error: 'View-once messages cannot be forwarded for privacy.' };
+  }
+  const normalizedTarget = targetChatId.trim();
+  if (!normalizedTarget) {
+    return { ok: false, error: 'Missing target chat ID for forwarding.' };
+  }
+  try {
+    const sent = await sock.sendMessage(normalizedTarget, {
+      forward: sourceMessage,
+      force,
+    });
+    const sentId = sent?.key?.id ?? undefined;
+    loopGuard.recordOutboundId(sentId);
+    return { ok: true, forwardedMessageId: sentId };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
